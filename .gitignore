@@ -1,0 +1,30 @@
+# Virtual environment
+.venv/
+venv/
+env/
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# PyInstaller build outputs (for future .exe packaging)
+build/
+dist/
+*.spec
+
+# Temporary & lock files (PowerPoint / Word / merge staging)
+~$*.pptx
+~$*.ppt
+~$*.docx
+.__tmp_merge_*.pptx
+
+# IDE & OS artifacts
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+*.log

@@ -1,0 +1,39 @@
+# Product Context & Trải Nghiệm Người Dùng (UX)
+
+## 1. Hình thức & Thẩm mỹ Ứng dụng (`customtkinter` + tư duy `taste-skill`)
+- **Desktop App (Windows GUI)** xây dựng bằng `customtkinter`, gồm **2 Tab** rõ ràng trên một cửa sổ chính.
+- **Định hướng thẩm mỹ áp dụng từ `taste-skill`:**
+  - **Một hệ thống thiết kế duy nhất:** Giao diện sáng sạch, tương phản cao (nền xám nhạt, thẻ nội dung trắng viền mảnh `1px`, chữ than đậm, duy nhất 1 màu nhấn cho nút hành động chính).
+  - **Căn mép trái–phải đồng đều (Equal Edges):** Header, thanh chuyển Tab, khung làm việc và dải thao tác đáy căn thẳng cùng một lề chuẩn (`24px`).
+  - **Nội dung ngắn gọn, tập trung (Plain Copy):** Nhãn điều khiển súc tích, không lạm dụng icon trang trí hay hộp thoại rườm rà.
+  - **Tương tác tinh tế:** Hiệu ứng hover/active gọn gàng khi chọn dòng trong danh sách file, vô hiệu hóa nút thông minh khi chưa đủ điều kiện chạy.
+
+## 2. Luồng sử dụng Tab 1 — Ghép PowerPoint
+Giao diện đơn giản, trực tiếp, không rườm rà:
+1. Nhấn vào nút **Chọn các file PowerPoint** để chọn **1 loạt toàn bộ các file** muốn ghép trong một lần.
+2. Các file được hiển thị trong danh sách **đúng theo thứ tự đã chọn** (kèm số thứ tự rõ ràng).
+3. Sau khi chọn, người dùng có thể:
+   - **Thay đổi thứ tự** (di chuyển lên / xuống).
+   - **Thêm file** vào danh sách.
+   - **Xóa file** khỏi danh sách (hoặc xóa tất cả).
+4. Ở dải đáy cố định, người dùng **chỉ cần đặt tên (tiêu đề) cho file đích** (mặc định gợi ý lưu cùng thư mục file đầu tiên, có nút đổi thư mục nếu muốn).
+5. Nhấn **Ghép PowerPoint** → ứng dụng ghép theo đúng thứ tự danh sách, **luôn giữ 100% theme và background nguồn** (không hiển thị các tùy chọn chọn theme gây rối).
+
+## 3. Luồng sử dụng Tab 2 — Xóa Hợp Âm & Xuất Word
+1. **Quản lý danh sách từng bài hát (luồng chính đã chốt):**
+   - Thanh danh sách bài (`Bài 1`, `Bài 2`, ...) có nút **`+ Thêm bài`**, đổi thứ tự lên/xuống và **Xóa bài** — không cần nhớ cú pháp `---` hay `#`.
+   - Khi chọn một bài: nhập **Tiêu đề bài** (cỡ 24 in đậm căn giữa) và dán đoạn text có hợp âm vào ô bên trái.
+   - *(Tùy chọn phụ)* Hỗ trợ nút tách nhanh nếu người dùng lỡ dán nhiều bài cách nhau bằng `---`.
+2. Bố cục 2 cột cân đối 50/50 thẳng mép cho bài đang chọn:
+   - **Cột trái:** Ô dán đoạn text nhạc có hợp âm, kèm nút *Dán*, *Mở .txt*, *Xóa*.
+   - **Cột phải:** Ô **Xem trước trực tiếp (Live Preview)** hiển thị ngay kết quả đã xóa hợp âm kèm mô phỏng trực quan và cảnh báo ước lượng nếu bài có nguy cơ tràn khỏi 1 trang.
+3. **Phân trang & Tùy chỉnh vừa 1 trang cho từng bài:**
+   - **Mỗi bài hát trong danh sách nằm trong 1 trang Word riêng** khi xuất gộp thành **1 file Word duy nhất**.
+   - Nếu bài đang chọn quá dài có nguy cơ bị tràn trang, người dùng chỉnh ngay cho riêng bài đó:
+     - **Tùy chỉnh cỡ chữ** (mặc định Tiêu đề `24 pt`, Lời/Cấu trúc `20 pt`, có thể hạ xuống `18`, `16`, `14`...).
+     - **Bật chia làm 2 cột** (vẫn giữ Tiêu đề căn giữa ngang toàn trang, phần lời chia 2 cột trái–phải).
+4. Các quy tắc hiển thị & xuất Word mặc định:
+   - **Tiêu đề từng bài:** Cỡ **24** (tùy chỉnh được), **in đậm**, **căn giữa**.
+   - **Cấu trúc bài hát** (`Bright`, `Bridge`, `Chorus`, `Điệp khúc`, `ĐK`, `Verse`, `Phiên khúc`, `Pre-Chorus`, `Intro`, `Outro`, `Tag`, `Ending`, `Coda`...): **In đậm + viết nghiêng**, cùng cỡ chữ lời (mặc định **20**), lề trái.
+   - **Lời bài hát:** Cỡ mặc định **20** (tùy chỉnh được), **lề trái**, chữ thường.
+5. Ở dải đáy cố định, người dùng đặt tên file Word đầu ra và bấm **Xuất file Word (.docx)**.
