@@ -49,6 +49,7 @@ class FirstSlidePreview:
     source_path: Path
     thumbnail_path: Path | None
     error: str = ""
+    background_path: Path | None = None
 
 
 def _calc_export_dimensions(pres, target_width: int) -> tuple[int, int]:
@@ -469,6 +470,22 @@ def _first_slide_cache_path(source_path: Path, cache_root: Path, width: int) -> 
     return cache_root / f"first_slide_{cache_key}.png"
 
 
+def _first_slide_background_cache_path(source_path: Path, cache_root: Path) -> Path:
+    preview_path = _first_slide_cache_path(source_path, cache_root, 1920)
+    return preview_path.with_name(f"{preview_path.stem}_background.png")
+
+
+def _clear_slide_text_shapes(slide) -> None:
+    """Remove text content from slide 1 while retaining its background and artwork."""
+    for index in range(1, slide.Shapes.Count + 1):
+        shape = slide.Shapes(index)
+        try:
+            if shape.HasTextFrame and shape.TextFrame.HasText:
+                shape.TextFrame.TextRange.Text = ""
+        except Exception:
+            continue
+
+
 def render_first_slide_previews(
     file_paths: Iterable[str | Path],
     cache_dir: str | Path,
@@ -491,10 +508,13 @@ def render_first_slide_previews(
         except OSError as exc:
             outputs[source] = FirstSlidePreview(source, None, str(exc))
             continue
-        if cache_path.is_file() and _is_valid_png(cache_path):
-            outputs[source] = FirstSlidePreview(source, cache_path)
+        background_path = _first_slide_background_cache_path(source, cache_root)
+        if (cache_path.is_file() and _is_valid_png(cache_path)
+                and background_path.is_file() and _is_valid_png(background_path)):
+            outputs[source] = FirstSlidePreview(source, cache_path, background_path=background_path)
         else:
             cache_path.unlink(missing_ok=True)
+            background_path.unlink(missing_ok=True)
             uncached.append((source, cache_path))
 
     total = len(unique_sources)
@@ -507,9 +527,12 @@ def render_first_slide_previews(
             rendered: dict[Path, FirstSlidePreview] = {}
             for index, (source, cache_path) in enumerate(uncached, start=1):
                 pres = None
+                temp_copy = cache_root / f".__first_slide_{source.stem}_{hashlib.sha1(str(source).encode()).hexdigest()[:8]}{source.suffix}"
+                background_path = _first_slide_background_cache_path(source, cache_root)
                 try:
+                    shutil.copy2(source, temp_copy)
                     pres = ppt_app.Presentations.Open(
-                        str(source), ReadOnly=True, Untitled=False, WithWindow=False
+                        str(temp_copy), ReadOnly=False, Untitled=False, WithWindow=False
                     )
                     if pres.Slides.Count < 1:
                         raise ValueError("File PowerPoint không có slide.")
@@ -517,9 +540,22 @@ def render_first_slide_previews(
                     pres.Slides(1).Export(str(cache_path), "PNG", image_width, image_height)
                     if not _is_valid_png(cache_path):
                         raise OSError("PowerPoint không tạo được ảnh preview hợp lệ.")
-                    rendered[source] = FirstSlidePreview(source, cache_path)
+                    try:
+                        bg_width, bg_height = _calc_export_dimensions(pres, 1920)
+                        _clear_slide_text_shapes(pres.Slides(1))
+                        pres.Slides(1).Export(str(background_path), "PNG", bg_width, bg_height)
+                        if not _is_valid_png(background_path):
+                            background_path = None
+                    except Exception:
+                        background_path = None
+                    if background_path is None:
+                        _first_slide_background_cache_path(source, cache_root).unlink(missing_ok=True)
+                    rendered[source] = FirstSlidePreview(
+                        source, cache_path, background_path=background_path
+                    )
                 except Exception as exc:
                     cache_path.unlink(missing_ok=True)
+                    background_path.unlink(missing_ok=True)
                     rendered[source] = FirstSlidePreview(source, None, str(exc))
                 finally:
                     if pres is not None:
@@ -527,6 +563,10 @@ def render_first_slide_previews(
                             pres.Close()
                         except Exception:
                             pass
+                    try:
+                        temp_copy.unlink(missing_ok=True)
+                    except OSError:
+                        pass
                 if progress_callback:
                     progress_callback(
                         done + index,

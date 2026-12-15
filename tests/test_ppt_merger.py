@@ -6,8 +6,10 @@ from pathlib import Path
 import pytest
 import pythoncom
 import win32com.client
+from PIL import Image
 
-from core.ppt_merger import merge_presentations
+from core.ppt_merger import _apply_background_image, merge_presentations
+from core.ppt_preview import render_first_slide_previews
 
 
 def _rgb(r: int, g: int, b: int) -> int:
@@ -22,6 +24,8 @@ def _create_styled_pptx(
     master_bg_rgb: tuple[int, int, int],
     slide_specs: list[tuple[str, tuple[int, int, int] | None]],
     master_accent_rgb: tuple[int, int, int],
+    master_shape_rgb: tuple[int, int, int] | None = None,
+    slide_shape_rgb: tuple[int, int, int] | None = None,
 ) -> None:
     """Create a real .pptx via PowerPoint COM with distinct Slide Master & per-slide backgrounds."""
     pres = ppt.Presentations.Add(WithWindow=False)
@@ -31,9 +35,21 @@ def _create_styled_pptx(
         master.Background.Fill.Solid()
         master.Background.Fill.ForeColor.RGB = _rgb(*master_bg_rgb)
         master.Theme.ThemeColorScheme(5).RGB = _rgb(*master_accent_rgb)
+        if master_shape_rgb is not None:
+            master_bg = master.Shapes.AddShape(
+                1, 0, 0, pres.PageSetup.SlideWidth, pres.PageSetup.SlideHeight
+            )
+            master_bg.Fill.Solid()
+            master_bg.Fill.ForeColor.RGB = _rgb(*master_shape_rgb)
 
         for idx, (text, override_bg) in enumerate(slide_specs, start=1):
             slide = pres.Slides.Add(idx, 12)  # ppLayoutBlank
+            if slide_shape_rgb is not None:
+                slide_bg = slide.Shapes.AddShape(
+                    1, 0, 0, pres.PageSetup.SlideWidth, pres.PageSetup.SlideHeight
+                )
+                slide_bg.Fill.Solid()
+                slide_bg.Fill.ForeColor.RGB = _rgb(*slide_shape_rgb)
             if override_bg is None:
                 slide.FollowMasterBackground = -1
             else:
@@ -69,6 +85,54 @@ def test_merge_validation_errors(tmp_path: Path):
     bad_file.write_text("hello", encoding="utf-8")
     with pytest.raises(ValueError):
         merge_presentations([bad_file], tmp_path / "out.pptx")
+
+
+def test_apply_background_image_targets_every_slide_and_disables_master_background(tmp_path: Path):
+    image = tmp_path / "background.png"
+    image.write_bytes(b"image")
+
+    class Fill:
+        def __init__(self):
+            self.picture = None
+
+        def UserPicture(self, path):
+            self.picture = path
+
+    class Slide:
+        def __init__(self):
+            self.FollowMasterBackground = -1
+            self.Background = type("Background", (), {"Fill": Fill()})()
+            self.Shapes = ShapeCollection()
+
+    class ShapeCollection:
+        Count = 0
+
+        def __init__(self):
+            self.pictures = []
+
+        def AddPicture(self, *_args):
+            shape = type("PictureShape", (), {})()
+            shape.ZOrder = lambda order: setattr(shape, "z_order", order)
+            self.pictures.append(shape)
+            return shape
+
+    slides = [Slide(), Slide(), Slide()]
+
+    class SlideCollection:
+        Count = len(slides)
+
+        def __call__(self, index):
+            return slides[index - 1]
+
+    pres = type("Presentation", (), {
+        "Slides": SlideCollection(),
+        "PageSetup": type("PageSetup", (), {"SlideWidth": 960, "SlideHeight": 540})(),
+    })()
+    _apply_background_image(pres, image)
+
+    assert all(slide.FollowMasterBackground == 0 for slide in slides)
+    assert all(slide.Background.Fill.picture == str(image.resolve()) for slide in slides)
+    assert all(slide.Shapes.pictures[0].z_order == 1 for slide in slides)
 
 
 def test_merge_preserves_order_and_100_percent_source_themes_and_backgrounds(tmp_path: Path):
@@ -112,6 +176,7 @@ def test_merge_preserves_order_and_100_percent_source_themes_and_backgrounds(tmp
         ppt = None
         gc.collect()
         pythoncom.CoUninitialize()
+
 
     progress_events: list[tuple[int, int, str]] = []
     merged_path = merge_presentations(
@@ -169,5 +234,69 @@ def test_merge_preserves_order_and_100_percent_source_themes_and_backgrounds(tmp
         gc.collect()
         ppt_check.Quit()
         ppt_check = None
+        gc.collect()
+        pythoncom.CoUninitialize()
+
+def test_merge_applies_selected_background_image_to_every_real_slide(tmp_path: Path):
+    first = tmp_path / "first_red.pptx"
+    second = tmp_path / "second_blue.pptx"
+    output = tmp_path / "merged_green.pptx"
+
+    pythoncom.CoInitialize()
+    ppt = win32com.client.DispatchEx("PowerPoint.Application")
+    try:
+        _create_styled_pptx(
+            ppt, first, master_bg_rgb=(180, 20, 20),
+            slide_specs=[("First text", None)], master_accent_rgb=(1, 2, 3),
+            master_shape_rgb=(180, 20, 20),
+            slide_shape_rgb=(180, 20, 20),
+        )
+        _create_styled_pptx(
+            ppt, second, master_bg_rgb=(20, 20, 180),
+            slide_specs=[("Second text", None)], master_accent_rgb=(4, 5, 6),
+            master_shape_rgb=(20, 20, 180),
+            slide_shape_rgb=(20, 20, 180),
+        )
+    finally:
+        ppt.Quit()
+        ppt = None
+        gc.collect()
+        pythoncom.CoUninitialize()
+
+    first_preview = render_first_slide_previews([first], tmp_path / "preview_cache")[0]
+    assert first_preview.background_path is not None
+    with Image.open(first_preview.background_path).convert("RGB") as rendered_background:
+        preview_pixel = rendered_background.getpixel((10, 10))
+        assert all(abs(actual - wanted) <= 2 for actual, wanted in zip(preview_pixel, (180, 20, 20)))
+
+    merged = merge_presentations([first, second], output, background_image_path=first_preview.background_path)
+
+    pythoncom.CoInitialize()
+    ppt_check = win32com.client.DispatchEx("PowerPoint.Application")
+    pres = None
+    try:
+        pres = ppt_check.Presentations.Open(str(merged), ReadOnly=True, Untitled=False, WithWindow=False)
+        assert pres.Slides.Count == 2
+        for index in range(1, 3):
+            slide = pres.Slides(index)
+            slide_text = []
+            for shape_index in range(1, slide.Shapes.Count + 1):
+                shape = slide.Shapes(shape_index)
+                try:
+                    if shape.HasTextFrame and shape.TextFrame.HasText:
+                        slide_text.append(str(shape.TextFrame.TextRange.Text).strip())
+                except Exception:
+                    continue
+            assert ("First text" if index == 1 else "Second text") in slide_text
+            assert slide.FollowMasterBackground == 0
+            exported = tmp_path / f"verified_{index}.png"
+            slide.Export(str(exported), "PNG", 960, 540)
+            with Image.open(exported).convert("RGB") as rendered:
+                pixel = rendered.getpixel((10, 10))
+                assert all(abs(actual - wanted) <= 2 for actual, wanted in zip(pixel, (180, 20, 20)))
+    finally:
+        if pres is not None:
+            pres.Close()
+        ppt_check.Quit()
         gc.collect()
         pythoncom.CoUninitialize()

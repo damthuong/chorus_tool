@@ -261,12 +261,51 @@ def _apply_master_override(ppt_app, dest_pres, spec: MasterOverrideSpec) -> None
     chosen_design = None
 
 
+def _apply_background_image(dest_pres, image_path: str | Path) -> None:
+    """Place one image behind slide content but above opaque Slide Master artwork."""
+    picture = str(Path(image_path).resolve())
+    slide_width = float(dest_pres.PageSetup.SlideWidth)
+    slide_height = float(dest_pres.PageSetup.SlideHeight)
+    for index in range(1, dest_pres.Slides.Count + 1):
+        slide = dest_pres.Slides(index)
+        slide.FollowMasterBackground = 0
+        slide.Background.Fill.UserPicture(picture)
+        # Some decks use a full-bleed slide-level picture/rectangle instead of a
+        # background fill. Remove those textless canvas-sized shapes so they cannot
+        # sit above and hide the selected background.
+        for shape_index in range(slide.Shapes.Count, 0, -1):
+            shape = slide.Shapes(shape_index)
+            try:
+                if shape.Type == 6:  # msoGroup may contain foreground artwork/text
+                    continue
+                if shape.HasTextFrame and shape.TextFrame.HasText:
+                    continue
+                covers_canvas = (
+                    float(shape.Left) <= 1.0
+                    and float(shape.Top) <= 1.0
+                    and float(shape.Width) >= slide_width * 0.98
+                    and float(shape.Height) >= slide_height * 0.98
+                )
+                if covers_canvas:
+                    shape.Delete()
+            except Exception:
+                continue
+        # A Slide Master can contain a full-slide image/shape that covers Background.Fill.
+        # A slide-level picture sent to the back stays above master artwork and below
+        # the slide's own text, images and shapes.
+        background_shape = slide.Shapes.AddPicture(
+            picture, False, True, 0, 0, slide_width, slide_height
+        )
+        background_shape.ZOrder(1)  # msoSendToBack
+
+
 def merge_presentations(
     source_paths: Iterable[str | Path],
     output_path: str | Path,
     *,
     progress_callback: Callable[[int, int, str], None] | None = None,
     master_override: MasterOverrideSpec | None = None,
+    background_image_path: str | Path | None = None,
 ) -> Path:
     """Merge PowerPoint presentations in order while keeping 100% source theme & background.
 
@@ -275,6 +314,11 @@ def merge_presentations(
     """
     files = _validate_source_files(source_paths)
     out = _ensure_pptx_output_path(output_path)
+    if background_image_path is not None:
+        background_image = Path(background_image_path).resolve()
+        if not background_image.is_file():
+            raise FileNotFoundError(f"Không tìm thấy ảnh nền đã chọn: {background_image}")
+        background_image_path = background_image
 
     same_as_source = any(out.resolve() == f for f in files)
     working_out = out.with_name(f".__tmp_merge_{out.stem}.pptx") if same_as_source else out
@@ -317,7 +361,7 @@ def merge_presentations(
             if progress_callback:
                 progress_callback(1, total, f"Đã nạp file 1/{total}: {files[0].name}")
 
-        if remaining_files or master_override is not None:
+        if remaining_files or master_override is not None or background_image_path is not None:
             dest_pres = ppt_app.Presentations.Open(
                 str(working_out), ReadOnly=False, Untitled=False, WithWindow=False
             )
@@ -354,6 +398,11 @@ def merge_presentations(
                 if progress_callback:
                     progress_callback(total, total, "Đang áp dụng Slide Master đã chọn...")
                 _apply_master_override(ppt_app, dest_pres, master_override)
+
+            if background_image_path is not None:
+                if progress_callback:
+                    progress_callback(total, total, "Đang áp dụng nền đã chọn cho toàn bộ slide...")
+                _apply_background_image(dest_pres, background_image_path)
 
             dest_pres.Save()
             dest_pres.Close()

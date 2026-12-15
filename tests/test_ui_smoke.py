@@ -1,10 +1,12 @@
 """Smoke tests for the CustomTkinter desktop UI (both tabs, previews, and song-list actions)."""
 
 from pathlib import Path
+from types import SimpleNamespace
 
 from PIL import Image
 
 from core.ppt_preview import FirstSlidePreview
+import ui.ppt_tab as ppt_tab_module
 from ui.app import ToolSlideApp
 from ui.ppt_tab import SlidePreviewDialog
 
@@ -77,5 +79,79 @@ def test_ppt_first_slide_preview_cards_and_destination_dialog(tmp_path: Path):
         dlg._go_prev()
         assert dlg.current_idx == 0
         dlg.destroy()
+    finally:
+        app.destroy()
+
+
+def test_clicking_first_slide_preview_selects_and_deselects_background(tmp_path: Path):
+    thumb = tmp_path / "first_slide.png"
+    background = tmp_path / "first_slide_background.png"
+    Image.new("RGB", (320, 180), (20, 83, 45)).save(thumb)
+    Image.new("RGB", (960, 540), (20, 83, 45)).save(background)
+    source = (tmp_path / "source.pptx").resolve()
+
+    app = ToolSlideApp()
+    try:
+        tab = app.ppt_tab
+        tab.file_paths = [source]
+        tab._first_slide_previews = {
+            source: FirstSlidePreview(source, thumb, background_path=background)
+        }
+        tab._refresh_first_slide_cards()
+        app.update()
+
+        card = tab._first_slide_cards[0]
+        card["image"]._label.event_generate("<Button-1>")
+        app.update()
+        assert tab._selected_background_source == source
+        assert card["frame"].cget("border_width") == 2
+
+        card["image"]._label.event_generate("<Button-1>")
+        app.update()
+        assert tab._selected_background_source is None
+        assert card["frame"].cget("border_width") == 1
+    finally:
+        app.destroy()
+
+
+def test_merge_button_forwards_selected_background_and_none_when_deselected(tmp_path: Path, monkeypatch):
+    source = (tmp_path / "source.pptx").resolve()
+    source.write_bytes(b"ppt")
+    background = tmp_path / "background.png"
+    Image.new("RGB", (960, 540), (20, 83, 45)).save(background)
+    calls = []
+
+    class ImmediateThread:
+        def __init__(self, *, target, **_kwargs):
+            self.target = target
+
+        def start(self):
+            self.target()
+
+    monkeypatch.setattr(ppt_tab_module, "threading", SimpleNamespace(Thread=ImmediateThread))
+    monkeypatch.setattr(
+        ppt_tab_module,
+        "merge_presentations",
+        lambda files, output, **kwargs: calls.append((files, output, kwargs)) or output,
+    )
+
+    app = ToolSlideApp()
+    try:
+        tab = app.ppt_tab
+        tab.file_paths = [source]
+        tab.output_dir = tmp_path
+        tab._selected_background_source = source
+        tab._first_slide_previews[source] = FirstSlidePreview(
+            source, None, background_path=background
+        )
+
+        tab._start_merge()
+        app.update()
+        assert calls[-1][2]["background_image_path"] == background
+
+        tab._selected_background_source = None
+        tab._start_merge()
+        app.update()
+        assert calls[-1][2]["background_image_path"] is None
     finally:
         app.destroy()

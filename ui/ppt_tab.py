@@ -232,6 +232,7 @@ class PowerPointMergeTab(ctk.CTkFrame):
         self._first_preview_gen = 0
         self._first_slide_previews: dict[Path, FirstSlidePreview] = {}
         self._first_slide_cards: list[dict[str, object]] = []
+        self._selected_background_source: Path | None = None
         self._empty_preview_label: ctk.CTkLabel | None = None
         self._file_row_widgets: list[dict[str, object]] = []
         self._empty_file_label: ctk.CTkLabel | None = None
@@ -400,13 +401,13 @@ class PowerPointMergeTab(ctk.CTkFrame):
 
         ctk.CTkLabel(
             hdr,
-            text="Preview slide đầu tiên của từng file",
+            text="Chọn nền từ slide đầu tiên (bấm lần nữa để bỏ chọn)",
             font=(theme.FONT_UI, 12, "bold"),
             text_color=theme.TEXT_PRIMARY,
         ).grid(row=0, column=0, sticky="w")
         self.lbl_first_preview_status = ctk.CTkLabel(
             hdr,
-            text="· Hiển thị nguyên slide gồm nền, chữ và định dạng",
+            text="· Không chọn: giữ nguyên định dạng từng file",
             font=(theme.FONT_UI, 12),
             text_color=theme.TEXT_SECONDARY,
         )
@@ -600,8 +601,9 @@ class PowerPointMergeTab(ctk.CTkFrame):
         sources = list(self.file_paths)
         if not sources:
             self._first_slide_previews.clear()
+            self._selected_background_source = None
             self.lbl_first_preview_status.configure(
-                text="· Hiển thị nguyên slide gồm nền, chữ và định dạng",
+                text="· Không chọn: giữ nguyên định dạng từng file",
                 text_color=theme.TEXT_SECONDARY,
             )
             self._refresh_first_slide_cards()
@@ -641,11 +643,21 @@ class PowerPointMergeTab(ctk.CTkFrame):
         if generation != self._first_preview_gen:
             return
         self._first_slide_previews = {item.source_path.resolve(): item for item in previews}
+        valid_sources = {path.resolve() for path in self.file_paths}
+        if self._selected_background_source not in valid_sources:
+            self._selected_background_source = None
         success_count = sum(item.thumbnail_path is not None for item in previews)
-        self.lbl_first_preview_status.configure(
-            text=f"· Đã tạo preview slide đầu: {success_count}/{len(previews)} file",
-            text_color=theme.SUCCESS if success_count == len(previews) else theme.WARNING,
-        )
+        if self._selected_background_source:
+            selected_name = self._selected_background_source.name
+            self.lbl_first_preview_status.configure(
+                text=f"· Đang dùng nền từ: {selected_name} (bấm lại để bỏ)",
+                text_color=theme.ACCENT,
+            )
+        else:
+            self.lbl_first_preview_status.configure(
+                text=f"· Preview: {success_count}/{len(previews)} file · Chưa chọn nền",
+                text_color=theme.SUCCESS if success_count == len(previews) else theme.WARNING,
+            )
         self._refresh_first_slide_cards()
 
     def _on_first_slide_previews_error(self, generation: int, error_msg: str) -> None:
@@ -703,6 +715,11 @@ class PowerPointMergeTab(ctk.CTkFrame):
                     _configure_preview_card_image(card, None, placeholder)
                 card["preview_path"] = preview_path
                 card["has_result"] = has_result
+            selected = self._selected_background_source == source.resolve()
+            card["frame"].configure(
+                border_width=2 if selected else 1,
+                border_color=theme.ACCENT if selected else theme.BORDER,
+            )
 
     def _create_first_slide_card(self) -> dict[str, object]:
         frame = ctk.CTkFrame(
@@ -732,6 +749,8 @@ class PowerPointMergeTab(ctk.CTkFrame):
             text_color=theme.TEXT_SECONDARY,
         )
         caption.pack(padx=6, pady=(0, 4))
+        for widget in (frame, image, caption):
+            widget.bind("<Button-1>", lambda _event, item=frame: self._toggle_background_selection(item))
         return {
             "frame": frame,
             "image": image,
@@ -742,6 +761,32 @@ class PowerPointMergeTab(ctk.CTkFrame):
             "has_result": None,
             "grid_column": None,
         }
+
+    def _toggle_background_selection(self, frame) -> None:
+        card = next((item for item in self._first_slide_cards if item["frame"] is frame), None)
+        if card is None or not isinstance(card.get("source"), Path):
+            return
+        source = card["source"].resolve()
+        if self._selected_background_source == source:
+            self._selected_background_source = None
+            self.lbl_first_preview_status.configure(
+                text="· Chưa chọn nền · Giữ nguyên định dạng từng file",
+                text_color=theme.TEXT_SECONDARY,
+            )
+        else:
+            info = self._first_slide_previews.get(source)
+            if info is None or info.background_path is None or not info.background_path.is_file():
+                self.lbl_first_preview_status.configure(
+                    text="· Chưa trích xuất được nền của file này",
+                    text_color=theme.WARNING,
+                )
+                return
+            self._selected_background_source = source
+            self.lbl_first_preview_status.configure(
+                text=f"· Đang dùng nền từ: {source.name} (bấm lại để bỏ)",
+                text_color=theme.ACCENT,
+            )
+        self._refresh_first_slide_cards()
 
     def _choose_output_dir(self) -> None:
         initial = str(self.output_dir or (self.file_paths[0].parent if self.file_paths else Path.home()))
@@ -949,12 +994,26 @@ class PowerPointMergeTab(ctk.CTkFrame):
             if not overwrite:
                 return
 
+        files_copy = list(self.file_paths)
+        background_image_path = None
+        selected_background_name = None
+        if self._selected_background_source is not None:
+            selected_preview = self._first_slide_previews.get(self._selected_background_source)
+            if (selected_preview is None or selected_preview.background_path is None
+                    or not selected_preview.background_path.is_file()):
+                messagebox.showwarning("Chưa có preview nền", "Hãy chờ preview nền được tạo xong rồi chọn lại.")
+                return
+            background_image_path = selected_preview.background_path
+            selected_background_name = self._selected_background_source.name
+
         self._is_busy = True
         self.progress.set(0)
-        self.lbl_status.configure(text="Đang khởi tạo PowerPoint...", text_color=theme.TEXT_SECONDARY)
+        progress_text = (
+            f"Đang ghép và áp nền từ: {selected_background_name}..."
+            if selected_background_name else "Đang khởi tạo PowerPoint..."
+        )
+        self.lbl_status.configure(text=progress_text, text_color=theme.TEXT_SECONDARY)
         self._update_controls_state()
-
-        files_copy = list(self.file_paths)
 
         def _worker() -> None:
             try:
@@ -966,6 +1025,7 @@ class PowerPointMergeTab(ctk.CTkFrame):
                     files_copy,
                     out_path,
                     progress_callback=_on_progress,
+                    background_image_path=background_image_path,
                 )
                 self.after(0, lambda: self._on_merge_success(result))
             except Exception as exc:

@@ -14,6 +14,7 @@ class _FakeSlide:
     def __init__(self, color):
         self.color = color
         self.export_calls = 0
+        self.Shapes = type("Shapes", (), {"Count": 0})()
 
     def Export(self, path, _format, width, height):
         self.export_calls += 1
@@ -64,11 +65,17 @@ def test_first_slide_preview_exports_page_one_and_reuses_cache(tmp_path: Path, m
 
     assert len(first) == 1
     assert first[0].thumbnail_path is not None
+    assert first[0].background_path is not None
     assert first[0].error == ""
-    assert ppt.opens == [str(source.resolve())]
+    assert len(ppt.opens) == 1
+    assert Path(ppt.opens[0]).name.startswith(".__first_slide_source_")
+    assert source.read_bytes() == b"deck bytes"
+    assert not Path(ppt.opens[0]).exists()
     with Image.open(first[0].thumbnail_path) as image:
         assert image.size == (320, 180)
         assert image.getpixel((0, 0)) == (20, 83, 45)
+    with Image.open(first[0].background_path) as image:
+        assert image.size == (1920, 1080)
 
     monkeypatch.setattr(
         preview,
@@ -77,6 +84,7 @@ def test_first_slide_preview_exports_page_one_and_reuses_cache(tmp_path: Path, m
     )
     second = preview.render_first_slide_previews([source], cache, width=320)
     assert second[0].thumbnail_path == first[0].thumbnail_path
+    assert second[0].background_path == first[0].background_path
 
 
 def test_first_slide_preview_reports_file_error_without_dropping_other_cards(tmp_path: Path, monkeypatch):
@@ -88,7 +96,7 @@ def test_first_slide_preview_reports_file_error_without_dropping_other_cards(tmp
     original_open = ppt.Open
 
     def open_with_one_bad_file(path, **kwargs):
-        if path == str(bad.resolve()):
+        if Path(path).name.startswith(".__first_slide_bad_"):
             raise OSError("unreadable presentation")
         return original_open(path, **kwargs)
 
