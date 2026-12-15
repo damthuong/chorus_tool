@@ -13,9 +13,9 @@ Giao diện đơn giản, trực tiếp, không rườm rà:
 1. Nhấn vào nút **Chọn các file PowerPoint** để chọn **1 loạt toàn bộ các file** muốn ghép trong một lần.
 2. Các file được hiển thị trong danh sách **đúng theo thứ tự đã chọn** (kèm số thứ tự rõ ràng).
 3. Sau khi chọn, người dùng có thể:
-   - **Thay đổi thứ tự** (di chuyển lên / xuống).
+   - **Thay đổi thứ tự trực tiếp** bằng cách **kéo thả dòng (`⋮⋮`) lên/xuống** hoặc bấm nút icon **`▲` / `▼`** ngay trên từng dòng file.
    - **Thêm file** vào danh sách.
-   - **Xóa file** khỏi danh sách (hoặc xóa tất cả).
+   - **Xóa từng file** bằng nút **`✕`** ngay trên dòng (hoặc bấm **`Xóa hết`** ở góc phải).
 4. Ở dải đáy cố định, người dùng **chỉ cần đặt tên (tiêu đề) cho file đích** (mặc định gợi ý lưu cùng thư mục file đầu tiên, có nút đổi thư mục nếu muốn).
 5. Nhấn **Ghép PowerPoint** → ứng dụng ghép theo đúng thứ tự danh sách, **luôn giữ 100% theme và background nguồn** (không hiển thị các tùy chọn chọn theme gây rối).
 6. Dải preview hiển thị thumbnail nguyên slide đầu tiên của từng file để xem cả background, chữ và định dạng; thumbnail chỉ để tham khảo, không áp định dạng lên các slide khác.
@@ -27,12 +27,12 @@ Giao diện đơn giản, trực tiếp, không rườm rà:
    - *(Tùy chọn phụ)* Hỗ trợ nút tách nhanh nếu người dùng lỡ dán nhiều bài cách nhau bằng `---`.
 2. Bố cục 2 cột cân đối 50/50 thẳng mép cho bài đang chọn:
    - **Cột trái:** Ô dán đoạn text nhạc có hợp âm, kèm nút *Dán*, *Mở .txt*, *Xóa*.
-   - **Cột phải:** Ô **Xem trước trực tiếp (Live Preview)** hiển thị ngay kết quả đã xóa hợp âm kèm mô phỏng trực quan và cảnh báo ước lượng nếu bài có nguy cơ tràn khỏi 1 trang.
+   - **Cột phải:** Ô **Xem trước trực tiếp (Live Preview)** hiển thị ngay kết quả đã xóa hợp âm kèm mô phỏng trực quan và cảnh báo ước lượng nếu bài có nguy cơ tràn khỏi 1 trang. Khi chọn **2 cột**, khung Live Preview hiển thị **Tiêu đề căn giữa phía trên** và **2 cột trái–phải song song** khớp đúng điểm ngắt cột khi xuất Word.
 3. **Phân trang & Tùy chỉnh vừa 1 trang cho từng bài:**
    - **Mỗi bài hát trong danh sách nằm trong 1 trang Word riêng** khi xuất gộp thành **1 file Word duy nhất**.
    - Nếu bài đang chọn quá dài có nguy cơ bị tràn trang, người dùng chỉnh ngay cho riêng bài đó:
-     - **Tùy chỉnh cỡ chữ** (mặc định Tiêu đề `24 pt`, Lời/Cấu trúc `20 pt`, có thể hạ xuống `18`, `16`, `14`...).
-     - **Bật chia làm 2 cột** (vẫn giữ Tiêu đề căn giữa ngang toàn trang, phần lời chia 2 cột trái–phải).
+     - **Tùy chỉnh cỡ chữ & font (chọn list hoặc nhập tay):** Mặc định Tiêu đề `24 pt`, Lời/Cấu trúc `20 pt`, hỗ trợ chọn nhanh hoặc gõ tay bất kỳ cỡ chữ (`8–48 pt`) và tên font cài trên máy.
+     - **Bật chia làm 2 cột** (vẫn giữ Tiêu đề căn giữa ngang toàn trang, phần lời chia 2 cột trái–phải ngang hàng tuyệt đối từ dòng đầu tiên; chế độ **Tự động** ưu tiên chia cân theo khổ và tự cân lại theo dòng nếu gặp đoạn quá dài; có nút gọn **`◀ / ▶`** dịch điểm chia **từng dòng một** khi cần tinh chỉnh tay, bấm nút giữa để về **Tự động**).
 4. Các quy tắc hiển thị & xuất Word mặc định:
    - **Tiêu đề từng bài:** Cỡ **24** (tùy chỉnh được), **in đậm**, **căn giữa**.
    - **Cấu trúc bài hát** (`Bright`, `Bridge`, `Chorus`, `Điệp khúc`, `ĐK`, `Verse`, `Phiên khúc`, `Pre-Chorus`, `Intro`, `Outro`, `Tag`, `Ending`, `Coda`...): **In đậm + viết nghiêng**, cùng cỡ chữ lời (mặc định **20**), lề trái.

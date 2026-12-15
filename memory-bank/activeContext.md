@@ -16,6 +16,36 @@
 - **Sửa lỗi Tk `image "pyimage1" doesn't exist` (2026-12-15):** CTkLabel không xóa ảnh Tk bên dưới khi truyền `image=None`; nay đặt `image=""` để xóa handle Tcl trước khi cập nhật text/ảnh mới, đồng thời giữ CTkImage cũ đến hết thao tác. Test riêng 3/3 pass; toàn bộ 14/18 pass, 4 test tích hợp COM/Tk còn bị chặn bởi môi trường.
 - **Chọn nền từ thumbnail slide đầu (2026-12-15):** Có thể bấm thumbnail để chọn ảnh nền, bấm lại để bỏ chọn. Preview worker xuất thêm ảnh slide 1 đã xóa text trên bản sao tạm, cache độc lập; khi ghép, ảnh này được gán làm nền cho mọi slide trong khi shape/text còn nguyên. Không chọn nền vẫn giữ luồng ghép nguyên gốc. Đã thêm test COM end-to-end và Tk UI; kết quả mới nhất 22/22 pass khi chạy ngoài sandbox có quyền dùng PowerPoint/Tk.
 - **Điều tra phản hồi nền không được áp (2026-12-15):** Nguyên nhân: chỉ đặt `Background.Fill` không che được artwork phủ slide trên Master/slide. Khi chọn nền, giờ xóa shape textless phủ gần toàn bộ canvas, thêm ảnh làm slide-level shape ở phía sau nội dung nhưng trên Master. Test COM end-to-end tạo deck có cả master artwork và shape nền slide, trích nền thumbnail, ghép rồi xác minh pixel và text; test Tk click/chuyển tham số cũng đạt. Có status ghép báo tên nền. Full suite: **22/22 pass trong 11.03 giây**.
+- **Review code toàn dự án (2026-12-15):** Đã ghi báo cáo chi tiết vào [CODE_REVIEW.md](file:///d:/CODE/python/tool_slide/CODE_REVIEW.md) (`22/22` test pass qua `python -m pytest`).
+- **Hoàn thành cải tiến chia 2 cột cân bằng & Live Preview 2 cột cho Tab 2 (2026-12-15):**
+  - `core/chord_cleaner.py`: Đã thêm `split_body_into_stanzas` và `split_lines_for_two_columns` tự tách đoạn/khổ và chia cân bằng ~50/50 (không cắt đôi khổ nhạc), hỗ trợ `column_split_index` để dịch điểm chia theo đoạn.
+  - `core/word_exporter.py`: Khi `columns == 2`, chèn `WD_BREAK.COLUMN` (`<w:br w:type="column"/>`) đúng giữa Cột 1 và Cột 2, tránh Word dồn 8/10 bài sang cột 1.
+  - `ui/chord_tab.py`: Khi chọn `2 cột`, Live Preview hiển thị Tiêu đề căn giữa phía trên và 2 khung lời trái–phải song song khớp 100% với Word; có cụm nút gọn `◀ Tự động ▶` để dịch điểm chia cột theo từng đoạn.
+  - Kiểm thử hồi quy toàn bộ: **25/25 pass trong 15.12 giây** (cô lập hoàn toàn trong Tab 2, không ảnh hưởng Tab 1).
+- **Hoàn thành khắc phục Nhóm 1 (ổn định PowerPoint COM & UI) theo `CODE_REVIEW.md` (2026-12-15):**
+  - `core/ppt_merger.py`: Chuyển `merge_presentations` sang `run_in_ppt_worker` (hết xung đột 2 tiến trình COM, tăng tốc ghép) và tự xóa file tạm `.__tmp_merge_*` khi lỗi.
+  - `core/ppt_preview.py`: `_clear_slide_text_shapes` xóa đệ quy chữ trong `Group` và `Table`, nâng cache version lên `slide1-v2`.
+  - `ui/ppt_tab.py`, `ui/chord_tab.py`, `ui/app.py`: Bảo vệ `self.after()` qua `_safe_after` + `winfo_exists()`, sửa thứ tự giữ tham chiếu ảnh trong `SlidePreviewDialog._show_slide`, ẩn cửa sổ ngay khi đóng app trước lúc tắt COM worker, và chặn ký tự cấm Windows trong tên file đầu ra.
+  - Thêm `pytest.ini` (`pythonpath = .`) và 2 unit test mới. Full suite: **27/27 pass trong 11.73 giây** khi chạy trực tiếp `.\.venv\Scripts\pytest.exe`.
+- **Hoàn thành Giai đoạn 5I — Sửa lệch đỉnh Cột 2, chia cột từng dòng & nhập tay cỡ chữ/font (2026-12-15):**
+  - `core/word_exporter.py`: Đưa `WD_BREAK.COLUMN` lên run đầu tiên của paragraph đầu Cột 2 (`leading_column_break=True`) để dòng đầu Cột 1 và Cột 2 ngang hàng tuyệt đối trong Word (không còn dòng trống vô hình ở đỉnh Cột 2).
+  - `core/chord_cleaner.py`: `split_lines_for_two_columns` hỗ trợ `column_split_line` chỉnh từng dòng, tự cân bằng theo trọng số dòng thực tế (có tính wrap), tự động chuyển sang cân theo dòng nếu có đoạn giữa quá dài, và cắt dòng trống đầu/cuối mỗi cột.
+  - `ui/chord_tab.py`: Nút `◀ / ▶` dịch chính xác từng dòng (`Dòng X/Y` / `Tự động`); đổi `Cỡ chữ lời` và `Font` sang `CTkComboBox` hỗ trợ vừa chọn nhanh vừa nhập tay trực tiếp.
+  - Kiểm thử hồi quy toàn bộ: **27/27 pass trong 12.35 giây**.
+- **Hoàn thành Giai đoạn 5J — Cải tiến UX danh sách file PowerPoint (Tab 1, 2026-12-15):**
+  - `ui/ppt_tab.py`: Bỏ 3 nút rời (`Lên`, `Xuống`, `Xóa file`) trên toolbar, giữ lại đếm số file + gợi ý ngắn + nút **`Xóa hết`**.
+  - Mỗi dòng file có sẵn tay cầm kéo thả **`⋮⋮`** (hỗ trợ Drag & Drop lên/xuống đổi thứ tự trực tiếp, đồng bộ dải thumbnail preview khi thả) và cụm nút icon 1 chạm **`▲` `▼` `✕`** ngay bên phải dòng.
+  - Kiểm thử hồi quy toàn bộ: **28/28 pass trong 14.01 giây** (đã thêm test UI cho nút từng dòng, kéo thả và `Xóa hết`).
+- **Hoàn thành Giai đoạn 5K — Nâng cấp hiệu ứng hover & kéo thả nổi (floating drag) hoán đổi trực tiếp 2 dòng (Tab 1, 2026-12-15):**
+  - `ui/ppt_tab.py`: Đổi con trỏ sang `hand2` gọn gàng với hiệu ứng hover nền nhẹ (`#F1F5F9`); nhấn giữ và kéo dòng hiện thẻ nổi (`tk.Toplevel` `overrideredirect`, viền xanh, độ mờ nhẹ) bay mượt theo chuột, vị trí gốc mờ đi; rê vào dòng đích tô nổi viền xanh + nền nhấn; thả chuột hoán đổi trực tiếp 2 dòng và nháy highlight xanh lá nhẹ (`260ms`) xác nhận, đồng bộ dải preview.
+  - Kiểm thử hồi quy toàn bộ: **28/28 pass**.
+- **Hoàn thành Giai đoạn 5L — Tối ưu hiệu năng UI, hạn chế vẽ lại thừa (2026-12-15):**
+  - `ui/ppt_tab.py`: Hover và kéo thả chỉ cập nhật visual đúng 1–2 dòng thay đổi qua `_update_row_visual(idx)` (bỏ gọi `_refresh_list()` + `_update_controls_state()` toàn danh sách); lọc `<Leave>` giả khi di chuột giữa nhãn con cùng dòng; cache tọa độ dòng/ghost 1 lần khi bắt đầu kéo; cache state các nút và `card["selected"]` để không gọi `CTkWidget.configure()` vẽ lại canvas khi giá trị không đổi.
+  - `ui/chord_tab.py`: Debounce `_update_preview()` 90ms khi gõ phím; gõ lời không gọi `_refresh_song_pills()`; cache state các nút và nhãn `lbl_fit`.
+  - Kiểm thử hồi quy toàn bộ: **28/28 pass**.
+- **Hoàn thành Giai đoạn 5M — Cuộn danh sách khi đang kéo & mở rộng không gian danh sách file PowerPoint (2026-12-15):**
+  - `ui/ppt_tab.py`: Hỗ trợ vừa giữ kéo vừa lăn chuột (`<MouseWheel>`) và tự động cuộn (auto-scroll) khi kéo sát mép trên/dưới danh sách (`28px`), tự cập nhật tọa độ dòng và dòng đích ngay sau khi cuộn; thu gọn nhẹ padding mỗi dòng và thêm nút **`Thu gọn ▾` / `Mở rộng ▴`** ở dải Preview slide đầu để danh sách file tự giãn dài thêm ~140px khi cần sắp xếp nhiều bài.
+  - Kiểm thử hồi quy toàn bộ: **28/28 pass**.
 - Người dùng có thể chạy thử ứng dụng ngay bằng lệnh:
   ```powershell
   .\.venv\Scripts\python.exe main.py

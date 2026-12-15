@@ -87,6 +87,26 @@ def test_merge_validation_errors(tmp_path: Path):
         merge_presentations([bad_file], tmp_path / "out.pptx")
 
 
+def test_merge_cleans_up_temp_output_when_worker_fails(tmp_path: Path, monkeypatch):
+    import core.ppt_merger as merger_mod
+
+    src = tmp_path / "deck.pptx"
+    src2 = tmp_path / "deck2.pptx"
+    src.write_bytes(b"pptx1")
+    src2.write_bytes(b"pptx2")
+
+    def failing_worker(_job):
+        raise RuntimeError("simulated COM failure")
+
+    monkeypatch.setattr(merger_mod, "run_in_ppt_worker", failing_worker)
+
+    with pytest.raises(RuntimeError, match="simulated COM failure"):
+        merge_presentations([src, src2], src)
+
+    assert not (tmp_path / ".__tmp_merge_deck.pptx").exists()
+    assert src.read_bytes() == b"pptx1"
+
+
 def test_apply_background_image_targets_every_slide_and_disables_master_background(tmp_path: Path):
     image = tmp_path / "background.png"
     image.write_bytes(b"image")

@@ -94,6 +94,8 @@ class ToolSlideApp(ctk.CTk):
             self.chord_tab.grid(row=0, column=0, sticky="nsew")
 
     def _close_app(self) -> None:
+        self.withdraw()
+        self.update_idletasks()
         shutdown_ppt_worker()
         self.destroy()
 

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 import threading
+import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
@@ -14,6 +16,8 @@ from PIL import Image
 from core.ppt_merger import merge_presentations
 from core.ppt_preview import FirstSlidePreview, render_first_slide_previews, render_presentation_previews
 from ui import theme
+
+_INVALID_FILENAME_RE = re.compile(r'[\\/:*?"<>|]')
 
 
 def _load_ctk_image(png_path: Path, max_w: int, max_h: int) -> ctk.CTkImage:
@@ -196,8 +200,11 @@ class SlidePreviewDialog(ctk.CTkToplevel):
         if not self.slide_pngs:
             return
         self.current_idx = max(0, min(index, len(self.slide_pngs) - 1))
-        self._main_img_ref = _load_ctk_image(self.slide_pngs[self.current_idx], 840, 430)
-        self.lbl_stage.configure(image=self._main_img_ref)
+        previous_img = self._main_img_ref
+        new_img = _load_ctk_image(self.slide_pngs[self.current_idx], 840, 430)
+        self.lbl_stage.configure(image=new_img)
+        self._main_img_ref = new_img
+        del previous_img
         self.lbl_page.configure(text=f"Trang {self.current_idx + 1} / {len(self.slide_pngs)}")
 
         self.btn_prev.configure(state="normal" if self.current_idx > 0 else "disabled")
@@ -236,6 +243,21 @@ class PowerPointMergeTab(ctk.CTkFrame):
         self._empty_preview_label: ctk.CTkLabel | None = None
         self._file_row_widgets: list[dict[str, object]] = []
         self._empty_file_label: ctk.CTkLabel | None = None
+        self._hovered_index: int | None = None
+        self._drag_index: int | None = None
+        self._drag_target_index: int | None = None
+        self._drag_start_y: int = 0
+        self._drag_active = False
+        self._drag_ghost: tk.Toplevel | None = None
+        self._drag_row_bounds: list[tuple[int, int]] = []
+        self._drag_ghost_geom: tuple[int, int, int] = (0, 320, 38)
+        self._drag_autoscroll_id: str | None = None
+        self._drag_autoscroll_dir: int = 0
+        self._drag_last_pointer_y: int = 0
+        self._preview_collapsed = False
+        self._swap_flash_indices: set[int] = set()
+        self._control_states: dict[str, str] = {}
+        self._last_count_text: str = ""
 
         self._cache_root = Path(tempfile.gettempdir()) / "tool_slide_cache"
         self._first_slide_cache_dir = self._cache_root / "first_slide_preview"
@@ -338,26 +360,6 @@ class PowerPointMergeTab(ctk.CTkFrame):
         actions = ctk.CTkFrame(toolbar, fg_color="transparent")
         actions.grid(row=0, column=1, sticky="e")
 
-        btn_cfg = {
-            "font": (theme.FONT_UI, 12),
-            "fg_color": theme.BG_SUBTLE,
-            "hover_color": theme.BG_HOVER,
-            "text_color": theme.TEXT_PRIMARY,
-            "border_width": 1,
-            "border_color": theme.BORDER,
-            "height": 30,
-            "corner_radius": 6,
-        }
-
-        self.btn_up = ctk.CTkButton(actions, text="Lên", width=64, command=self._move_up, **btn_cfg)
-        self.btn_up.pack(side="left", padx=(0, 6))
-
-        self.btn_down = ctk.CTkButton(actions, text="Xuống", width=68, command=self._move_down, **btn_cfg)
-        self.btn_down.pack(side="left", padx=(0, 6))
-
-        self.btn_remove = ctk.CTkButton(actions, text="Xóa file", width=76, command=self._remove_selected, **btn_cfg)
-        self.btn_remove.pack(side="left", padx=(0, 6))
-
         self.btn_clear = ctk.CTkButton(
             actions,
             text="Xóa hết",
@@ -405,13 +407,32 @@ class PowerPointMergeTab(ctk.CTkFrame):
             font=(theme.FONT_UI, 12, "bold"),
             text_color=theme.TEXT_PRIMARY,
         ).grid(row=0, column=0, sticky="w")
+        hdr_right = ctk.CTkFrame(hdr, fg_color="transparent")
+        hdr_right.grid(row=0, column=1, sticky="e")
+
         self.lbl_first_preview_status = ctk.CTkLabel(
-            hdr,
+            hdr_right,
             text="· Không chọn: giữ nguyên định dạng từng file",
             font=(theme.FONT_UI, 12),
             text_color=theme.TEXT_SECONDARY,
         )
-        self.lbl_first_preview_status.grid(row=0, column=1, sticky="e")
+        self.lbl_first_preview_status.pack(side="left", padx=(0, 8))
+
+        self.btn_toggle_preview = ctk.CTkButton(
+            hdr_right,
+            text="Thu gọn ▾",
+            width=82,
+            height=24,
+            font=(theme.FONT_UI, 11),
+            fg_color=theme.BG_SUBTLE,
+            hover_color=theme.BG_HOVER,
+            text_color=theme.TEXT_SECONDARY,
+            border_width=1,
+            border_color=theme.BORDER,
+            corner_radius=5,
+            command=self._toggle_first_slide_preview,
+        )
+        self.btn_toggle_preview.pack(side="left")
 
         self.first_slide_scroll = ctk.CTkScrollableFrame(
             panel,
@@ -595,6 +616,13 @@ class PowerPointMergeTab(ctk.CTkFrame):
         self._refresh_list()
         self._trigger_first_slide_preview()
 
+    def _safe_after(self, callback) -> None:
+        try:
+            if self.winfo_exists():
+                self.after(0, callback)
+        except Exception:
+            pass
+
     def _trigger_first_slide_preview(self) -> None:
         self._first_preview_gen += 1
         generation = self._first_preview_gen
@@ -619,7 +647,7 @@ class PowerPointMergeTab(ctk.CTkFrame):
             try:
                 def _on_progress(done: int, total: int, msg: str) -> None:
                     ratio = (done / total) if total else 0.0
-                    self.after(0, lambda text=msg: self._on_first_preview_progress(generation, ratio, text))
+                    self._safe_after(lambda text=msg: self._on_first_preview_progress(generation, ratio, text))
 
                 previews = render_first_slide_previews(
                     sources,
@@ -627,20 +655,22 @@ class PowerPointMergeTab(ctk.CTkFrame):
                     width=320,
                     progress_callback=_on_progress,
                 )
-                self.after(0, lambda: self._on_first_slide_previews_loaded(generation, previews))
+                self._safe_after(lambda: self._on_first_slide_previews_loaded(generation, previews))
             except Exception as exc:
-                self.after(0, lambda err=str(exc): self._on_first_slide_previews_error(generation, err))
+                self._safe_after(lambda err=str(exc): self._on_first_slide_previews_error(generation, err))
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_first_preview_progress(self, generation: int, _ratio: float, message: str) -> None:
+        if not self.winfo_exists():
+            return
         if generation == self._first_preview_gen:
             self.lbl_first_preview_status.configure(text=f"· {message}")
 
     def _on_first_slide_previews_loaded(
         self, generation: int, previews: list[FirstSlidePreview]
     ) -> None:
-        if generation != self._first_preview_gen:
+        if not self.winfo_exists() or generation != self._first_preview_gen:
             return
         self._first_slide_previews = {item.source_path.resolve(): item for item in previews}
         valid_sources = {path.resolve() for path in self.file_paths}
@@ -661,7 +691,7 @@ class PowerPointMergeTab(ctk.CTkFrame):
         self._refresh_first_slide_cards()
 
     def _on_first_slide_previews_error(self, generation: int, error_msg: str) -> None:
-        if generation != self._first_preview_gen:
+        if not self.winfo_exists() or generation != self._first_preview_gen:
             return
         self.lbl_first_preview_status.configure(
             text=f"· Không tạo được preview: {error_msg}",
@@ -716,10 +746,12 @@ class PowerPointMergeTab(ctk.CTkFrame):
                 card["preview_path"] = preview_path
                 card["has_result"] = has_result
             selected = self._selected_background_source == source.resolve()
-            card["frame"].configure(
-                border_width=2 if selected else 1,
-                border_color=theme.ACCENT if selected else theme.BORDER,
-            )
+            if card.get("selected") != selected:
+                card["frame"].configure(
+                    border_width=2 if selected else 1,
+                    border_color=theme.ACCENT if selected else theme.BORDER,
+                )
+                card["selected"] = selected
 
     def _create_first_slide_card(self) -> dict[str, object]:
         frame = ctk.CTkFrame(
@@ -762,6 +794,15 @@ class PowerPointMergeTab(ctk.CTkFrame):
             "grid_column": None,
         }
 
+    def _toggle_first_slide_preview(self) -> None:
+        self._preview_collapsed = not self._preview_collapsed
+        if self._preview_collapsed:
+            self.first_slide_scroll.grid_forget()
+            self.btn_toggle_preview.configure(text="Mở rộng ▴")
+        else:
+            self.first_slide_scroll.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 12))
+            self.btn_toggle_preview.configure(text="Thu gọn ▾")
+
     def _toggle_background_selection(self, frame) -> None:
         card = next((item for item in self._first_slide_cards if item["frame"] is frame), None)
         if card is None or not isinstance(card.get("source"), Path):
@@ -803,7 +844,11 @@ class PowerPointMergeTab(ctk.CTkFrame):
 
     def _refresh_list(self) -> None:
         count = len(self.file_paths)
-        self.lbl_count.configure(text=f"{count} file đã chọn")
+        hint = " · Kéo thả hoặc bấm ▲ ▼ để đổi thứ tự" if count >= 2 else ""
+        count_text = f"{count} file đã chọn{hint}"
+        if count_text != self._last_count_text:
+            self.lbl_count.configure(text=count_text)
+            self._last_count_text = count_text
 
         if count == 0:
             while self._file_row_widgets:
@@ -839,103 +884,432 @@ class PowerPointMergeTab(ctk.CTkFrame):
             border_color=theme.BORDER_LIGHT,
             corner_radius=6,
         )
-        row.grid_columnconfigure(1, weight=1)
-        num_lbl = ctk.CTkLabel(row, text="", font=(theme.FONT_UI, 12, "bold"), width=34)
-        num_lbl.grid(row=0, column=0, padx=(10, 8), pady=8)
+        row.grid_columnconfigure(2, weight=1)
+
+        drag_lbl = ctk.CTkLabel(
+            row,
+            text="⋮⋮",
+            font=(theme.FONT_UI, 13, "bold"),
+            text_color=theme.TEXT_MUTED,
+            width=22,
+            cursor="hand2",
+        )
+        drag_lbl.grid(row=0, column=0, padx=(8, 2), pady=4)
+
+        num_lbl = ctk.CTkLabel(row, text="", font=(theme.FONT_UI, 12, "bold"), width=30, cursor="hand2")
+        num_lbl.grid(row=0, column=1, padx=(2, 8), pady=4)
+
         name_lbl = ctk.CTkLabel(
             row,
             text="",
             font=(theme.FONT_UI, 13),
             text_color=theme.TEXT_PRIMARY,
             anchor="w",
+            cursor="hand2",
         )
-        name_lbl.grid(row=0, column=1, sticky="ew", pady=8)
+        name_lbl.grid(row=0, column=2, sticky="ew", pady=4)
+
         dir_lbl = ctk.CTkLabel(
             row,
             text="",
             font=(theme.FONT_UI, 11),
             text_color=theme.TEXT_MUTED,
             anchor="e",
+            cursor="hand2",
         )
-        dir_lbl.grid(row=0, column=2, padx=(10, 12), pady=8)
+        dir_lbl.grid(row=0, column=3, padx=(10, 10), pady=4)
+
+        action_box = ctk.CTkFrame(row, fg_color="transparent")
+        action_box.grid(row=0, column=4, padx=(0, 8), pady=3, sticky="e")
+
+        icon_btn_cfg = {
+            "width": 28,
+            "height": 26,
+            "font": (theme.FONT_UI, 11, "bold"),
+            "fg_color": theme.BG_SUBTLE,
+            "hover_color": theme.BG_HOVER,
+            "text_color": theme.TEXT_PRIMARY,
+            "border_width": 1,
+            "border_color": theme.BORDER,
+            "corner_radius": 5,
+        }
+        btn_up = ctk.CTkButton(action_box, text="▲", **icon_btn_cfg)
+        btn_up.pack(side="left", padx=(0, 4))
+
+        btn_down = ctk.CTkButton(action_box, text="▼", **icon_btn_cfg)
+        btn_down.pack(side="left", padx=(0, 6))
+
+        btn_delete = ctk.CTkButton(
+            action_box,
+            text="✕",
+            width=28,
+            height=26,
+            font=(theme.FONT_UI, 11, "bold"),
+            fg_color="transparent",
+            hover_color="#FEE2E2",
+            text_color=theme.DANGER,
+            border_width=1,
+            border_color="#FCA5A5",
+            corner_radius=5,
+        )
+        btn_delete.pack(side="left")
+
         row_data: dict[str, object] = {
             "frame": row,
+            "drag": drag_lbl,
             "number": num_lbl,
             "name": name_lbl,
             "directory": dir_lbl,
+            "btn_up": btn_up,
+            "btn_down": btn_down,
+            "btn_delete": btn_delete,
+            "up_state": None,
+            "down_state": None,
+            "del_state": None,
             "path": None,
-            "selected": None,
+            "visual_state": None,
             "grid_row": None,
         }
-        for widget in (row, num_lbl, name_lbl, dir_lbl):
-            widget.bind("<Button-1>", lambda _event, item=row_data: self._select_file_row(item))
+        btn_up.configure(command=lambda item=row_data: self._move_row_widget(item, -1))
+        btn_down.configure(command=lambda item=row_data: self._move_row_widget(item, 1))
+        btn_delete.configure(command=lambda item=row_data: self._remove_row_widget(item))
+
+        for widget in (row, drag_lbl, num_lbl, name_lbl, dir_lbl):
+            widget.bind("<Enter>", lambda _event, item=row_data: self._on_row_enter(item))
+            widget.bind("<Leave>", lambda _event, item=row_data: self._on_row_leave(item))
+            widget.bind("<ButtonPress-1>", lambda event, item=row_data: self._on_row_drag_start(item, event))
+            widget.bind("<B1-Motion>", self._on_row_drag_motion)
+            widget.bind("<ButtonRelease-1>", self._on_row_drag_end)
+            widget.bind("<MouseWheel>", self._on_drag_mousewheel)
         return row_data
 
     def _update_file_row(self, idx: int, path: Path, row_data: dict[str, object]) -> None:
-        is_selected = idx == self.selected_index
         row = row_data["frame"]
         if row_data["grid_row"] != idx:
-            row.grid(row=idx, column=0, sticky="ew", pady=(0, 6), padx=4)
+            row.grid(row=idx, column=0, sticky="ew", pady=(0, 4), padx=4)
             row_data["grid_row"] = idx
         if row_data["path"] != path:
             parent_str = str(path.parent)
-            if len(parent_str) > 42:
-                parent_str = "..." + parent_str[-39:]
+            if len(parent_str) > 36:
+                parent_str = "..." + parent_str[-33:]
             row_data["name"].configure(text=path.name)
             row_data["directory"].configure(text=parent_str)
             row_data["path"] = path
         if row_data.get("number_text") != f"{idx + 1:02d}":
             row_data["number"].configure(text=f"{idx + 1:02d}")
             row_data["number_text"] = f"{idx + 1:02d}"
-        if row_data["selected"] != is_selected:
-            row.configure(
-                fg_color=theme.BG_SELECTED if is_selected else theme.BG_SURFACE,
-                border_color=theme.ACCENT if is_selected else theme.BORDER_LIGHT,
-            )
-            row_data["number"].configure(text_color=theme.ACCENT if is_selected else theme.TEXT_MUTED)
-            row_data["name"].configure(font=(theme.FONT_UI, 13, "bold" if is_selected else "normal"))
-            row_data["selected"] = is_selected
+        self._update_row_visual(idx)
 
-    def _select_file_row(self, row_data: dict[str, object]) -> None:
-        try:
-            index = self._file_row_widgets.index(row_data)
-        except ValueError:
+    def _update_row_visual(self, idx: int | None) -> None:
+        if idx is None or not (0 <= idx < len(self._file_row_widgets)):
             return
-        self._select_row(index)
+        row_data = self._file_row_widgets[idx]
+        row = row_data["frame"]
 
-    def _select_row(self, index: int) -> None:
+        if self._drag_active and idx == self._drag_index:
+            visual_state = "dragging_source"
+        elif self._drag_active and idx == self._drag_target_index:
+            visual_state = "drop_target"
+        elif idx in self._swap_flash_indices:
+            visual_state = "swapped"
+        elif idx == self.selected_index:
+            visual_state = "selected"
+        elif idx == self._hovered_index and not self._drag_active:
+            visual_state = "hover"
+        else:
+            visual_state = "normal"
+
+        if row_data["visual_state"] != visual_state:
+            if visual_state == "dragging_source":
+                row.configure(fg_color=theme.BG_SUBTLE, border_color=theme.BORDER, border_width=1)
+                row_data["drag"].configure(text_color=theme.TEXT_MUTED)
+                row_data["number"].configure(text_color=theme.TEXT_MUTED)
+                row_data["name"].configure(text_color=theme.TEXT_MUTED, font=(theme.FONT_UI, 13))
+            elif visual_state == "drop_target":
+                row.configure(fg_color=theme.BG_SELECTED, border_color=theme.ACCENT, border_width=2)
+                row_data["drag"].configure(text_color=theme.ACCENT)
+                row_data["number"].configure(text_color=theme.ACCENT)
+                row_data["name"].configure(text_color=theme.ACCENT, font=(theme.FONT_UI, 13, "bold"))
+            elif visual_state == "swapped":
+                row.configure(fg_color=theme.SUCCESS_BG, border_color=theme.SUCCESS, border_width=2)
+                row_data["drag"].configure(text_color=theme.SUCCESS)
+                row_data["number"].configure(text_color=theme.SUCCESS)
+                row_data["name"].configure(text_color=theme.TEXT_PRIMARY, font=(theme.FONT_UI, 13, "bold"))
+            elif visual_state == "selected":
+                row.configure(fg_color="#EFF6FF", border_color=theme.ACCENT, border_width=1)
+                row_data["drag"].configure(text_color=theme.ACCENT)
+                row_data["number"].configure(text_color=theme.ACCENT)
+                row_data["name"].configure(text_color=theme.TEXT_PRIMARY, font=(theme.FONT_UI, 13, "bold"))
+            elif visual_state == "hover":
+                row.configure(fg_color=theme.BG_SUBTLE, border_color=theme.BORDER, border_width=1)
+                row_data["drag"].configure(text_color=theme.TEXT_SECONDARY)
+                row_data["number"].configure(text_color=theme.TEXT_SECONDARY)
+                row_data["name"].configure(text_color=theme.TEXT_PRIMARY, font=(theme.FONT_UI, 13))
+            else:
+                row.configure(fg_color=theme.BG_SURFACE, border_color=theme.BORDER_LIGHT, border_width=1)
+                row_data["drag"].configure(text_color=theme.TEXT_MUTED)
+                row_data["number"].configure(text_color=theme.TEXT_MUTED)
+                row_data["name"].configure(text_color=theme.TEXT_PRIMARY, font=(theme.FONT_UI, 13))
+            row_data["visual_state"] = visual_state
+
+    def _row_index(self, row_data: dict[str, object]) -> int | None:
+        try:
+            return self._file_row_widgets.index(row_data)
+        except ValueError:
+            return None
+
+    def _on_row_enter(self, row_data: dict[str, object]) -> None:
+        if self._is_busy or self._drag_active:
+            return
+        idx = self._row_index(row_data)
+        if idx is not None and self._hovered_index != idx:
+            old_hovered = self._hovered_index
+            self._hovered_index = idx
+            self._update_row_visual(old_hovered)
+            self._update_row_visual(idx)
+
+    def _on_row_leave(self, row_data: dict[str, object]) -> None:
+        if self._drag_active:
+            return
+        idx = self._row_index(row_data)
+        if idx is None or self._hovered_index != idx:
+            return
+        # Ignore synthetic <Leave> when moving between child labels inside the same row
+        frame = row_data["frame"]
+        try:
+            px, py = frame.winfo_pointerxy()
+            rx, ry = frame.winfo_rootx(), frame.winfo_rooty()
+            if rx <= px <= rx + frame.winfo_width() and ry <= py <= ry + frame.winfo_height():
+                return
+        except Exception:
+            pass
+        self._hovered_index = None
+        self._update_row_visual(idx)
+
+    def _refresh_drag_row_bounds(self) -> None:
+        self._drag_row_bounds = [
+            (item["frame"].winfo_rooty(), item["frame"].winfo_rooty() + item["frame"].winfo_height())
+            for item in self._file_row_widgets
+        ]
+
+    def _update_drag_target_for_y(self, pointer_y: int) -> None:
+        list_top = self.scroll_list.winfo_rooty()
+        list_bottom = list_top + self.scroll_list.winfo_height()
+        target_index: int | None = None
+        if list_top <= pointer_y <= list_bottom:
+            for idx, (top, bottom) in enumerate(self._drag_row_bounds):
+                if top <= pointer_y <= bottom:
+                    target_index = idx if idx != self._drag_index else None
+                    break
+
+        if target_index != self._drag_target_index:
+            old_target = self._drag_target_index
+            self._drag_target_index = target_index
+            self._update_row_visual(old_target)
+            self._update_row_visual(target_index)
+
+    def _scroll_file_list_while_dragging(self, units: int) -> None:
+        canvas = getattr(self.scroll_list, "_parent_canvas", None)
+        if canvas is None or units == 0:
+            return
+        canvas.yview_scroll(units, "units")
+        self.scroll_list.update_idletasks()
+        self._refresh_drag_row_bounds()
+        self._update_drag_target_for_y(self._drag_last_pointer_y)
+
+    def _on_drag_mousewheel(self, event):
+        if not self._drag_active:
+            return None
+        delta = getattr(event, "delta", 0)
+        if delta == 0:
+            return "break"
+        units = -1 if delta > 0 else 1
+        self._scroll_file_list_while_dragging(units * 2)
+        return "break"
+
+    def _start_drag_autoscroll(self, direction: int) -> None:
+        self._drag_autoscroll_dir = direction
+        if self._drag_autoscroll_id is None:
+            self._drag_autoscroll_id = self.after(55, self._run_drag_autoscroll)
+
+    def _stop_drag_autoscroll(self) -> None:
+        self._drag_autoscroll_dir = 0
+        if self._drag_autoscroll_id is not None:
+            try:
+                self.after_cancel(self._drag_autoscroll_id)
+            except Exception:
+                pass
+            self._drag_autoscroll_id = None
+
+    def _run_drag_autoscroll(self) -> None:
+        self._drag_autoscroll_id = None
+        if not self._drag_active or self._drag_autoscroll_dir == 0 or not self.winfo_exists():
+            return
+        self._scroll_file_list_while_dragging(self._drag_autoscroll_dir)
+        self._drag_autoscroll_id = self.after(55, self._run_drag_autoscroll)
+
+    def _show_drag_ghost(self, index: int, y_root: int) -> None:
+        self._destroy_drag_ghost()
+        if not (0 <= index < len(self.file_paths)):
+            return
+        path = self.file_paths[index]
+        row_frame = self._file_row_widgets[index]["frame"]
+        width = max(320, row_frame.winfo_width())
+        height = max(34, row_frame.winfo_height())
+        x_pos = row_frame.winfo_rootx()
+        self._drag_ghost_geom = (x_pos, width, height)
+        self._refresh_drag_row_bounds()
+
+        ghost = tk.Toplevel(self)
+        ghost.overrideredirect(True)
+        try:
+            ghost.attributes("-topmost", True)
+            ghost.attributes("-alpha", 0.94)
+        except tk.TclError:
+            pass
+        ghost.configure(bg=theme.ACCENT)
+
+        inner = tk.Frame(ghost, bg=theme.BG_SURFACE, padx=10, pady=5)
+        inner.pack(fill="both", expand=True, padx=2, pady=2)
+
+        tk.Label(
+            inner,
+            text=f"⋮⋮  {index + 1:02d}   {path.name}",
+            bg=theme.BG_SURFACE,
+            fg=theme.TEXT_PRIMARY,
+            font=(theme.FONT_UI, 11, "bold"),
+            anchor="w",
+        ).pack(side="left", fill="x", expand=True)
+
+        ghost.geometry(f"{width}x{height}+{x_pos}+{max(0, y_root - height // 2)}")
+        self._drag_ghost = ghost
+
+    def _move_drag_ghost(self, y_root: int) -> None:
+        if self._drag_ghost is None or not self._drag_ghost.winfo_exists():
+            return
+        x_pos, width, height = self._drag_ghost_geom
+        self._drag_ghost.geometry(f"{width}x{height}+{x_pos}+{max(0, y_root - height // 2)}")
+
+    def _destroy_drag_ghost(self) -> None:
+        self._stop_drag_autoscroll()
+        self._drag_row_bounds.clear()
+        if self._drag_ghost is not None:
+            try:
+                if self._drag_ghost.winfo_exists():
+                    self._drag_ghost.destroy()
+            except Exception:
+                pass
+            self._drag_ghost = None
+
+    def _on_row_drag_start(self, row_data: dict[str, object], event=None) -> None:
         if self._is_busy:
             return
+        index = self._row_index(row_data)
+        if index is None:
+            return
+        old_selected = self.selected_index
+        self._drag_index = index
+        self._drag_target_index = None
+        self._drag_active = False
+        self._drag_start_y = event.y_root if event is not None else 0
+        self._drag_last_pointer_y = self._drag_start_y
         self.selected_index = index
-        self._refresh_list()
+        self._update_row_visual(old_selected)
+        self._update_row_visual(index)
 
-    def _move_up(self) -> None:
-        if self.selected_index is None or self.selected_index <= 0:
+    def _on_row_drag_motion(self, event) -> None:
+        if self._is_busy or self._drag_index is None or len(self._file_row_widgets) < 2:
             return
-        i = self.selected_index
-        self.file_paths[i - 1], self.file_paths[i] = self.file_paths[i], self.file_paths[i - 1]
-        self.selected_index = i - 1
+        pointer_y = event.y_root
+        self._drag_last_pointer_y = pointer_y
+        if not self._drag_active:
+            if abs(pointer_y - self._drag_start_y) < 4:
+                return
+            self._drag_active = True
+            old_hovered = self._hovered_index
+            self._hovered_index = None
+            self._show_drag_ghost(self._drag_index, pointer_y)
+            self._update_row_visual(old_hovered)
+            self._update_row_visual(self._drag_index)
+
+        self._move_drag_ghost(pointer_y)
+        self._update_drag_target_for_y(pointer_y)
+
+        list_top = self.scroll_list.winfo_rooty()
+        list_bottom = list_top + self.scroll_list.winfo_height()
+        edge_zone = 28
+        if pointer_y < list_top + edge_zone:
+            self._start_drag_autoscroll(-1)
+        elif pointer_y > list_bottom - edge_zone:
+            self._start_drag_autoscroll(1)
+        else:
+            self._stop_drag_autoscroll()
+
+    def _on_row_drag_end(self, _event=None) -> None:
+        self._destroy_drag_ghost()
+        if self._drag_index is None:
+            return
+        src = self._drag_index
+        dst = self._drag_target_index
+        was_active = self._drag_active
+        self._drag_index = None
+        self._drag_target_index = None
+        self._drag_active = False
+
+        if was_active and dst is not None and dst != src:
+            self._swap_files(src, dst)
+        else:
+            self._update_row_visual(src)
+            self._update_row_visual(dst)
+
+    def _swap_files(self, idx_a: int, idx_b: int) -> None:
+        if idx_a == idx_b:
+            return
+        if not (0 <= idx_a < len(self.file_paths) and 0 <= idx_b < len(self.file_paths)):
+            return
+        self.file_paths[idx_a], self.file_paths[idx_b] = self.file_paths[idx_b], self.file_paths[idx_a]
+        self.selected_index = idx_b
+        self._swap_flash_indices = {idx_a, idx_b}
         self._refresh_list()
         self._refresh_first_slide_cards()
+        self._safe_after(lambda: self.after(260, self._clear_swap_flash))
 
-    def _move_down(self) -> None:
-        if self.selected_index is None or self.selected_index >= len(self.file_paths) - 1:
+    def _clear_swap_flash(self) -> None:
+        if not self.winfo_exists():
             return
-        i = self.selected_index
-        self.file_paths[i + 1], self.file_paths[i] = self.file_paths[i], self.file_paths[i + 1]
-        self.selected_index = i + 1
-        self._refresh_list()
-        self._refresh_first_slide_cards()
+        if self._swap_flash_indices:
+            flashed = list(self._swap_flash_indices)
+            self._swap_flash_indices.clear()
+            for idx in flashed:
+                self._update_row_visual(idx)
 
-    def _remove_selected(self) -> None:
-        if self.selected_index is None or not self.file_paths:
+    def _move_row_widget(self, row_data: dict[str, object], delta: int) -> None:
+        if self._is_busy:
             return
-        removed_index = self.selected_index
-        self._file_row_widgets.pop(removed_index)["frame"].destroy()
-        del self.file_paths[removed_index]
+        index = self._row_index(row_data)
+        if index is None:
+            return
+        target = index + delta
+        if 0 <= target < len(self.file_paths):
+            self._swap_files(index, target)
+
+    def _remove_row_widget(self, row_data: dict[str, object]) -> None:
+        if self._is_busy:
+            return
+        index = self._row_index(row_data)
+        if index is None:
+            return
+        self._remove_at(index)
+
+    def _remove_at(self, index: int) -> None:
+        if not (0 <= index < len(self.file_paths)):
+            return
+        self._file_row_widgets.pop(index)["frame"].destroy()
+        del self.file_paths[index]
+        self._hovered_index = None
         if not self.file_paths:
             self.selected_index = None
-        elif self.selected_index >= len(self.file_paths):
+        elif self.selected_index is not None and self.selected_index >= len(self.file_paths):
             self.selected_index = len(self.file_paths) - 1
         self._refresh_list()
         self._trigger_first_slide_preview()
@@ -943,33 +1317,52 @@ class PowerPointMergeTab(ctk.CTkFrame):
     def _clear_all(self) -> None:
         if not self.file_paths:
             return
+        self._destroy_drag_ghost()
         self.file_paths.clear()
         self.selected_index = None
+        self._hovered_index = None
+        self._drag_index = None
+        self._drag_target_index = None
+        self._drag_active = False
+        self._swap_flash_indices.clear()
         self._refresh_list()
         self._trigger_first_slide_preview()
 
+    def _set_btn_state(self, key: str, btn: ctk.CTkButton, state: str) -> None:
+        if self._control_states.get(key) != state:
+            btn.configure(state=state)
+            self._control_states[key] = state
+
     def _update_controls_state(self) -> None:
-        has_files = len(self.file_paths) > 0
-        has_sel = self.selected_index is not None and has_files
+        count = len(self.file_paths)
+        has_files = count > 0
         disabled_all = self._is_busy
         has_output = self.last_output_path is not None and self.last_output_path.exists()
 
-        self.btn_pick_batch.configure(state="disabled" if disabled_all else "normal")
-        self.btn_add_more.configure(state="disabled" if disabled_all else "normal")
-        self.btn_folder.configure(state="disabled" if disabled_all else "normal")
-        self.btn_merge.configure(state="normal" if (has_files and not disabled_all) else "disabled")
-        self.btn_clear.configure(state="normal" if (has_files and not disabled_all) else "disabled")
+        self._set_btn_state("pick", self.btn_pick_batch, "disabled" if disabled_all else "normal")
+        self._set_btn_state("add", self.btn_add_more, "disabled" if disabled_all else "normal")
+        self._set_btn_state("folder", self.btn_folder, "disabled" if disabled_all else "normal")
+        self._set_btn_state("merge", self.btn_merge, "normal" if (has_files and not disabled_all) else "disabled")
+        self._set_btn_state("clear", self.btn_clear, "normal" if (has_files and not disabled_all) else "disabled")
 
-        can_up = has_sel and not disabled_all and (self.selected_index or 0) > 0
-        can_down = has_sel and not disabled_all and (self.selected_index or 0) < len(self.file_paths) - 1
-        self.btn_up.configure(state="normal" if can_up else "disabled")
-        self.btn_down.configure(state="normal" if can_down else "disabled")
-        self.btn_remove.configure(state="normal" if (has_sel and not disabled_all) else "disabled")
+        for idx, row_data in enumerate(self._file_row_widgets):
+            up_state = "normal" if (not disabled_all and idx > 0) else "disabled"
+            down_state = "normal" if (not disabled_all and idx < count - 1) else "disabled"
+            del_state = "disabled" if disabled_all else "normal"
+            if row_data["up_state"] != up_state:
+                row_data["btn_up"].configure(state=up_state)
+                row_data["up_state"] = up_state
+            if row_data["down_state"] != down_state:
+                row_data["btn_down"].configure(state=down_state)
+                row_data["down_state"] = down_state
+            if row_data["del_state"] != del_state:
+                row_data["btn_delete"].configure(state=del_state)
+                row_data["del_state"] = del_state
 
         dest_state = "normal" if (has_output and not disabled_all) else "disabled"
-        self.btn_preview_dest.configure(state=dest_state)
-        self.btn_open_file.configure(state=dest_state)
-        self.btn_open_folder.configure(state=dest_state)
+        self._set_btn_state("preview_dest", self.btn_preview_dest, dest_state)
+        self._set_btn_state("open_file", self.btn_open_file, dest_state)
+        self._set_btn_state("open_folder", self.btn_open_folder, dest_state)
 
     def _start_merge(self) -> None:
         if not self.file_paths:
@@ -979,6 +1372,12 @@ class PowerPointMergeTab(ctk.CTkFrame):
         out_name = self.entry_output_name.get().strip()
         if not out_name:
             messagebox.showwarning("Thiếu tên file", "Vui lòng nhập tiêu đề / tên file đích.")
+            return
+        if _INVALID_FILENAME_RE.search(out_name):
+            messagebox.showwarning(
+                "Tên file không hợp lệ",
+                'Tên file không được chứa các ký tự: \\ / : * ? " < > |',
+            )
             return
 
         target_dir = self.output_dir or self.file_paths[0].parent
@@ -1019,7 +1418,7 @@ class PowerPointMergeTab(ctk.CTkFrame):
             try:
                 def _on_progress(done: int, total: int, msg: str) -> None:
                     ratio = (done / total) if total else 0.0
-                    self.after(0, lambda: self._on_progress_ui(ratio, msg))
+                    self._safe_after(lambda: self._on_progress_ui(ratio, msg))
 
                 result = merge_presentations(
                     files_copy,
@@ -1027,17 +1426,21 @@ class PowerPointMergeTab(ctk.CTkFrame):
                     progress_callback=_on_progress,
                     background_image_path=background_image_path,
                 )
-                self.after(0, lambda: self._on_merge_success(result))
+                self._safe_after(lambda: self._on_merge_success(result))
             except Exception as exc:
-                self.after(0, lambda err=str(exc): self._on_merge_error(err))
+                self._safe_after(lambda err=str(exc): self._on_merge_error(err))
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_progress_ui(self, ratio: float, msg: str) -> None:
+        if not self.winfo_exists():
+            return
         self.progress.set(ratio)
         self.lbl_status.configure(text=msg, text_color=theme.TEXT_SECONDARY)
 
     def _on_merge_success(self, result: Path) -> None:
+        if not self.winfo_exists():
+            return
         self._is_busy = False
         self.last_output_path = result
         self.progress.set(1.0)
@@ -1048,6 +1451,8 @@ class PowerPointMergeTab(ctk.CTkFrame):
         self._update_controls_state()
 
     def _on_merge_error(self, error_msg: str) -> None:
+        if not self.winfo_exists():
+            return
         self._is_busy = False
         self.progress.set(0)
         self.lbl_status.configure(text=f"Lỗi: {error_msg}", text_color=theme.DANGER)
@@ -1068,7 +1473,7 @@ class PowerPointMergeTab(ctk.CTkFrame):
             try:
                 def _on_progress(done: int, total: int, msg: str) -> None:
                     ratio = (done / total) if total else 0.0
-                    self.after(0, lambda: self._on_progress_ui(ratio, msg))
+                    self._safe_after(lambda: self._on_progress_ui(ratio, msg))
 
                 pngs = render_presentation_previews(
                     target_pptx,
@@ -1076,13 +1481,15 @@ class PowerPointMergeTab(ctk.CTkFrame):
                     width=720,
                     progress_callback=_on_progress,
                 )
-                self.after(0, lambda: self._on_dest_preview_ready(target_pptx, pngs))
+                self._safe_after(lambda: self._on_dest_preview_ready(target_pptx, pngs))
             except Exception as exc:
-                self.after(0, lambda err=str(exc): self._on_dest_preview_error(err))
+                self._safe_after(lambda err=str(exc): self._on_dest_preview_error(err))
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_dest_preview_ready(self, pptx_path: Path, pngs: list[Path]) -> None:
+        if not self.winfo_exists():
+            return
         self._is_busy = False
         self.progress.set(1.0)
         self.lbl_status.configure(
@@ -1096,6 +1503,8 @@ class PowerPointMergeTab(ctk.CTkFrame):
         SlidePreviewDialog(self, pptx_path, pngs)
 
     def _on_dest_preview_error(self, error_msg: str) -> None:
+        if not self.winfo_exists():
+            return
         self._is_busy = False
         self.progress.set(0)
         self.lbl_status.configure(text=f"Lỗi tạo preview: {error_msg}", text_color=theme.DANGER)

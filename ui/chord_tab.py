@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import tkinter as tk
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,9 +11,17 @@ from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
-from core.chord_cleaner import estimate_page_fit, parse_song_lyrics, split_songs_from_text
+from core.chord_cleaner import (
+    ParsedLine,
+    estimate_page_fit,
+    parse_song_lyrics,
+    split_lines_for_two_columns,
+    split_songs_from_text,
+)
 from core.word_exporter import SongInput, export_songs_to_word
 from ui import theme
+
+_INVALID_FILENAME_RE = re.compile(r'[\\/:*?"<>|]')
 
 
 @dataclass
@@ -24,6 +33,7 @@ class SongDraft:
     lyric_font_size: int = 20
     title_font_size: int = 24
     columns: int = 1
+    column_split_line: int | None = None
 
 
 class ChordWordTab(ctk.CTkFrame):
@@ -38,6 +48,11 @@ class ChordWordTab(ctk.CTkFrame):
             self.output_dir = Path.cwd()
         self.last_output_path: Path | None = None
         self._loading_song = False
+        self._last_effective_split: int = 1
+        self._last_total_lines: int = 0
+        self._preview_after_id: str | None = None
+        self._btn_states: dict[str, str] = {}
+        self._last_fit_state: tuple[str, str, str] | None = None
         self._song_pills: list[ctk.CTkButton] = []
         self._song_pill_states: list[tuple[str, bool] | None] = []
 
@@ -160,7 +175,7 @@ class ChordWordTab(ctk.CTkFrame):
             corner_radius=6,
         )
         self.entry_title.grid(row=0, column=1, padx=(0, 14), pady=10, sticky="ew")
-        self.entry_title.bind("<KeyRelease>", lambda _e: self._on_field_changed())
+        self.entry_title.bind("<KeyRelease>", lambda _e: self._on_title_typed())
 
         right_opts = ctk.CTkFrame(cfg, fg_color="transparent")
         right_opts.grid(row=0, column=2, padx=(0, 14), pady=10, sticky="e")
@@ -196,13 +211,14 @@ class ChordWordTab(ctk.CTkFrame):
             text_color=theme.TEXT_SECONDARY,
         ).pack(side="left", padx=(0, 6))
 
-        self.opt_font_size = ctk.CTkOptionMenu(
+        self.opt_font_size = ctk.CTkComboBox(
             right_opts,
             values=["14", "16", "18", "20", "22"],
-            width=68,
+            width=74,
             height=30,
             font=(theme.FONT_UI, 12),
-            fg_color=theme.BG_SUBTLE,
+            fg_color=theme.BG_SURFACE,
+            border_color=theme.BORDER,
             button_color=theme.BORDER,
             button_hover_color=theme.BG_HOVER,
             text_color=theme.TEXT_PRIMARY,
@@ -212,6 +228,9 @@ class ChordWordTab(ctk.CTkFrame):
         )
         self.opt_font_size.set("20")
         self.opt_font_size.pack(side="left", padx=(0, 12))
+        self.opt_font_size.bind("<KeyRelease>", lambda _e: self._on_font_size_changed(self.opt_font_size.get()))
+        self.opt_font_size.bind("<Return>", lambda _e: self._commit_font_size_input())
+        self.opt_font_size.bind("<FocusOut>", lambda _e: self._commit_font_size_input())
 
         ctk.CTkLabel(
             right_opts,
@@ -220,22 +239,26 @@ class ChordWordTab(ctk.CTkFrame):
             text_color=theme.TEXT_SECONDARY,
         ).pack(side="left", padx=(0, 6))
 
-        self.opt_font_name = ctk.CTkOptionMenu(
+        self.opt_font_name = ctk.CTkComboBox(
             right_opts,
-            values=["Times New Roman", "Arial", "Calibri"],
-            width=146,
+            values=["Times New Roman", "Arial", "Calibri", "Tahoma", "Cambria"],
+            width=152,
             height=30,
             font=(theme.FONT_UI, 12),
-            fg_color=theme.BG_SUBTLE,
+            fg_color=theme.BG_SURFACE,
+            border_color=theme.BORDER,
             button_color=theme.BORDER,
             button_hover_color=theme.BG_HOVER,
             text_color=theme.TEXT_PRIMARY,
             dropdown_fg_color=theme.BG_SURFACE,
             dropdown_text_color=theme.TEXT_PRIMARY,
-            command=lambda _v: self._update_preview(),
+            command=self._on_font_name_changed,
         )
         self.opt_font_name.set("Times New Roman")
         self.opt_font_name.pack(side="left", padx=(0, 12))
+        self.opt_font_name.bind("<KeyRelease>", lambda _e: self._on_font_name_changed(self.opt_font_name.get()))
+        self.opt_font_name.bind("<Return>", lambda _e: self._on_font_name_changed(self.opt_font_name.get()))
+        self.opt_font_name.bind("<FocusOut>", lambda _e: self._on_font_name_changed(self.opt_font_name.get()))
 
         self.var_strip_brackets = ctk.BooleanVar(value=False)
         self.chk_strip_brackets = ctk.CTkCheckBox(
@@ -316,7 +339,7 @@ class ChordWordTab(ctk.CTkFrame):
             wrap="word",
         )
         self.txt_input.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 14))
-        self.txt_input.bind("<KeyRelease>", lambda _e: self._on_field_changed())
+        self.txt_input.bind("<KeyRelease>", lambda _e: self._on_lyric_typed())
 
         # Right card: Styled Live Preview
         right = ctk.CTkFrame(
@@ -341,8 +364,39 @@ class ChordWordTab(ctk.CTkFrame):
             text_color=theme.TEXT_PRIMARY,
         ).grid(row=0, column=0, sticky="w")
 
+        right_hdr_controls = ctk.CTkFrame(right_hdr, fg_color="transparent")
+        right_hdr_controls.grid(row=0, column=1, sticky="e")
+
+        self.col_split_controls = ctk.CTkFrame(right_hdr_controls, fg_color="transparent")
+        self.btn_split_prev = ctk.CTkButton(
+            self.col_split_controls,
+            text="◀",
+            width=26,
+            command=lambda: self._shift_column_split(-1),
+            **mini_btn,
+        )
+        self.btn_split_prev.pack(side="left", padx=(0, 3))
+
+        self.btn_split_auto = ctk.CTkButton(
+            self.col_split_controls,
+            text="Tự động",
+            width=74,
+            command=self._reset_column_split,
+            **mini_btn,
+        )
+        self.btn_split_auto.pack(side="left", padx=(0, 3))
+
+        self.btn_split_next = ctk.CTkButton(
+            self.col_split_controls,
+            text="▶",
+            width=26,
+            command=lambda: self._shift_column_split(1),
+            **mini_btn,
+        )
+        self.btn_split_next.pack(side="left", padx=(0, 8))
+
         self.lbl_fit = ctk.CTkLabel(
-            right_hdr,
+            right_hdr_controls,
             text="0 dòng",
             font=(theme.FONT_UI, 11, "bold"),
             text_color=theme.SUCCESS,
@@ -351,7 +405,7 @@ class ChordWordTab(ctk.CTkFrame):
             padx=8,
             pady=2,
         )
-        self.lbl_fit.grid(row=0, column=1, sticky="e")
+        self.lbl_fit.pack(side="left")
 
         preview_wrap = ctk.CTkFrame(
             right,
@@ -378,42 +432,129 @@ class ChordWordTab(ctk.CTkFrame):
         )
         self.preview_text.grid(row=0, column=0, sticky="nsew", padx=4, pady=4)
 
-        scroll = ctk.CTkScrollbar(preview_wrap, command=self.preview_text.yview)
-        scroll.grid(row=0, column=1, sticky="ns", pady=4, padx=(0, 4))
-        self.preview_text.configure(yscrollcommand=scroll.set)
+        self.preview_scroll = ctk.CTkScrollbar(preview_wrap, command=self.preview_text.yview)
+        self.preview_scroll.grid(row=0, column=1, sticky="ns", pady=4, padx=(0, 4))
+        self.preview_text.configure(yscrollcommand=self.preview_scroll.set)
+
+        # Two-column Live Preview container (shown when columns == 2)
+        self.preview_two_col_frame = ctk.CTkFrame(
+            preview_wrap,
+            fg_color=theme.BG_SURFACE,
+            corner_radius=4,
+        )
+        self.preview_two_col_frame.grid_columnconfigure(0, weight=1)
+        self.preview_two_col_frame.grid_rowconfigure(1, weight=1)
+
+        self.preview_title_label = tk.Label(
+            self.preview_two_col_frame,
+            text="",
+            bg=theme.BG_SURFACE,
+            fg=theme.TEXT_PRIMARY,
+            font=(theme.FONT_WORD_PREVIEW, 15, "bold"),
+            justify="center",
+            pady=8,
+        )
+
+        cols_container = ctk.CTkFrame(self.preview_two_col_frame, fg_color=theme.BG_SURFACE)
+        cols_container.grid(row=1, column=0, sticky="nsew", padx=4, pady=(0, 4))
+        cols_container.grid_columnconfigure(0, weight=1, uniform="preview_cols")
+        cols_container.grid_columnconfigure(1, weight=0)
+        cols_container.grid_columnconfigure(2, weight=1, uniform="preview_cols")
+        cols_container.grid_rowconfigure(0, weight=1)
+
+        self.preview_col_left = tk.Text(
+            cols_container,
+            wrap="word",
+            bg=theme.BG_SURFACE,
+            fg=theme.TEXT_PRIMARY,
+            relief="flat",
+            padx=12,
+            pady=10,
+            font=(theme.FONT_WORD_PREVIEW, 12),
+            state="disabled",
+            cursor="arrow",
+        )
+        self.preview_col_left.grid(row=0, column=0, sticky="nsew")
+
+        col_divider = ctk.CTkFrame(cols_container, width=1, fg_color=theme.BORDER_LIGHT)
+        col_divider.grid(row=0, column=1, sticky="ns", pady=8)
+
+        self.preview_col_right = tk.Text(
+            cols_container,
+            wrap="word",
+            bg=theme.BG_SURFACE,
+            fg=theme.TEXT_PRIMARY,
+            relief="flat",
+            padx=12,
+            pady=10,
+            font=(theme.FONT_WORD_PREVIEW, 12),
+            state="disabled",
+            cursor="arrow",
+        )
+        self.preview_col_right.grid(row=0, column=2, sticky="nsew")
+
+        self.preview_two_col_scroll = ctk.CTkScrollbar(
+            cols_container, command=self._scroll_two_columns
+        )
+        self.preview_two_col_scroll.grid(row=0, column=3, sticky="ns", padx=(2, 0))
+        self.preview_col_left.configure(yscrollcommand=self.preview_two_col_scroll.set)
+        self.preview_col_right.configure(yscrollcommand=self.preview_two_col_scroll.set)
 
         self._configure_preview_tags()
 
+    def _scroll_two_columns(self, *args) -> None:
+        self.preview_col_left.yview(*args)
+        self.preview_col_right.yview(*args)
+
+    def _parse_font_size(self, raw: str, fallback: int = 20) -> int:
+        try:
+            value = int(float(raw.strip()))
+        except (TypeError, ValueError):
+            return fallback
+        return max(8, min(48, value))
+
+    def _get_font_name(self) -> str:
+        if not hasattr(self, "opt_font_name"):
+            return theme.FONT_WORD_PREVIEW
+        chosen = self.opt_font_name.get().strip()
+        return chosen or theme.FONT_WORD_PREVIEW
+
     def _configure_preview_tags(self) -> None:
-        font_family = self.opt_font_name.get() if hasattr(self, "opt_font_name") else theme.FONT_WORD_PREVIEW
-        self.preview_text.tag_configure(
-            "title",
-            font=(font_family, 16, "bold"),
-            justify="center",
-            spacing1=4,
-            spacing3=10,
-            foreground=theme.TEXT_PRIMARY,
-        )
-        self.preview_text.tag_configure(
-            "structure",
-            font=(font_family, 13, "bold italic"),
-            justify="left",
-            spacing1=6,
-            spacing3=2,
-            foreground=theme.TEXT_PRIMARY,
-        )
-        self.preview_text.tag_configure(
-            "lyric",
-            font=(font_family, 13),
-            justify="left",
-            spacing3=2,
-            foreground=theme.TEXT_PRIMARY,
-        )
-        self.preview_text.tag_configure(
-            "empty",
-            font=(font_family, 8),
-            spacing3=4,
-        )
+        font_family = self._get_font_name()
+        for widget, body_size in (
+            (self.preview_text, 13),
+            (self.preview_col_left, 12),
+            (self.preview_col_right, 12),
+        ):
+            widget.tag_configure(
+                "title",
+                font=(font_family, 16, "bold"),
+                justify="center",
+                spacing1=4,
+                spacing3=10,
+                foreground=theme.TEXT_PRIMARY,
+            )
+            widget.tag_configure(
+                "structure",
+                font=(font_family, body_size, "bold italic"),
+                justify="left",
+                spacing1=6,
+                spacing3=2,
+                foreground=theme.TEXT_PRIMARY,
+            )
+            widget.tag_configure(
+                "lyric",
+                font=(font_family, body_size),
+                justify="left",
+                spacing3=2,
+                foreground=theme.TEXT_PRIMARY,
+            )
+            widget.tag_configure(
+                "empty",
+                font=(font_family, 8),
+                spacing3=4,
+            )
+        self.preview_title_label.configure(font=(font_family, 15, "bold"))
 
     def _build_bottom_bar(self) -> None:
         bottom = ctk.CTkFrame(
@@ -544,7 +685,9 @@ class ChordWordTab(ctk.CTkFrame):
         draft.title = self.entry_title.get()
         draft.raw_text = self.txt_input.get("1.0", "end-1c")
         draft.columns = 2 if self.seg_columns.get() == "2 cột" else 1
-        draft.lyric_font_size = int(self.opt_font_size.get())
+        draft.lyric_font_size = self._parse_font_size(
+            self.opt_font_size.get(), fallback=draft.lyric_font_size
+        )
 
     def _load_song_into_fields(self, index: int) -> None:
         self._loading_song = True
@@ -600,9 +743,16 @@ class ChordWordTab(ctk.CTkFrame):
                 pill.grid(row=0, column=idx, padx=(0, 6), sticky="w")
 
         total = len(self.songs)
-        self.btn_song_up.configure(state="normal" if self.active_index > 0 else "disabled")
-        self.btn_song_down.configure(state="normal" if self.active_index < total - 1 else "disabled")
-        self.btn_delete_song.configure(state="normal" if total > 1 else "disabled")
+        self._set_btn_state("song_up", self.btn_song_up, "normal" if self.active_index > 0 else "disabled")
+        self._set_btn_state(
+            "song_down", self.btn_song_down, "normal" if self.active_index < total - 1 else "disabled"
+        )
+        self._set_btn_state("song_del", self.btn_delete_song, "normal" if total > 1 else "disabled")
+
+    def _set_btn_state(self, key: str, btn: ctk.CTkButton, state: str) -> None:
+        if self._btn_states.get(key) != state:
+            btn.configure(state=state)
+            self._btn_states[key] = state
 
     def _create_song_pill(self) -> ctk.CTkButton:
         pill = ctk.CTkButton(
@@ -689,6 +839,28 @@ class ChordWordTab(ctk.CTkFrame):
         self.songs[self.active_index : self.active_index + 1] = new_drafts
         self._load_song_into_fields(self.active_index)
 
+    def _schedule_preview_update(self, delay_ms: int = 90) -> None:
+        if self._preview_after_id is not None:
+            try:
+                self.after_cancel(self._preview_after_id)
+            except Exception:
+                pass
+        self._preview_after_id = self.after(delay_ms, self._run_scheduled_preview)
+
+    def _run_scheduled_preview(self) -> None:
+        self._preview_after_id = None
+        if self.winfo_exists():
+            self._update_preview()
+
+    def _on_title_typed(self) -> None:
+        self._save_current_song_fields()
+        self._refresh_song_pills()
+        self._schedule_preview_update()
+
+    def _on_lyric_typed(self) -> None:
+        self._save_current_song_fields()
+        self._schedule_preview_update()
+
     def _on_field_changed(self) -> None:
         self._save_current_song_fields()
         self._refresh_song_pills()
@@ -701,6 +873,34 @@ class ChordWordTab(ctk.CTkFrame):
 
     def _on_font_size_changed(self, _value: str) -> None:
         self._save_current_song_fields()
+        self._update_preview()
+
+    def _commit_font_size_input(self) -> None:
+        if not self.songs:
+            return
+        draft = self.songs[self.active_index]
+        parsed_size = self._parse_font_size(self.opt_font_size.get(), fallback=draft.lyric_font_size)
+        draft.lyric_font_size = parsed_size
+        self.opt_font_size.set(str(parsed_size))
+        self._update_preview()
+
+    def _on_font_name_changed(self, _value: str) -> None:
+        self._configure_preview_tags()
+        self._update_preview()
+
+    def _shift_column_split(self, delta: int) -> None:
+        if not self.songs or self._last_total_lines < 2:
+            return
+        draft = self.songs[self.active_index]
+        current = draft.column_split_line if draft.column_split_line is not None else self._last_effective_split
+        target = max(1, min(current + delta, self._last_total_lines - 1))
+        draft.column_split_line = target
+        self._update_preview()
+
+    def _reset_column_split(self) -> None:
+        if not self.songs:
+            return
+        self.songs[self.active_index].column_split_line = None
         self._update_preview()
 
     def _paste_from_clipboard(self) -> None:
@@ -727,8 +927,31 @@ class ChordWordTab(ctk.CTkFrame):
         self.txt_input.delete("1.0", "end")
         self._on_field_changed()
 
+    def _render_lines_to_text_widget(
+        self, widget: tk.Text, lines: list[ParsedLine], *, empty_placeholder: str = ""
+    ) -> None:
+        widget.configure(state="normal")
+        widget.delete("1.0", "end")
+        if not lines:
+            if empty_placeholder:
+                widget.insert("end", empty_placeholder, "lyric")
+        else:
+            for item in lines:
+                if item.kind == "empty":
+                    widget.insert("end", "\n", "empty")
+                    continue
+                if item.kind == "title":
+                    widget.insert("end", item.plain_text + "\n", "title")
+                elif item.kind == "structure":
+                    widget.insert("end", item.plain_text + "\n", "structure")
+                else:
+                    for seg in item.segments:
+                        tag = "structure" if (seg.bold and seg.italic) else "lyric"
+                        widget.insert("end", seg.text, tag)
+                    widget.insert("end", "\n", "lyric")
+        widget.configure(state="disabled")
+
     def _update_preview(self) -> None:
-        self._configure_preview_tags()
         draft = self.songs[self.active_index]
         parsed = parse_song_lyrics(
             draft.raw_text,
@@ -737,27 +960,56 @@ class ChordWordTab(ctk.CTkFrame):
             strip_structure_brackets=self.var_strip_brackets.get(),
         )
 
-        self.preview_text.configure(state="normal")
-        self.preview_text.delete("1.0", "end")
+        if draft.columns >= 2:
+            self.preview_text.grid_forget()
+            self.preview_scroll.grid_forget()
+            self.preview_two_col_frame.grid(row=0, column=0, columnspan=2, sticky="nsew", padx=4, pady=4)
+            if self.col_split_controls.winfo_manager() != "pack":
+                self.col_split_controls.pack(side="left", before=self.lbl_fit)
 
-        if not parsed:
-            self.preview_text.insert("end", "Dán đoạn nhạc có hợp âm ở khung bên trái để xem trước...", "lyric")
+            title_lines = [ln for ln in parsed if ln.kind == "title"]
+            body_lines = [ln for ln in parsed if ln.kind != "title"]
+            if title_lines:
+                self.preview_title_label.configure(text="\n".join(ln.plain_text for ln in title_lines))
+                self.preview_title_label.grid(row=0, column=0, sticky="ew", padx=12, pady=(4, 0))
+            else:
+                self.preview_title_label.grid_forget()
+
+            left_lines, right_lines, effective_split, total_lines = split_lines_for_two_columns(
+                body_lines,
+                column_split_line=draft.column_split_line,
+                lyric_font_size=draft.lyric_font_size,
+            )
+            self._last_effective_split = effective_split
+            self._last_total_lines = total_lines
+
+            can_shift = total_lines >= 2
+            self._set_btn_state(
+                "split_prev", self.btn_split_prev, "normal" if (can_shift and effective_split > 1) else "disabled"
+            )
+            self._set_btn_state(
+                "split_next",
+                self.btn_split_next,
+                "normal" if (can_shift and effective_split < total_lines - 1) else "disabled",
+            )
+            split_label = "Tự động" if (draft.column_split_line is None or not can_shift) else f"Dòng {effective_split}/{total_lines}"
+            if self._btn_states.get("split_label") != split_label:
+                self.btn_split_auto.configure(text=split_label)
+                self._btn_states["split_label"] = split_label
+
+            placeholder = "Dán đoạn nhạc có hợp âm ở khung bên trái để xem trước..." if not parsed else ""
+            self._render_lines_to_text_widget(self.preview_col_left, left_lines, empty_placeholder=placeholder)
+            self._render_lines_to_text_widget(self.preview_col_right, right_lines)
         else:
-            for item in parsed:
-                if item.kind == "empty":
-                    self.preview_text.insert("end", "\n", "empty")
-                    continue
-                if item.kind == "title":
-                    self.preview_text.insert("end", item.plain_text + "\n", "title")
-                elif item.kind == "structure":
-                    self.preview_text.insert("end", item.plain_text + "\n", "structure")
-                else:
-                    for seg in item.segments:
-                        tag = "structure" if (seg.bold and seg.italic) else "lyric"
-                        self.preview_text.insert("end", seg.text, tag)
-                    self.preview_text.insert("end", "\n", "lyric")
-
-        self.preview_text.configure(state="disabled")
+            self.preview_two_col_frame.grid_forget()
+            self.col_split_controls.pack_forget()
+            self.preview_text.grid(row=0, column=0, sticky="nsew", padx=4, pady=4)
+            self.preview_scroll.grid(row=0, column=1, sticky="ns", pady=4, padx=(0, 4))
+            self._render_lines_to_text_widget(
+                self.preview_text,
+                parsed,
+                empty_placeholder="Dán đoạn nhạc có hợp âm ở khung bên trái để xem trước...",
+            )
 
         est_lines, max_cap, overflows = estimate_page_fit(
             parsed,
@@ -765,24 +1017,23 @@ class ChordWordTab(ctk.CTkFrame):
             columns=draft.columns,
         )
         if est_lines == 0:
-            self.lbl_fit.configure(
-                text="Chưa có nội dung",
-                text_color=theme.TEXT_SECONDARY,
-                fg_color=theme.BG_SUBTLE,
-            )
+            fit_state = ("Chưa có nội dung", theme.TEXT_SECONDARY, theme.BG_SUBTLE)
         elif overflows:
-            self.lbl_fit.configure(
-                text=f"~{est_lines}/{max_cap} dòng · Dễ tràn 1 trang (gợi ý giảm cỡ chữ / 2 cột)",
-                text_color=theme.WARNING,
-                fg_color=theme.WARNING_BG,
+            fit_state = (
+                f"~{est_lines}/{max_cap} dòng · Dễ tràn 1 trang (gợi ý giảm cỡ chữ / 2 cột)",
+                theme.WARNING,
+                theme.WARNING_BG,
             )
         else:
             col_txt = "2 cột" if draft.columns == 2 else "1 cột"
-            self.lbl_fit.configure(
-                text=f"~{est_lines}/{max_cap} dòng ({col_txt}, {draft.lyric_font_size}pt) · Vừa 1 trang",
-                text_color=theme.SUCCESS,
-                fg_color=theme.SUCCESS_BG,
+            fit_state = (
+                f"~{est_lines}/{max_cap} dòng ({col_txt}, {draft.lyric_font_size}pt) · Vừa 1 trang",
+                theme.SUCCESS,
+                theme.SUCCESS_BG,
             )
+        if fit_state != self._last_fit_state:
+            self.lbl_fit.configure(text=fit_state[0], text_color=fit_state[1], fg_color=fit_state[2])
+            self._last_fit_state = fit_state
 
     def _choose_output_dir(self) -> None:
         chosen = filedialog.askdirectory(title="Chọn thư mục lưu file Word", initialdir=str(self.output_dir))
@@ -807,6 +1058,12 @@ class ChordWordTab(ctk.CTkFrame):
         if not out_name:
             messagebox.showwarning("Thiếu tên file", "Vui lòng nhập tên file Word đầu ra.")
             return
+        if _INVALID_FILENAME_RE.search(out_name):
+            messagebox.showwarning(
+                "Tên file không hợp lệ",
+                'Tên file không được chứa các ký tự: \\ / : * ? " < > |',
+            )
+            return
 
         out_path = self.output_dir / out_name
         if out_path.suffix.lower() != ".docx":
@@ -830,6 +1087,7 @@ class ChordWordTab(ctk.CTkFrame):
                 columns=s.columns,
                 smart_chord_only=True,
                 strip_structure_brackets=strip_brackets,
+                column_split_line=s.column_split_line,
             )
             for s in non_empty
         ]
@@ -838,7 +1096,7 @@ class ChordWordTab(ctk.CTkFrame):
             saved = export_songs_to_word(
                 song_inputs,
                 out_path,
-                font_name=self.opt_font_name.get(),
+                font_name=self._get_font_name(),
             )
         except Exception as exc:
             self.lbl_word_status.configure(text=f"Lỗi: {exc}", text_color=theme.DANGER)

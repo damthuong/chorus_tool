@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
 
+from core.ppt_worker import run_in_ppt_worker
+
 
 @dataclass(frozen=True)
 class MasterOverrideSpec:
@@ -323,9 +325,6 @@ def merge_presentations(
     same_as_source = any(out.resolve() == f for f in files)
     working_out = out.with_name(f".__tmp_merge_{out.stem}.pptx") if same_as_source else out
 
-    import pythoncom
-    import win32com.client
-
     total = len(files)
     if progress_callback:
         progress_callback(0, total, f"Đang chuẩn bị ghép {total} file...")
@@ -340,98 +339,85 @@ def merge_presentations(
         remaining_files = files[1:]
         need_save_first = True
 
-    pythoncom.CoInitialize()
-    ppt_app = None
-    dest_pres = None
-    src_pres = None
-    try:
-        ppt_app = win32com.client.DispatchEx("PowerPoint.Application")
+    def _merge_job(ppt_app) -> None:
+        first_pres = None
+        dest_pres = None
+        src_pres = None
         try:
-            ppt_app.DisplayAlerts = 1  # ppAlertsNone
-        except Exception:
-            pass
-
-        if need_save_first:
-            first_pres = ppt_app.Presentations.Open(
-                str(files[0]), ReadOnly=True, Untitled=False, WithWindow=False
-            )
-            first_pres.SaveAs(str(working_out))
-            first_pres.Close()
-            del first_pres
-            if progress_callback:
-                progress_callback(1, total, f"Đã nạp file 1/{total}: {files[0].name}")
-
-        if remaining_files or master_override is not None or background_image_path is not None:
-            dest_pres = ppt_app.Presentations.Open(
-                str(working_out), ReadOnly=False, Untitled=False, WithWindow=False
-            )
-
-            for offset, src_path in enumerate(remaining_files, start=2):
-                if progress_callback:
-                    progress_callback(
-                        offset - 1, total, f"Đang ghép file {offset}/{total}: {src_path.name}"
-                    )
-
-                src_pres = ppt_app.Presentations.Open(
-                    str(src_path), ReadOnly=True, Untitled=False, WithWindow=False
+            if need_save_first:
+                first_pres = ppt_app.Presentations.Open(
+                    str(files[0]), ReadOnly=True, Untitled=False, WithWindow=False
                 )
-                slide_count = src_pres.Slides.Count
-                if slide_count > 0:
-                    design_map = _clone_source_designs(src_pres, dest_pres)
-                    dest_before = dest_pres.Slides.Count
-                    dest_pres.Slides.InsertFromFile(str(src_path), dest_before)
+                first_pres.SaveAs(str(working_out))
+                first_pres.Close()
+                first_pres = None
+                if progress_callback:
+                    progress_callback(1, total, f"Đã nạp file 1/{total}: {files[0].name}")
 
-                    for idx in range(1, slide_count + 1):
-                        _preserve_slide_design_and_background(
-                            src_pres.Slides(idx),
-                            dest_pres.Slides(dest_before + idx),
-                            design_map,
+            if remaining_files or master_override is not None or background_image_path is not None:
+                dest_pres = ppt_app.Presentations.Open(
+                    str(working_out), ReadOnly=False, Untitled=False, WithWindow=False
+                )
+
+                for offset, src_path in enumerate(remaining_files, start=2):
+                    if progress_callback:
+                        progress_callback(
+                            offset - 1, total, f"Đang ghép file {offset}/{total}: {src_path.name}"
                         )
 
-                src_pres.Close()
-                src_pres = None
+                    src_pres = ppt_app.Presentations.Open(
+                        str(src_path), ReadOnly=True, Untitled=False, WithWindow=False
+                    )
+                    slide_count = src_pres.Slides.Count
+                    if slide_count > 0:
+                        design_map = _clone_source_designs(src_pres, dest_pres)
+                        dest_before = dest_pres.Slides.Count
+                        dest_pres.Slides.InsertFromFile(str(src_path), dest_before)
 
-                if progress_callback:
-                    progress_callback(offset, total, f"Đã ghép xong {offset}/{total}: {src_path.name}")
+                        for idx in range(1, slide_count + 1):
+                            _preserve_slide_design_and_background(
+                                src_pres.Slides(idx),
+                                dest_pres.Slides(dest_before + idx),
+                                design_map,
+                            )
 
-            if master_override is not None:
-                if progress_callback:
-                    progress_callback(total, total, "Đang áp dụng Slide Master đã chọn...")
-                _apply_master_override(ppt_app, dest_pres, master_override)
+                    src_pres.Close()
+                    src_pres = None
 
-            if background_image_path is not None:
-                if progress_callback:
-                    progress_callback(total, total, "Đang áp dụng nền đã chọn cho toàn bộ slide...")
-                _apply_background_image(dest_pres, background_image_path)
+                    if progress_callback:
+                        progress_callback(offset, total, f"Đã ghép xong {offset}/{total}: {src_path.name}")
 
-            dest_pres.Save()
-            dest_pres.Close()
-            dest_pres = None
+                if master_override is not None:
+                    if progress_callback:
+                        progress_callback(total, total, "Đang áp dụng Slide Master đã chọn...")
+                    _apply_master_override(ppt_app, dest_pres, master_override)
 
-    finally:
-        if src_pres is not None:
-            try:
-                src_pres.Close()
-            except Exception:
-                pass
-            src_pres = None
-        if dest_pres is not None:
-            try:
+                if background_image_path is not None:
+                    if progress_callback:
+                        progress_callback(total, total, "Đang áp dụng nền đã chọn cho toàn bộ slide...")
+                    _apply_background_image(dest_pres, background_image_path)
+
+                dest_pres.Save()
                 dest_pres.Close()
-            except Exception:
-                pass
-            dest_pres = None
-        gc.collect()
-        if ppt_app is not None:
-            try:
-                ppt_app.Quit()
-            except Exception:
-                pass
-            ppt_app = None
-        gc.collect()
-        pythoncom.CoUninitialize()
+                dest_pres = None
+        finally:
+            for pres in (first_pres, src_pres, dest_pres):
+                if pres is not None:
+                    try:
+                        pres.Close()
+                    except Exception:
+                        pass
+            gc.collect()
 
-    if same_as_source:
-        shutil.move(str(working_out), str(out))
+    try:
+        if need_save_first or remaining_files or master_override is not None or background_image_path is not None:
+            run_in_ppt_worker(_merge_job)
+
+        if same_as_source:
+            shutil.move(str(working_out), str(out))
+    except Exception:
+        if same_as_source:
+            working_out.unlink(missing_ok=True)
+        raise
 
     return out

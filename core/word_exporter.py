@@ -8,12 +8,12 @@ from typing import Iterable
 
 from docx import Document
 from docx.enum.section import WD_SECTION
-from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_BREAK
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Mm, Pt
 
-from core.chord_cleaner import ParsedLine, parse_song_lyrics
+from core.chord_cleaner import ParsedLine, parse_song_lyrics, split_lines_for_two_columns
 
 
 @dataclass
@@ -27,6 +27,7 @@ class SongInput:
     columns: int = 1
     smart_chord_only: bool = True
     strip_structure_brackets: bool = False
+    column_split_line: int | None = None
 
 
 def _apply_font_family(run_or_style, font_name: str) -> None:
@@ -75,18 +76,28 @@ def _render_lines_into_doc(
     lyric_font_size: int,
     title_font_size: int,
     line_spacing: float,
-) -> None:
-    """Append styled paragraphs for a list of ParsedLine objects."""
+    leading_column_break: bool = False,
+):
+    """Append styled paragraphs for a list of ParsedLine objects and return the last paragraph."""
+    last_paragraph = None
     for idx, line in enumerate(lines):
         if line.kind == "empty":
             p = doc.add_paragraph()
+            if idx == 0 and leading_column_break:
+                p.add_run().add_break(WD_BREAK.COLUMN)
             p.paragraph_format.space_before = Pt(0)
             p.paragraph_format.space_after = Pt(4)
             p.paragraph_format.line_spacing = 1.0
+            last_paragraph = p
             continue
 
         p = doc.add_paragraph()
+        if idx == 0 and leading_column_break:
+            # Put the column break at the start of column 2's first paragraph so
+            # Word does not push a trailing empty line onto the top of column 2.
+            p.add_run().add_break(WD_BREAK.COLUMN)
         p.paragraph_format.line_spacing = line_spacing
+        last_paragraph = p
 
         if line.kind == "title":
             p.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -118,6 +129,7 @@ def _render_lines_into_doc(
                 run.font.size = Pt(lyric_font_size)
                 run.bold = seg.bold
                 run.italic = seg.italic
+    return last_paragraph
 
 
 def export_songs_to_word(
@@ -189,7 +201,30 @@ def export_songs_to_word(
             _configure_a4_section(body_sec)
             _set_section_columns(body_sec, num_columns=2)
 
-        if body_lines:
+            left_lines, right_lines, _, _ = split_lines_for_two_columns(
+                body_lines,
+                column_split_line=song.column_split_line,
+                lyric_font_size=song.lyric_font_size,
+            )
+            _render_lines_into_doc(
+                doc,
+                left_lines,
+                font_name=font_name,
+                lyric_font_size=song.lyric_font_size,
+                title_font_size=song.title_font_size,
+                line_spacing=line_spacing,
+            )
+            if right_lines:
+                _render_lines_into_doc(
+                    doc,
+                    right_lines,
+                    font_name=font_name,
+                    lyric_font_size=song.lyric_font_size,
+                    title_font_size=song.title_font_size,
+                    line_spacing=line_spacing,
+                    leading_column_break=bool(left_lines),
+                )
+        elif body_lines:
             _render_lines_into_doc(
                 doc,
                 body_lines,

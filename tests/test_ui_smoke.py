@@ -155,3 +155,118 @@ def test_merge_button_forwards_selected_background_and_none_when_deselected(tmp_
         assert calls[-1][2]["background_image_path"] is None
     finally:
         app.destroy()
+
+
+def test_chord_tab_two_column_preview_splits_by_line_and_supports_custom_font_inputs():
+    app = ToolSlideApp()
+    try:
+        app._switch_tab("Xóa Hợp Âm & Xuất Word")
+        tab = app.chord_tab
+        tab.entry_title.insert(0, "Bài Hai Cột")
+        tab.txt_input.insert(
+            "1.0",
+            "[Verse 1]\nLời[C] đoạn 1\n\n[Chorus]\nLời[G] đoạn 2\n\n[Bridge]\nLời[Am] đoạn 3",
+        )
+        tab.seg_columns.set("2 cột")
+        tab._on_columns_changed("2 cột")
+        app.update_idletasks()
+
+        assert tab.preview_two_col_frame.winfo_manager() == "grid"
+        assert tab.preview_text.winfo_manager() == ""
+        assert tab.preview_title_label.cget("text") == "Bài Hai Cột"
+
+        left_text = tab.preview_col_left.get("1.0", "end-1c")
+        right_text = tab.preview_col_right.get("1.0", "end-1c")
+        assert "[Verse 1]" in left_text
+        assert "[Bridge]" in right_text
+
+        # Shift split point by 1 line left and verify label updates to "Dòng X/6"
+        before_split = tab._last_effective_split
+        tab._shift_column_split(-1)
+        assert tab.songs[0].column_split_line == before_split - 1
+        assert f"Dòng {before_split - 1}/6" == tab.btn_split_auto.cget("text")
+
+        # Reset back to auto
+        tab._reset_column_split()
+        assert tab.songs[0].column_split_line is None
+        assert tab.btn_split_auto.cget("text") == "Tự động"
+
+        # Verify custom typed font size & font name via CTkComboBox
+        tab.opt_font_size.set("17")
+        tab._commit_font_size_input()
+        assert tab.songs[0].lyric_font_size == 17
+
+        tab.opt_font_name.set("Tahoma")
+        tab._on_font_name_changed("Tahoma")
+        assert tab._get_font_name() == "Tahoma"
+    finally:
+        app.destroy()
+
+
+def test_ppt_file_rows_support_inline_move_delete_drag_and_clear_all(tmp_path: Path, monkeypatch):
+    f1 = (tmp_path / "a.pptx").resolve()
+    f2 = (tmp_path / "b.pptx").resolve()
+    f3 = (tmp_path / "c.pptx").resolve()
+
+    app = ToolSlideApp()
+    try:
+        tab = app.ppt_tab
+        monkeypatch.setattr(tab, "_trigger_first_slide_preview", lambda: None)
+
+        tab.file_paths = [f1, f2, f3]
+        tab.selected_index = 0
+        tab._refresh_list()
+        app.update_idletasks()
+
+        assert hasattr(tab, "btn_clear")
+        assert len(tab._file_row_widgets) == 3
+        assert tab._file_row_widgets[0]["btn_up"].cget("state") == "disabled"
+        assert tab._file_row_widgets[2]["btn_down"].cget("state") == "disabled"
+
+        # Inline ▲ on row 2 moves f3 above f2 without selecting it first
+        tab._move_row_widget(tab._file_row_widgets[2], -1)
+        assert tab.file_paths == [f1, f3, f2]
+
+        # Inline ▼ on row 0 moves f1 below f3
+        tab._move_row_widget(tab._file_row_widgets[0], 1)
+        assert tab.file_paths == [f3, f1, f2]
+
+        # Drag row 2 (f2) onto row 0 (f3) -> direct 2-row swap with flash confirmation
+        tab._on_row_drag_start(tab._file_row_widgets[2], SimpleNamespace(y_root=200))
+        tab._drag_active = True
+        tab._drag_target_index = 0
+        tab._refresh_list()
+        assert tab._file_row_widgets[2]["visual_state"] == "dragging_source"
+        assert tab._file_row_widgets[0]["visual_state"] == "drop_target"
+
+        tab._on_row_drag_end(None)
+        assert tab.file_paths == [f2, f1, f3]
+        assert tab._swap_flash_indices == {0, 2}
+
+        # Inline ✕ deletes row 1 (f1) directly
+        tab._remove_row_widget(tab._file_row_widgets[1])
+        assert tab.file_paths == [f2, f3]
+
+        # Collapse / expand first-slide preview to enlarge file list
+        tab._toggle_first_slide_preview()
+        assert tab._preview_collapsed is True
+        assert tab.first_slide_scroll._parent_frame.winfo_manager() == ""
+        assert "Mở rộng" in tab.btn_toggle_preview.cget("text")
+
+        tab._toggle_first_slide_preview()
+        assert tab._preview_collapsed is False
+        assert tab.first_slide_scroll._parent_frame.winfo_manager() == "grid"
+        assert "Thu gọn" in tab.btn_toggle_preview.cget("text")
+
+        # Mouse wheel while dragging returns "break" and updates drag bounds cleanly
+        tab._drag_active = True
+        tab._drag_index = 0
+        assert tab._on_drag_mousewheel(SimpleNamespace(delta=-120)) == "break"
+        tab._drag_active = False
+        tab._drag_index = None
+
+        # Clear all still empties the entire list
+        tab._clear_all()
+        assert tab.file_paths == []
+    finally:
+        app.destroy()

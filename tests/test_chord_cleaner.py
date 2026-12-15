@@ -5,6 +5,7 @@ from core.chord_cleaner import (
     estimate_page_fit,
     is_chord_group,
     parse_song_lyrics,
+    split_lines_for_two_columns,
     split_songs_from_text,
 )
 
@@ -106,3 +107,39 @@ def test_estimate_page_fit_handles_font_size_and_two_columns():
     assert lines_20_2c <= cap_20_2c
     assert over_20_2c is False
     assert cap_14_1c > cap_20_1c
+
+
+def test_split_lines_for_two_columns_balances_stanzas_and_supports_line_shift():
+    raw = """
+    [Verse 1]
+    Dòng một[C] đoạn một
+    Dòng hai[G] đoạn một
+
+    [Chorus]
+    Dòng một[Am] điệp khúc
+    Dòng hai[F] điệp khúc
+    """
+    parsed = parse_song_lyrics(raw)
+    left, right, split_line, total_lines = split_lines_for_two_columns(parsed)
+
+    assert total_lines == 6
+    assert split_line == 3
+    assert [ln.plain_text for ln in left] == ["[Verse 1]", "Dòng một đoạn một", "Dòng hai đoạn một"]
+    assert [ln.plain_text for ln in right] == ["[Chorus]", "Dòng một điệp khúc", "Dòng hai điệp khúc"]
+
+    # Manual line-level shift moves 1 line from left to right without leaving leading empty lines
+    left_m, right_m, split_m, _ = split_lines_for_two_columns(parsed, column_split_line=2)
+    assert split_m == 2
+    assert [ln.plain_text for ln in left_m] == ["[Verse 1]", "Dòng một đoạn một"]
+    assert right_m[0].plain_text == "Dòng hai đoạn một"
+    assert right_m[-1].plain_text == "Dòng hai điệp khúc"
+
+    # Very long middle stanza falls back to line-level balancing instead of lopsided columns
+    long_middle = parse_song_lyrics(
+        "Mở đầu 1\nMở đầu 2\n\n"
+        + "\n".join(f"Câu giữa {i}" for i in range(1, 13))
+        + "\n\nKết 1\nKết 2"
+    )
+    left_lm, right_lm, _, total_lm = split_lines_for_two_columns(long_middle)
+    assert total_lm == 16
+    assert abs(len([x for x in left_lm if x.kind != "empty"]) - len([x for x in right_lm if x.kind != "empty"])) <= 2

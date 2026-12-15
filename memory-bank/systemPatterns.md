@@ -28,7 +28,10 @@ Tách biệt hoàn toàn phần xử lý nghiệp vụ (`core/`) và phần giao
 - Thiết lập đồng bộ `w:rFonts` (`ascii`, `hAnsi`, `cs`) trên cả Style `Normal` và từng `run` để tránh lỗi font trên chữ tiếng Việt có dấu.
 - Hỗ trợ gộp danh sách nhiều bài hát (`SongBlock` gồm nội dung đã parse + cấu hình riêng `lyric_font_size`, `title_font_size`, `columns`: `1` hoặc `2`).
 - **Mỗi bài 1 trang:** Sử dụng `doc.add_section(WD_SECTION.NEW_PAGE)` giữa các bài hát (từ bài thứ 2 trở đi) để mỗi bài luôn bắt đầu ở đầu trang mới.
-- **Chia 2 cột mà Tiêu đề vẫn căn giữa toàn trang:**
+- **Chia 2 cột cân bằng theo khổ & Tiêu đề căn giữa toàn trang:**
   - Đầu trang bài hát là Section 1 cột để render **Tiêu đề** (`Pt(24)` mặc định, Bold, Center).
-  - Nếu bài đó chọn `columns == 2`, chèn ngay `doc.add_section(WD_SECTION.CONTINUOUS)` và set XML `<w:cols w:num="2" w:space="420"/>` (khoảng ~0.3 inch) để phần `structure` (`Bold + Italic`, Left) và `lyric` (`Regular`, Left) tự động chia thành 2 cột trên cùng trang đó.
+  - Nếu bài đó chọn `columns == 2`, chèn ngay `doc.add_section(WD_SECTION.CONTINUOUS)` và set XML `<w:cols w:num="2" w:space="420"/>` (khoảng ~0.3 inch).
+  - Dùng hàm `split_lines_for_two_columns` trong `core/chord_cleaner.py` (tính trọng số dòng thực tế có tính wrap theo cỡ chữ, ưu tiên chia giữa các đoạn nếu đủ cân và tự chuyển sang chia theo dòng khi có đoạn quá dài; hỗ trợ `column_split_line: int | None` để người dùng dịch điểm chia **từng dòng một** bằng nút `◀ / ▶`, đồng thời cắt bỏ dòng trống đầu/cuối mỗi cột).
+  - Trong `core/word_exporter.py`, render Cột 1 → đặt **Column Break (`<w:br w:type="column"/>`) ở đầu paragraph đầu tiên của Cột 2** (trước run text đầu tiên) để tránh sinh dòng trống vô hình ở đỉnh Cột 2, đảm bảo dòng đầu Cột 1 và Cột 2 ngang hàng tuyệt đối.
+  - Trên `ui/chord_tab.py`, khi `columns == 2`, Live Preview hiển thị Tiêu đề căn giữa phía trên và 2 khung lời trái–phải song song dùng đúng kết quả chia cột từ `core/chord_cleaner.py`; `Cỡ chữ lời` và `Font` dùng `CTkComboBox` cho phép chọn nhanh hoặc nhập tay trực tiếp.
   - Khi chuyển sang bài tiếp theo bằng `WD_SECTION.NEW_PAGE`, đặt lại `<w:cols w:num="1"/>` cho tiêu đề của bài mới.

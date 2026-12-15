@@ -258,6 +258,113 @@ def split_songs_from_text(raw_text: str) -> list[tuple[str, str]]:
     return songs
 
 
+def _trim_empty_lines(lines: list[ParsedLine]) -> list[ParsedLine]:
+    trimmed = list(lines)
+    while trimmed and trimmed[0].kind == "empty":
+        trimmed.pop(0)
+    while trimmed and trimmed[-1].kind == "empty":
+        trimmed.pop()
+    return trimmed
+
+
+def _line_visual_weight(line: ParsedLine, chars_per_line: int) -> int:
+    if line.kind == "empty":
+        return 1
+    return max(1, (len(line.plain_text) + chars_per_line - 1) // chars_per_line)
+
+
+def split_body_into_stanzas(body_lines: list[ParsedLine]) -> list[list[ParsedLine]]:
+    """Group non-title parsed lines into logical stanzas separated by blank lines or structure tags."""
+    trimmed = _trim_empty_lines(body_lines)
+    stanzas: list[list[ParsedLine]] = []
+    current: list[ParsedLine] = []
+    for line in trimmed:
+        if line.kind == "empty":
+            if current:
+                stanzas.append(current)
+                current = []
+            continue
+        if line.kind == "structure" and current and any(item.kind != "structure" for item in current):
+            stanzas.append(current)
+            current = [line]
+            continue
+        current.append(line)
+
+    if current:
+        stanzas.append(current)
+    return stanzas
+
+
+def split_lines_for_two_columns(
+    body_lines: list[ParsedLine],
+    *,
+    column_split_line: int | None = None,
+    lyric_font_size: int = 20,
+) -> tuple[list[ParsedLine], list[ParsedLine], int, int]:
+    """Split song body lines into balanced left/right columns with line-level precision.
+
+    In automatic mode (column_split_line=None), prefers clean stanza boundaries when
+    they produce a reasonably balanced split, and falls back to line-level balancing
+    if a very long stanza would leave the two columns lopsided.
+
+    Returns (left_lines, right_lines, effective_split_line, total_content_lines).
+    """
+    trimmed = _trim_empty_lines(body_lines)
+    content_indices = [idx for idx, line in enumerate(trimmed) if line.kind != "empty"]
+    total_lines = len(content_indices)
+    if total_lines == 0:
+        return ([], [], 0, 0)
+    if total_lines == 1:
+        return (trimmed, [], 1, 1)
+
+    if column_split_line is not None:
+        split_line = max(1, min(column_split_line, total_lines - 1))
+    else:
+        chars_per_line = max(14, round(21 * (20 / max(10, lyric_font_size))))
+        best_stanza: tuple[tuple[int, int], int, int, int] | None = None
+        best_any: tuple[tuple[int, int, int], int] | None = None
+
+        for k in range(1, total_lines):
+            prev_idx = content_indices[k - 1]
+            next_idx = content_indices[k]
+            cut_pos = prev_idx + 1
+            left_part = _trim_empty_lines(trimmed[:cut_pos])
+            right_part = _trim_empty_lines(trimmed[cut_pos:])
+            left_w = sum(_line_visual_weight(ln, chars_per_line) for ln in left_part)
+            right_w = sum(_line_visual_weight(ln, chars_per_line) for ln in right_part)
+            diff = abs(left_w - right_w)
+            tie_break = 0 if left_w >= right_w else 1
+
+            leaves_orphan_structure = trimmed[prev_idx].kind == "structure"
+            has_blank_between = next_idx > prev_idx + 1
+            starts_new_structure = trimmed[next_idx].kind == "structure" and not leaves_orphan_structure
+            is_stanza_boundary = has_blank_between or starts_new_structure
+
+            if is_stanza_boundary and not leaves_orphan_structure:
+                stanza_score = (diff, tie_break)
+                if best_stanza is None or stanza_score < best_stanza[0]:
+                    best_stanza = (stanza_score, k, diff, left_w + right_w)
+
+            any_score = (1 if leaves_orphan_structure else 0, diff, tie_break)
+            if best_any is None or any_score < best_any[0]:
+                best_any = (any_score, k)
+
+        if best_stanza is not None:
+            _, stanza_k, stanza_diff, total_w = best_stanza
+            max_allowed_diff = max(4, round(0.25 * total_w))
+            if stanza_diff <= max_allowed_diff:
+                split_line = stanza_k
+            else:
+                split_line = best_any[1] if best_any is not None else stanza_k
+        else:
+            split_line = best_any[1] if best_any is not None else 1
+
+    cut_pos = content_indices[split_line - 1] + 1
+    left_lines = _trim_empty_lines(trimmed[:cut_pos])
+    right_lines = _trim_empty_lines(trimmed[cut_pos:])
+    return (left_lines, right_lines, split_line, total_lines)
+
+
 def estimate_page_fit(
     parsed_lines: list[ParsedLine],
     *,

@@ -145,3 +145,57 @@ def test_clearing_preview_keeps_previous_tk_image_alive_until_reconfigured():
         {"text": "Đang tạo preview..."},
     ]
     assert old_image_ref() is None
+
+
+def test_clear_slide_text_shapes_clears_grouped_and_table_text():
+    class FakeTextRange:
+        def __init__(self, text: str):
+            self.Text = text
+
+    class FakeTextFrame:
+        def __init__(self, text: str):
+            self.HasText = bool(text)
+            self.TextRange = FakeTextRange(text)
+
+    class FakeShape:
+        def __init__(self, text: str = "", *, shape_type: int = 1, group_items=None, table=None):
+            self.Type = shape_type
+            self.HasTextFrame = bool(text)
+            if text:
+                self.TextFrame = FakeTextFrame(text)
+            self.HasTable = table is not None
+            if table is not None:
+                self.Table = table
+            if group_items is not None:
+                self.GroupItems = _Collection(group_items)
+
+    class _Collection:
+        def __init__(self, items):
+            self._items = items
+            self.Count = len(items)
+
+        def __call__(self, index):
+            return self._items[index - 1]
+
+    class FakeTable:
+        def __init__(self, cells):
+            self._cells = cells
+            self.Rows = type("Rows", (), {"Count": len(cells)})()
+            self.Columns = type("Cols", (), {"Count": len(cells[0])})()
+
+        def Cell(self, r, c):
+            return type("Cell", (), {"Shape": self._cells[r - 1][c - 1]})()
+
+    plain = FakeShape("Tiêu đề")
+    grouped_leaf = FakeShape("Chữ trong group")
+    nested_group = FakeShape(shape_type=6, group_items=[grouped_leaf])
+    outer_group = FakeShape(shape_type=6, group_items=[nested_group])
+    cell_shape = FakeShape("Chữ trong bảng")
+    table_shape = FakeShape(table=FakeTable([[cell_shape]]))
+
+    fake_slide = type("Slide", (), {"Shapes": _Collection([plain, outer_group, table_shape])})()
+    preview._clear_slide_text_shapes(fake_slide)
+
+    assert plain.TextFrame.TextRange.Text == ""
+    assert grouped_leaf.TextFrame.TextRange.Text == ""
+    assert cell_shape.TextFrame.TextRange.Text == ""

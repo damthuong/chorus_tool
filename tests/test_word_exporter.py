@@ -129,3 +129,49 @@ def test_multi_song_one_per_page_with_two_columns_and_custom_font_size(tmp_path:
 
     p_bai3_line = next(p for p in doc.paragraphs if "Lời bài ba" in p.text)
     assert p_bai3_line.runs[0].font.size == Pt(20)
+
+
+def test_two_column_export_places_column_break_at_start_of_column_two(tmp_path: Path):
+    out = tmp_path / "two_col_balanced.docx"
+    song = SongInput(
+        title="Bài Hai Đoạn",
+        raw_text=(
+            "[Verse 1]\n"
+            "Lời[C] đoạn một dòng một\n"
+            "Lời[G] đoạn một dòng hai\n\n"
+            "[Chorus]\n"
+            "Lời[Am] đoạn hai dòng một\n"
+            "Lời[F] đoạn hai dòng hai"
+        ),
+        columns=2,
+    )
+    saved = export_songs_to_word([song], out)
+    doc = Document(str(saved))
+
+    col_break_paras = [
+        p
+        for p in doc.paragraphs
+        if any(br.get(qn("w:type")) == "column" for br in p._element.findall(f".//{qn('w:br')}"))
+    ]
+    assert [p.text for p in col_break_paras] == ["[Chorus]"]
+    # Column break must be in the very first run before the text so column 2 aligns with column 1
+    first_run_breaks = col_break_paras[0].runs[0]._element.findall(f".//{qn('w:br')}")
+    assert any(br.get(qn("w:type")) == "column" for br in first_run_breaks)
+    assert col_break_paras[0].paragraph_format.space_before == Pt(0)
+
+    # Manual column_split_line shifts the break to an exact line inside the song
+    out_manual = tmp_path / "two_col_manual.docx"
+    song_manual = SongInput(
+        title="Bài Chỉnh Dòng",
+        raw_text="[Verse 1]\nDòng 1\nDòng 2\nDòng 3\nDòng 4",
+        columns=2,
+        column_split_line=2,
+    )
+    saved_manual = export_songs_to_word([song_manual], out_manual)
+    doc_manual = Document(str(saved_manual))
+    manual_breaks = [
+        p.text
+        for p in doc_manual.paragraphs
+        if any(br.get(qn("w:type")) == "column" for br in p._element.findall(f".//{qn('w:br')}"))
+    ]
+    assert manual_breaks == ["Dòng 2"]

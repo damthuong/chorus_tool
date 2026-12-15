@@ -465,7 +465,7 @@ def extract_slide_masters(
 
 def _first_slide_cache_path(source_path: Path, cache_root: Path, width: int) -> Path:
     stat = source_path.stat()
-    cache_data = f"slide1-v1|{source_path.resolve()}|{stat.st_mtime_ns}|{stat.st_size}|{width}"
+    cache_data = f"slide1-v2|{source_path.resolve()}|{stat.st_mtime_ns}|{stat.st_size}|{width}"
     cache_key = hashlib.sha1(cache_data.encode("utf-8")).hexdigest()[:20]
     return cache_root / f"first_slide_{cache_key}.png"
 
@@ -475,13 +475,44 @@ def _first_slide_background_cache_path(source_path: Path, cache_root: Path) -> P
     return preview_path.with_name(f"{preview_path.stem}_background.png")
 
 
+def _clear_shape_text(shape) -> None:
+    """Recursively clear text inside regular shapes, grouped shapes, and tables."""
+    try:
+        if getattr(shape, "Type", None) == 6:  # msoGroup
+            group_items = shape.GroupItems
+            for index in range(1, group_items.Count + 1):
+                _clear_shape_text(group_items(index))
+            return
+    except Exception:
+        pass
+
+    try:
+        if getattr(shape, "HasTable", False):
+            table = shape.Table
+            for row_idx in range(1, table.Rows.Count + 1):
+                for col_idx in range(1, table.Columns.Count + 1):
+                    try:
+                        cell_shape = table.Cell(row_idx, col_idx).Shape
+                        if cell_shape.HasTextFrame and cell_shape.TextFrame.HasText:
+                            cell_shape.TextFrame.TextRange.Text = ""
+                    except Exception:
+                        continue
+            return
+    except Exception:
+        pass
+
+    try:
+        if getattr(shape, "HasTextFrame", False) and shape.TextFrame.HasText:
+            shape.TextFrame.TextRange.Text = ""
+    except Exception:
+        pass
+
+
 def _clear_slide_text_shapes(slide) -> None:
     """Remove text content from slide 1 while retaining its background and artwork."""
     for index in range(1, slide.Shapes.Count + 1):
-        shape = slide.Shapes(index)
         try:
-            if shape.HasTextFrame and shape.TextFrame.HasText:
-                shape.TextFrame.TextRange.Text = ""
+            _clear_shape_text(slide.Shapes(index))
         except Exception:
             continue
 
