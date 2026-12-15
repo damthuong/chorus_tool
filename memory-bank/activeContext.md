@@ -46,6 +46,13 @@
 - **Hoàn thành Giai đoạn 5M — Cuộn danh sách khi đang kéo & mở rộng không gian danh sách file PowerPoint (2026-12-15):**
   - `ui/ppt_tab.py`: Hỗ trợ vừa giữ kéo vừa lăn chuột (`<MouseWheel>`) và tự động cuộn (auto-scroll) khi kéo sát mép trên/dưới danh sách (`28px`), tự cập nhật tọa độ dòng và dòng đích ngay sau khi cuộn; thu gọn nhẹ padding mỗi dòng và thêm nút **`Thu gọn ▾` / `Mở rộng ▴`** ở dải Preview slide đầu để danh sách file tự giãn dài thêm ~140px khi cần sắp xếp nhiều bài.
   - Kiểm thử hồi quy toàn bộ: **28/28 pass**.
+- **Hoàn thành Giai đoạn 5N — Cấu hình phiên bản (`app_config.json`) & Tự động kiểm tra / Cập nhật (Git + fallback tải ZIP) (2026-12-16):**
+  - [app_config.json](file:///d:/CODE/python/tool_slide/app_config.json): Lưu `app_name`, `app_version` (`1.0.0`), `git_remote` (`origin`), `git_branch` (`main`), `repo_url` (`https://github.com/damthuong/chorus_tool.git`), `auto_check_update` (`true`).
+  - [core/updater.py](file:///d:/CODE/python/tool_slide/core/updater.py): Đọc config (tương thích cả chạy source lẫn PyInstaller `sys._MEIPASS`), so sánh SemVer, kiểm tra phiên bản từ GitHub Raw (`raw.githubusercontent.com`, fallback `git fetch`), và cập nhật qua `git pull --ff-only` hoặc fallback tải ZIP nhánh `main` cho máy chưa cài Git (khi chạy `.exe` sẽ mở trang GitHub tải bản mới).
+  - [ui/app.py](file:///d:/CODE/python/tool_slide/ui/app.py): Thêm badge phiên bản trên header (`v1.0.0 · Mới nhất` / `Có bản vX.Y.Z · Cập nhật`), tự kiểm tra ngầm lúc mở app (bỏ qua khi chạy `pytest`), hỗ trợ kiểm tra thủ công và xác nhận cập nhật.
+  - Kiểm thử: **33/33 pass** (đã thêm 5 unit test trong `tests/test_updater.py`).
+- **Hoàn thành Giai đoạn 6 — Đóng gói `.exe` bằng `PyInstaller` (2026-12-16):**
+  - Đã tạo script [build_exe.py](file:///d:/CODE/python/tool_slide/build_exe.py) (tích hợp bản vá CPython 3.10.0 `bpo-45392` cho `dis._unpack_opargs`) và build thành công [dist/ToolSlide.exe](file:///d:/CODE/python/tool_slide/dist/ToolSlide.exe) (`--onefile --windowed --collect-all customtkinter --add-data "app_config.json;."`).
 - Người dùng có thể chạy thử ứng dụng ngay bằng lệnh:
   ```powershell
   .\.venv\Scripts\python.exe main.py

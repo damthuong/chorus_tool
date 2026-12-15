@@ -20,4 +20,5 @@
 | 5K | Hiệu ứng hover tinh tế & thẻ nổi kéo thả hoán đổi 2 dòng (Tab 1) | **Hoàn thành (28/28 pass)** | Con trỏ `hand2` + hover nền nhẹ; kéo hiện thẻ nổi bay theo chuột, tô nổi dòng đích, thả chuột hoán đổi trực tiếp 2 dòng kèm nháy highlight xác nhận |
 | 5L | Tối ưu hiệu năng UI, hạn chế vẽ lại thừa (Tab 1 & Tab 2) | **Hoàn thành (28/28 pass)** | Cập nhật visual cục bộ từng dòng khi hover/kéo, lọc `<Leave>` giả, cache tọa độ kéo thả, cache state nút & card CTk, debounce preview 90ms khi gõ ở Tab 2 |
 | 5M | Cuộn khi đang kéo thả & mở rộng chiều cao danh sách file (Tab 1) | **Hoàn thành (28/28 pass)** | Vừa giữ kéo vừa lăn chuột + auto-scroll sát mép trên/dưới + gọn padding dòng & nút `Thu gọn ▾`/`Mở rộng ▴` dải Preview để list dài thêm ~140px |
-| 6 | Đóng gói `.exe` bằng `PyInstaller` | Chưa bắt đầu | Chỉ thực hiện sau khi người dùng dùng thử và xác nhận ổn |
+| 5N | Config version (`app_config.json`) & kiểm tra / cập nhật bản mới (Git + ZIP) | **Hoàn thành (33/33 pass)** | `app_config.json` + `core/updater.py` (Git pull + fallback tải ZIP từ GitHub cho máy chưa cài Git) + badge & thông báo update trên header `ui/app.py` |
+| 6 | Đóng gói `.exe` bằng `PyInstaller` | **Hoàn thành** | Đã tạo `build_exe.py` (kèm patch CPython 3.10.0 `dis`) và đóng gói thành công `dist/ToolSlide.exe` |

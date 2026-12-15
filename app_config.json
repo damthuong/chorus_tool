@@ -1,0 +1,8 @@
+{
+  "app_name": "Tool Slide & Lời Nhạc",
+  "app_version": "1.0.0",
+  "git_remote": "origin",
+  "git_branch": "main",
+  "repo_url": "https://github.com/damthuong/chorus_tool.git",
+  "auto_check_update": true
+}

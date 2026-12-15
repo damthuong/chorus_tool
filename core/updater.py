@@ -1,0 +1,359 @@
+"""App version config loader, remote version checker, and Git / ZIP self-updater."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+
+_DEFAULT_REPO_URL = "https://github.com/damthuong/chorus_tool.git"
+_SKIP_OVERWRITE_NAMES = {".venv", ".git", "__pycache__", ".pytest_cache", "dist", "build"}
+
+
+@dataclass(frozen=True)
+class AppConfig:
+    """Application metadata and update settings loaded from app_config.json."""
+
+    app_name: str = "Tool Slide & Lời Nhạc"
+    app_version: str = "1.0.0"
+    git_remote: str = "origin"
+    git_branch: str = "main"
+    repo_url: str = _DEFAULT_REPO_URL
+    auto_check_update: bool = True
+
+
+@dataclass(frozen=True)
+class UpdateCheckResult:
+    """Outcome of comparing local app_version against the remote repository."""
+
+    current_version: str
+    latest_version: str | None
+    has_update: bool
+    status: str  # "up_to_date" | "update_available" | "error"
+    message: str
+    source: str = ""  # "github_raw" | "git" | ""
+
+
+@dataclass(frozen=True)
+class UpdateApplyResult:
+    """Outcome of applying the latest version via Git pull or GitHub ZIP fallback."""
+
+    ok: bool
+    method: str  # "git" | "zip" | "frozen_exe" | "error"
+    message: str
+    new_version: str | None = None
+    open_url: str | None = None
+
+
+def get_project_root() -> Path:
+    """Return project root when running from source, or executable folder when frozen."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+def _resolve_config_path(config_path: str | Path | None = None) -> Path:
+    if config_path is not None:
+        return Path(config_path)
+    candidates: list[Path] = [get_project_root() / "app_config.json"]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "app_config.json")
+    candidates.append(Path(__file__).resolve().parent.parent / "app_config.json")
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return candidates[0]
+
+
+def load_app_config(config_path: str | Path | None = None) -> AppConfig:
+    """Load AppConfig from app_config.json, falling back to safe defaults if missing."""
+    path = _resolve_config_path(config_path)
+    if not path.is_file():
+        return AppConfig()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return AppConfig()
+    if not isinstance(raw, dict):
+        return AppConfig()
+    return AppConfig(
+        app_name=str(raw.get("app_name") or AppConfig.app_name).strip(),
+        app_version=str(raw.get("app_version") or AppConfig.app_version).strip(),
+        git_remote=str(raw.get("git_remote") or AppConfig.git_remote).strip(),
+        git_branch=str(raw.get("git_branch") or AppConfig.git_branch).strip(),
+        repo_url=str(raw.get("repo_url") or AppConfig.repo_url).strip(),
+        auto_check_update=bool(raw.get("auto_check_update", True)),
+    )
+
+
+def parse_version(version_str: str) -> tuple[int, ...]:
+    """Parse a semantic version string such as 'v1.0.10' into a comparable integer tuple."""
+    nums = [int(part) for part in re.findall(r"\d+", str(version_str or ""))]
+    return tuple(nums) if nums else (0,)
+
+
+def is_newer_version(latest: str, current: str) -> bool:
+    """Return True if latest version is strictly greater than current version."""
+    v_latest = parse_version(latest)
+    v_current = parse_version(current)
+    max_len = max(len(v_latest), len(v_current))
+    v_latest = v_latest + (0,) * (max_len - len(v_latest))
+    v_current = v_current + (0,) * (max_len - len(v_current))
+    return v_latest > v_current
+
+
+def _parse_github_owner_repo(repo_url: str) -> tuple[str, str] | None:
+    match = re.search(r"github\.com[:/]([^/]+)/([^/\s]+?)(?:\.git)?/?$", repo_url.strip(), re.IGNORECASE)
+    if not match:
+        return None
+    return (match.group(1), match.group(2))
+
+
+def _github_raw_config_url(config: AppConfig) -> str | None:
+    parsed = _parse_github_owner_repo(config.repo_url)
+    if not parsed:
+        return None
+    owner, repo = parsed
+    return f"https://raw.githubusercontent.com/{owner}/{repo}/{config.git_branch}/app_config.json?t={int(time.time())}"
+
+
+def _github_zip_url(config: AppConfig) -> str | None:
+    parsed = _parse_github_owner_repo(config.repo_url)
+    if not parsed:
+        return None
+    owner, repo = parsed
+    return f"https://github.com/{owner}/{repo}/archive/refs/heads/{config.git_branch}.zip"
+
+
+def _github_web_url(config: AppConfig) -> str:
+    parsed = _parse_github_owner_repo(config.repo_url)
+    if parsed:
+        owner, repo = parsed
+        return f"https://github.com/{owner}/{repo}"
+    return config.repo_url
+
+
+def _run_git(args: list[str], cwd: Path, timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        env=env,
+        creationflags=creationflags,
+    )
+
+
+def _fetch_remote_config_via_http(config: AppConfig, timeout: float = 8.0) -> dict | None:
+    url = _github_raw_config_url(config)
+    if not url:
+        return None
+    req = urllib.request.Request(url, headers={"User-Agent": "ToolSlideUpdater/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = resp.read().decode("utf-8", errors="replace")
+    parsed = json.loads(data)
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _fetch_remote_config_via_git(project_dir: Path, config: AppConfig, timeout: float = 12.0) -> dict | None:
+    if not (project_dir / ".git").exists() or shutil.which("git") is None:
+        return None
+    fetch = _run_git(["fetch", config.git_remote, config.git_branch], cwd=project_dir, timeout=timeout)
+    if fetch.returncode != 0:
+        return None
+    show = _run_git(
+        ["show", f"{config.git_remote}/{config.git_branch}:app_config.json"],
+        cwd=project_dir,
+        timeout=timeout,
+    )
+    if show.returncode != 0 or not show.stdout.strip():
+        return None
+    parsed = json.loads(show.stdout)
+    return parsed if isinstance(parsed, dict) else None
+
+
+def check_for_updates(
+    project_dir: str | Path | None = None,
+    *,
+    timeout: float = 8.0,
+) -> UpdateCheckResult:
+    """Check whether a newer app_version exists on GitHub / Git remote."""
+    root = Path(project_dir).resolve() if project_dir is not None else get_project_root()
+    config = load_app_config(root / "app_config.json" if project_dir is not None else None)
+    current = config.app_version
+
+    remote_data: dict | None = None
+    source = ""
+    last_error = ""
+
+    try:
+        remote_data = _fetch_remote_config_via_http(config, timeout=timeout)
+        if remote_data is not None:
+            source = "github_raw"
+    except Exception as exc:
+        last_error = str(exc)
+
+    if remote_data is None:
+        try:
+            remote_data = _fetch_remote_config_via_git(root, config, timeout=max(timeout, 10.0))
+            if remote_data is not None:
+                source = "git"
+        except Exception as exc:
+            last_error = str(exc)
+
+    if remote_data is None:
+        return UpdateCheckResult(
+            current_version=current,
+            latest_version=None,
+            has_update=False,
+            status="error",
+            message=f"Không thể kiểm tra cập nhật ({last_error or 'không có kết nối'}).",
+            source="",
+        )
+
+    latest = str(remote_data.get("app_version") or "").strip()
+    if not latest:
+        return UpdateCheckResult(
+            current_version=current,
+            latest_version=None,
+            has_update=False,
+            status="error",
+            message="File app_config.json trên remote không có trường app_version.",
+            source=source,
+        )
+
+    if is_newer_version(latest, current):
+        return UpdateCheckResult(
+            current_version=current,
+            latest_version=latest,
+            has_update=True,
+            status="update_available",
+            message=f"Đã có phiên bản mới v{latest} (hiện tại: v{current}).",
+            source=source,
+        )
+
+    return UpdateCheckResult(
+        current_version=current,
+        latest_version=latest,
+        has_update=False,
+        status="up_to_date",
+        message=f"Bạn đang dùng phiên bản mới nhất (v{current}).",
+        source=source,
+    )
+
+
+def _apply_update_from_zip(project_dir: Path, config: AppConfig, timeout: float = 30.0) -> UpdateApplyResult:
+    zip_url = _github_zip_url(config)
+    if not zip_url:
+        return UpdateApplyResult(
+            ok=False,
+            method="error",
+            message="Không xác định được đường dẫn tải ZIP từ repo_url.",
+        )
+
+    req = urllib.request.Request(zip_url, headers={"User-Agent": "ToolSlideUpdater/1.0"})
+    with tempfile.TemporaryDirectory(prefix="tool_slide_update_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        zip_path = tmp_path / "latest.zip"
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            zip_path.write_bytes(resp.read())
+
+        extract_dir = tmp_path / "extracted"
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            zf.extractall(extract_dir)
+
+        top_entries = [p for p in extract_dir.iterdir() if p.is_dir()]
+        source_root = top_entries[0] if len(top_entries) == 1 else extract_dir
+
+        for item in source_root.iterdir():
+            if item.name in _SKIP_OVERWRITE_NAMES:
+                continue
+            dest = project_dir / item.name
+            if item.is_dir():
+                shutil.copytree(item, dest, dirs_exist_ok=True)
+            else:
+                shutil.copy2(item, dest)
+
+    updated_cfg = load_app_config(project_dir / "app_config.json")
+    return UpdateApplyResult(
+        ok=True,
+        method="zip",
+        new_version=updated_cfg.app_version,
+        message=f"Đã tải và cập nhật lên v{updated_cfg.app_version} từ GitHub (không cần Git). Vui lòng mở lại ứng dụng.",
+    )
+
+
+def update_to_latest(
+    project_dir: str | Path | None = None,
+    *,
+    timeout: float = 30.0,
+) -> UpdateApplyResult:
+    """Update the application to the latest version via Git pull, or GitHub ZIP fallback."""
+    if project_dir is None and getattr(sys, "frozen", False):
+        config = load_app_config()
+        web_url = _github_web_url(config)
+        return UpdateApplyResult(
+            ok=False,
+            method="frozen_exe",
+            open_url=web_url,
+            message="Bạn đang chạy bản đóng gói (.exe). Nhấn OK để mở trang GitHub tải phiên bản mới nhất.",
+        )
+
+    root = Path(project_dir).resolve() if project_dir is not None else get_project_root()
+    config = load_app_config(root / "app_config.json")
+
+    if (root / ".git").exists() and shutil.which("git") is not None:
+        status_proc = _run_git(["status", "--porcelain"], cwd=root, timeout=10.0)
+        if status_proc.returncode == 0 and status_proc.stdout.strip():
+            return UpdateApplyResult(
+                ok=False,
+                method="git",
+                message="Thư mục hiện có thay đổi chưa commit nên không thể tự động git pull. Vui lòng commit/stash trước.",
+            )
+
+        pull_proc = _run_git(
+            ["pull", "--ff-only", config.git_remote, config.git_branch],
+            cwd=root,
+            timeout=timeout,
+        )
+        if pull_proc.returncode != 0:
+            err_detail = (pull_proc.stderr or pull_proc.stdout or "").strip()
+            return UpdateApplyResult(
+                ok=False,
+                method="git",
+                message=f"Không thể chạy git pull: {err_detail or 'lỗi không xác định'}",
+            )
+
+        updated_cfg = load_app_config(root / "app_config.json")
+        return UpdateApplyResult(
+            ok=True,
+            method="git",
+            new_version=updated_cfg.app_version,
+            message=f"Đã cập nhật thành công lên v{updated_cfg.app_version} qua Git. Vui lòng mở lại ứng dụng.",
+        )
+
+    try:
+        return _apply_update_from_zip(root, config, timeout=timeout)
+    except Exception as exc:
+        return UpdateApplyResult(
+            ok=False,
+            method="error",
+            message=f"Không thể tải bản cập nhật mới: {exc}",
+        )
