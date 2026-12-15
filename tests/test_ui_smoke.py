@@ -1,6 +1,12 @@
-"""Smoke tests for the CustomTkinter desktop UI (both tabs and song-list actions)."""
+"""Smoke tests for the CustomTkinter desktop UI (both tabs, previews, and song-list actions)."""
 
+from pathlib import Path
+
+from PIL import Image
+
+from core.ppt_preview import FirstSlidePreview
 from ui.app import ToolSlideApp
+from ui.ppt_tab import SlidePreviewDialog
 
 
 def test_app_initializes_tabs_and_chord_preview():
@@ -11,6 +17,9 @@ def test_app_initializes_tabs_and_chord_preview():
         # Verify Tab 1 (PowerPoint) initial state
         assert app.ppt_tab.file_paths == []
         assert app.ppt_tab.entry_output_name.get() == "Slide_tong_hop"
+        assert not hasattr(app.ppt_tab, "selected_master_key")
+        assert not hasattr(app.ppt_tab, "btn_add_master_file")
+        assert app.ppt_tab.first_slide_scroll is not None
 
         # Switch to Tab 2 (Word) and test Cách 1 workflow
         app._switch_tab("Xóa Hợp Âm & Xuất Word")
@@ -36,5 +45,37 @@ def test_app_initializes_tabs_and_chord_preview():
         app.chord_tab._switch_song(0)
         assert app.chord_tab.entry_title.get() == "Hãy Tôn Vinh Ngài"
         assert app.chord_tab.songs[0].columns == 1
+    finally:
+        app.destroy()
+
+
+def test_ppt_first_slide_preview_cards_and_destination_dialog(tmp_path: Path):
+    thumb = tmp_path / "first_slide.png"
+    slide1 = tmp_path / "slide_001.png"
+    slide2 = tmp_path / "slide_002.png"
+    for p, color in [(thumb, (20, 83, 45)), (slide1, (20, 83, 45)), (slide2, (16, 42, 67))]:
+        Image.new("RGB", (320, 180), color).save(p)
+
+    app = ToolSlideApp()
+    try:
+        app.update_idletasks()
+        source = tmp_path / "source.pptx"
+        app.ppt_tab.file_paths = [source]
+        app.ppt_tab.selected_index = 0
+        app.ppt_tab._refresh_list()
+        preview = FirstSlidePreview(source.resolve(), thumb)
+        app.ppt_tab._on_first_slide_previews_loaded(app.ppt_tab._first_preview_gen, [preview])
+        assert len(app.ppt_tab._first_slide_cards) == 1
+        assert app.ppt_tab._first_slide_cards[0]["preview_path"] == thumb
+        assert "1/1" in app.ppt_tab.lbl_first_preview_status.cget("text")
+
+        dlg = SlidePreviewDialog(app.ppt_tab, tmp_path / "merged.pptx", [slide1, slide2])
+        dlg.update_idletasks()
+        assert dlg.current_idx == 0
+        dlg._go_next()
+        assert dlg.current_idx == 1
+        dlg._go_prev()
+        assert dlg.current_idx == 0
+        dlg.destroy()
     finally:
         app.destroy()

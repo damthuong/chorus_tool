@@ -18,6 +18,7 @@ Giao diện đơn giản, trực tiếp, không rườm rà:
    - **Xóa file** khỏi danh sách (hoặc xóa tất cả).
 4. Ở dải đáy cố định, người dùng **chỉ cần đặt tên (tiêu đề) cho file đích** (mặc định gợi ý lưu cùng thư mục file đầu tiên, có nút đổi thư mục nếu muốn).
 5. Nhấn **Ghép PowerPoint** → ứng dụng ghép theo đúng thứ tự danh sách, **luôn giữ 100% theme và background nguồn** (không hiển thị các tùy chọn chọn theme gây rối).
+6. Dải preview hiển thị thumbnail nguyên slide đầu tiên của từng file để xem cả background, chữ và định dạng; thumbnail chỉ để tham khảo, không áp định dạng lên các slide khác.
 
 ## 3. Luồng sử dụng Tab 2 — Xóa Hợp Âm & Xuất Word
 1. **Quản lý danh sách từng bài hát (luồng chính đã chốt):**

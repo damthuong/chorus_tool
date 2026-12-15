@@ -1,11 +1,29 @@
-"""Merge multiple PowerPoint files into one presentation preserving 100% source theme & background."""
+"""Merge multiple PowerPoint files into one presentation preserving 100% source theme & background,
+with optional unified Slide Master override."""
 
 from __future__ import annotations
 
 import gc
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
+
+
+@dataclass(frozen=True)
+class MasterOverrideSpec:
+    """Optional Slide Master selection to unify background, fonts & sizes across all merged slides."""
+
+    source_path: Path
+    design_index: int = 1
+    sync_textbox_styles: bool = True
+
+
+@dataclass(frozen=True)
+class _MasterTextStyle:
+    font_name: str | None
+    font_size: float | None
+    color_rgb: int | None
 
 
 def _ensure_pptx_output_path(output_path: str | Path) -> Path:
@@ -97,19 +115,163 @@ def _preserve_slide_design_and_background(src_slide, dst_slide, design_map: dict
         pass
 
 
+def _resolve_theme_font_name(raw_name: str | None, design) -> str | None:
+    """Resolve PowerPoint theme font aliases (+mj-lt, +mn-lt) to actual font names."""
+    if not raw_name:
+        return None
+    try:
+        if raw_name.startswith("+mj"):
+            resolved = str(design.SlideMaster.Theme.ThemeFontScheme.MajorFont(1).Name or "").strip()
+            return resolved or None
+        if raw_name.startswith("+mn"):
+            resolved = str(design.SlideMaster.Theme.ThemeFontScheme.MinorFont(1).Name or "").strip()
+            return resolved or None
+    except Exception:
+        return None
+    return raw_name
+
+
+def _extract_master_text_style(design, style_index: int) -> _MasterTextStyle:
+    """Read font name, size, and color from SlideMaster.TextStyles(ppTitleStyle=1 / ppBodyStyle=2)."""
+    font_name: str | None = None
+    font_size: float | None = None
+    color_rgb: int | None = None
+    try:
+        font_obj = design.SlideMaster.TextStyles(style_index).Levels(1).Font
+        raw_name = str(font_obj.Name or "").strip()
+        font_name = _resolve_theme_font_name(raw_name, design)
+
+        size_val = float(font_obj.Size)
+        if 6.0 <= size_val <= 200.0:
+            font_size = size_val
+
+        rgb_val = int(font_obj.Color.RGB)
+        if rgb_val >= 0:
+            color_rgb = rgb_val
+    except Exception:
+        pass
+
+    # Fallback to theme font if TextStyle didn't report a concrete name
+    if not font_name:
+        try:
+            scheme = design.SlideMaster.Theme.ThemeFontScheme
+            font_name = str((scheme.MajorFont(1) if style_index == 1 else scheme.MinorFont(1)).Name or "").strip() or None
+        except Exception:
+            pass
+
+    return _MasterTextStyle(font_name=font_name, font_size=font_size, color_rgb=color_rgb)
+
+
+def _is_title_shape(shp) -> bool:
+    """Identify whether a shape acts as a slide title placeholder."""
+    try:
+        if shp.Type == 14:  # msoPlaceholder
+            return shp.PlaceholderFormat.Type in (1, 3)  # ppPlaceholderTitle, ppPlaceholderCenterTitle
+    except Exception:
+        pass
+    return False
+
+
+def _apply_style_to_shape(shp, style: _MasterTextStyle) -> None:
+    """Apply font name, size, and color from MasterTextStyle to a text-bearing shape."""
+    try:
+        if not shp.HasTextFrame or not shp.TextFrame.HasText:
+            return
+        font = shp.TextFrame.TextRange.Font
+        if style.font_name:
+            font.Name = style.font_name
+        if style.font_size is not None:
+            font.Size = style.font_size
+        if style.color_rgb is not None:
+            font.Color.RGB = style.color_rgb
+    except Exception:
+        pass
+
+
+def _apply_master_override(ppt_app, dest_pres, spec: MasterOverrideSpec) -> None:
+    """Apply chosen Slide Master background, theme, layout, font & size to every slide."""
+    master_src = Path(spec.source_path).resolve()
+    if not master_src.exists():
+        raise FileNotFoundError(f"Không tìm thấy file chứa Slide Master: {master_src}")
+
+    src_pres = None
+    src_design = None
+    try:
+        src_pres = ppt_app.Presentations.Open(
+            str(master_src), ReadOnly=True, Untitled=False, WithWindow=False
+        )
+        if spec.design_index < 1 or spec.design_index > src_pres.Designs.Count:
+            raise IndexError(f"Slide Master số {spec.design_index} không tồn tại trong {master_src.name}.")
+
+        src_design = src_pres.Designs(spec.design_index)
+        # Extract Title & Body styles from the original source Design before Designs.Clone(),
+        # because PowerPoint COM's Designs.Clone can reset TextStyles(1) on the cloned copy.
+        title_style = _extract_master_text_style(src_design, 1)  # ppTitleStyle
+        body_style = _extract_master_text_style(src_design, 2)   # ppBodyStyle
+        chosen_design = dest_pres.Designs.Clone(src_design)
+    finally:
+        src_design = None
+        if src_pres is not None:
+            try:
+                src_pres.Close()
+            except Exception:
+                pass
+            src_pres = None
+
+    # Restore extracted Title/Body styles onto the cloned Master as well
+    try:
+        m_title = chosen_design.SlideMaster.TextStyles(1).Levels(1).Font
+        if title_style.font_name:
+            m_title.Name = title_style.font_name
+        if title_style.font_size is not None:
+            m_title.Size = title_style.font_size
+        m_body = chosen_design.SlideMaster.TextStyles(2).Levels(1).Font
+        if body_style.font_name:
+            m_body.Name = body_style.font_name
+        if body_style.font_size is not None:
+            m_body.Size = body_style.font_size
+    except Exception:
+        pass
+
+    for s_idx in range(1, dest_pres.Slides.Count + 1):
+        slide = dest_pres.Slides(s_idx)
+
+        # Record title-shape indexes before Design/Layout reassignment
+        title_shape_indices: set[int] = set()
+        if spec.sync_textbox_styles:
+            for sh_i in range(1, slide.Shapes.Count + 1):
+                if _is_title_shape(slide.Shapes(sh_i)):
+                    title_shape_indices.add(sh_i)
+
+        matched_layout = _match_custom_layout(slide, chosen_design)
+        slide.Design = chosen_design
+        if matched_layout is not None:
+            try:
+                slide.CustomLayout = matched_layout
+            except Exception:
+                pass
+        slide.FollowMasterBackground = -1
+
+        if spec.sync_textbox_styles:
+            for sh_i in range(1, slide.Shapes.Count + 1):
+                shp = slide.Shapes(sh_i)
+                use_title = (sh_i in title_shape_indices) or _is_title_shape(shp)
+                _apply_style_to_shape(shp, title_style if use_title else body_style)
+
+    chosen_design = None
+
+
 def merge_presentations(
     source_paths: Iterable[str | Path],
     output_path: str | Path,
     *,
     progress_callback: Callable[[int, int, str], None] | None = None,
+    master_override: MasterOverrideSpec | None = None,
 ) -> Path:
     """Merge PowerPoint presentations in order while keeping 100% source theme & background.
 
-    Uses Microsoft PowerPoint COM Automation (pywin32):
-    - Starts from the first presentation so its master/theme/slides stay intact.
-    - For each subsequent file, clones its Slide Master Designs into the destination,
-      inserts its slides synchronously via InsertFromFile, and binds each inserted slide
-      to its cloned source Design, CustomLayout, and custom background if any.
+    If master_override is provided, applies the chosen Slide Master's background,
+    theme, font, and text sizing uniformly across every slide in the merged file.
     """
     files = _validate_source_files(source_paths)
     out = _ensure_pptx_output_path(output_path)
@@ -155,7 +317,7 @@ def merge_presentations(
             if progress_callback:
                 progress_callback(1, total, f"Đã nạp file 1/{total}: {files[0].name}")
 
-        if remaining_files:
+        if remaining_files or master_override is not None:
             dest_pres = ppt_app.Presentations.Open(
                 str(working_out), ReadOnly=False, Untitled=False, WithWindow=False
             )
@@ -188,6 +350,11 @@ def merge_presentations(
                 if progress_callback:
                     progress_callback(offset, total, f"Đã ghép xong {offset}/{total}: {src_path.name}")
 
+            if master_override is not None:
+                if progress_callback:
+                    progress_callback(total, total, "Đang áp dụng Slide Master đã chọn...")
+                _apply_master_override(ppt_app, dest_pres, master_override)
+
             dest_pres.Save()
             dest_pres.Close()
             dest_pres = None
@@ -205,6 +372,7 @@ def merge_presentations(
             except Exception:
                 pass
             dest_pres = None
+        gc.collect()
         if ppt_app is not None:
             try:
                 ppt_app.Quit()

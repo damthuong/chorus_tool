@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import customtkinter as ctk
 
+from core.ppt_worker import shutdown_ppt_worker
 from ui import theme
 from ui.chord_tab import ChordWordTab
 from ui.ppt_tab import PowerPointMergeTab
@@ -20,6 +21,7 @@ class ToolSlideApp(ctk.CTk):
         self.geometry("1160x760")
         self.minsize(980, 640)
         self.configure(fg_color=theme.BG_APP)
+        self.protocol("WM_DELETE_WINDOW", self._close_app)
 
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(1, weight=1)
@@ -90,6 +92,10 @@ class ToolSlideApp(ctk.CTk):
         else:
             self.ppt_tab.grid_forget()
             self.chord_tab.grid(row=0, column=0, sticky="nsew")
+
+    def _close_app(self) -> None:
+        shutdown_ppt_worker()
+        self.destroy()
 
 
 def run_app() -> None:

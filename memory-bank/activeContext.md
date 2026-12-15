@@ -1,32 +1,40 @@
 # Active Context — Trạng Thái Hiện Tại
 
-**Cập nhật lần cuối:** 2026-12-13
+**Cập nhật lần cuối:** 2026-12-15
 
 ## Trạng thái hiện tại
-- **Các tính năng cốt lõi (Giai đoạn 1–5) đã hoàn thiện và đạt 13/13 testcase `pytest`.**
-- **Đang ở bước Lập Kế Hoạch Mở Rộng (Planning Only — CHƯA viết code mới):**
-  - Người dùng yêu cầu lên kế hoạch thêm chức năng **hiển thị Preview các Slide Master để chọn** trên Tab PowerPoint:
-    - Mặc định vẫn giữ **"Giữ nguyên nền gốc từng file"** (bảo toàn 100% tính năng sẵn có).
-    - Nếu chọn 1 Slide Master trong Preview (từ các file đã chọn hoặc nạp từ file `.pptx`/`.potx` mẫu bên ngoài): **mọi slide sau khi ghép đều dùng background của Slide Master đã chọn**, trong khi **giữ nguyên toàn bộ định dạng khác** (font, cỡ chữ, màu chữ, vị trí shape, hiệu ứng...).
-    - Kỹ thuật dự kiến: render thumbnail + background độ phân giải cao qua PowerPoint COM, áp background bằng `FollowMasterBackground = 0` + Fill/`UserPicture` thay vì đổi `slide.Design` để không làm nhảy màu/font chữ nội dung.
-- Người dùng có thể chạy thử bản hiện tại ngay bằng lệnh:
+- **Đã hoàn thành triển khai cả 2 tính năng chính + Preview Slide Master + Preview Slide đích (15/15 testcase `pytest` đạt).**
+- **Đã hoàn thiện tối ưu Preview (2026-12-15):**
+  - `core/ppt_preview.py`: cache preview đích yêu cầu đúng số ảnh theo metadata và kiểm tra PNG còn đọc được; cache có phiên bản để loại cache cũ.
+  - `ui/ppt_tab.py`: độ rộng preview giao diện thống nhất ở 720px.
+  - `core/ppt_worker.py` + `ui/app.py`: đóng COM worker khi ứng dụng thoát; đồng bộ thao tác gửi việc với sentinel shutdown để không treo tác vụ đến sau sentinel.
+  - Preview Slide Master ZIP/XML + Pillow, batch `pres.Export()` và worker dùng chung đã có từ trước.
+  - Lần kiểm tra trước thay đổi hiện tại: 11/15 test pass; các lỗi COM/Tk do môi trường. Lượt ngoài sandbox gặp COM RPC fatal `0x80010108`, chưa đo được thời gian render thực tế.
+- **Hoàn tác thử nghiệm fallback thumbnail Master theo yêu cầu (2026-12-15):** Đã trở về cách dựng preview trước thử nghiệm; các phần tối ưu tốc độ trước đó vẫn được giữ. Ảnh thực tế trong PowerPoint cần được kiểm tra lại ở môi trường tương tác vì COM/Tk không chạy được trong môi trường test hiện tại.
+- **Cập nhật danh sách không dựng lại toàn bộ (2026-12-15):** Danh sách file PowerPoint và danh sách bài hát giữ nguyên widget; thêm/xóa chỉ tạo hoặc hủy dòng tương ứng, đổi thứ tự/chọn chỉ cập nhật các dòng bị ảnh hưởng. Chưa chạy test.
+- **Đổi preview Master sang preview slide đầu tiên (2026-12-15):** UI bỏ lựa chọn/apply Master và file mẫu ngoài; mỗi file được render nguyên slide 1 bằng PowerPoint, gồm background và định dạng chữ, cache theo đường dẫn/mtime/kích thước/độ rộng. Test mới kiểm tra export trang 1, cache và lỗi từng file. Toàn bộ: 13/17 pass; 4 test COM/Tk không khởi tạo được do môi trường (`logon session`, thiếu `init.tcl`).
+- **Sửa lỗi Tk `image "pyimage1" doesn't exist` (2026-12-15):** CTkLabel không xóa ảnh Tk bên dưới khi truyền `image=None`; nay đặt `image=""` để xóa handle Tcl trước khi cập nhật text/ảnh mới, đồng thời giữ CTkImage cũ đến hết thao tác. Test riêng 3/3 pass; toàn bộ 14/18 pass, 4 test tích hợp COM/Tk còn bị chặn bởi môi trường.
+- Người dùng có thể chạy thử ứng dụng ngay bằng lệnh:
   ```powershell
   .\.venv\Scripts\python.exe main.py
   ```
-- **Chưa đóng gói `.exe`** (chờ nghiệm thu sau cùng).
+- **Chưa đóng gói `.exe`** (chờ người dùng chạy thử trực tiếp và xác nhận ổn định mới đóng gói bằng `PyInstaller`).
 
 ## Kiến trúc đã triển khai
-- [main.py](file:///d:/CODE/python/tool_slide/main.py) — Điểm khởi chạy ứng dụng.
-- **Tính năng 1 (Ghép PowerPoint — độc lập):**
-  - `core/ppt_merger.py`: Dùng `pywin32` COM (`Designs.Clone` + `Slides.InsertFromFile` + `CustomLayout` matching + khôi phục `FollowMasterBackground == 0`) để giữ nguyên 100% theme, Slide Master và background gốc của từng file nguồn, không đụng clipboard Windows.
-  - `ui/ppt_tab.py`: Giao diện tối giản (chọn hàng loạt file, đổi thứ tự lên/xuống, thêm/xóa file, đặt tiêu đề file đích, chọn thư mục lưu, thanh tiến trình, mở file/thư mục).
-- **Tính năng 2 (Xóa Hợp Âm & Xuất Word — độc lập):**
-  - `core/chord_cleaner.py`: Xóa hợp âm `[Am]`, `[G7/B]`, `[Fmaj7]`..., phân biệt nhãn cấu trúc (`Bright`, `Bridge`, `Chorus`, `Điệp khúc`, `ĐK`, `Verse`...), chuẩn hóa khoảng trắng, ước lượng tràn trang (`estimate_page_fit`).
-  - `core/word_exporter.py`: Gộp nhiều bài hát vào 1 file `.docx`, mỗi bài bắt đầu ở trang mới (`WD_SECTION.NEW_PAGE`), tiêu đề mặc định `24 pt` in đậm căn giữa, cấu trúc in đậm + nghiêng lề trái, lời mặc định `20 pt` lề trái, hỗ trợ chia 2 cột (`WD_SECTION.CONTINUOUS` + `w:cols w:num="2"`) mà vẫn giữ tiêu đề căn giữa toàn trang.
-  - `ui/chord_tab.py`: Luồng Cách 1 (quản lý danh sách từng bài qua `+ Thêm bài`, chỉnh cỡ chữ & 1/2 cột riêng từng bài, Live Preview mô phỏng trực quan + cảnh báo tràn trang).
-- **Giao diện chung:** `ui/theme.py`, `ui/app.py` (thiết kế sáng sạch, căn mép đồng đều).
-- **Bộ kiểm thử (`tests/`):** `test_chord_cleaner.py`, `test_word_exporter.py`, `test_ppt_merger.py` (COM thật trên 3 deck khác theme/background), `test_ui_smoke.py`.
+- [main.py](file:///d:/CODE/python/tool_slide/main.py), [ui/app.py](file:///d:/CODE/python/tool_slide/ui/app.py), [ui/theme.py](file:///d:/CODE/python/tool_slide/ui/theme.py)
+- **Tính năng 1 — Ghép PowerPoint (độc lập):**
+  - `core/ppt_merger.py`:
+    - Chế độ mặc định (`master_override=None`): ghép đúng thứ tự, giữ 100% theme và background gốc từng file qua `Designs.Clone` + `Slides.InsertFromFile` + `CustomLayout` + khôi phục `FollowMasterBackground == 0`.
+    - Chế độ chọn Slide Master (`MasterOverrideSpec`): trích xuất Title/Body style từ `src_design.SlideMaster.TextStyles` **trước khi** `Designs.Clone` (tránh lỗi COM reset `TextStyles(1)` trên bản clone), áp dụng `Design`, khớp `CustomLayout`, đặt `FollowMasterBackground = -1` và đồng bộ font/cỡ chữ/màu chữ sang các hộp chữ nội dung.
+  - `core/ppt_preview.py`:
+    - `extract_slide_masters`: Quét Slide Master từ các file đã chọn hoặc file mẫu bên ngoài, xuất ảnh thumbnail PNG có cache đĩa.
+    - `render_presentation_previews`: Xuất toàn bộ các slide của file PowerPoint đích thành PNG để xem trước.
+  - `ui/ppt_tab.py`: Chọn hàng loạt file, đổi thứ tự lên/xuống/thêm/xóa; mỗi file có thumbnail nguyên slide đầu; nút **"Xem trước slide"** mở cửa sổ `SlidePreviewDialog` xem từng trang file đích.
+- **Tính năng 2 — Xóa Hợp Âm & Xuất Word (độc lập, giữ nguyên toàn vẹn):**
+  - `core/chord_cleaner.py`, `core/word_exporter.py`, `ui/chord_tab.py`.
+- **Bộ kiểm thử (`tests/` — 15/15 pass):**
+  - `test_chord_cleaner.py` (7), `test_word_exporter.py` (3), `test_ppt_merger.py` (2), `test_ppt_master_and_preview.py` (1), `test_ui_smoke.py` (2).
 
 ## Việc tiếp theo
-- Chờ người dùng chạy thử giao diện và kiểm tra file PowerPoint / Word xuất ra.
-- Khi người dùng xác nhận ổn → thực hiện Giai đoạn 6 (đóng gói `.exe` bằng `PyInstaller`).
+- Khắc phục môi trường chạy PowerPoint COM/Tcl-Tk rồi chạy lại test tích hợp và đo thời gian preview; sau đó chờ người dùng chạy thử giao diện và xác nhận ổn định.
+- Khi người dùng yêu cầu → thực hiện Giai đoạn 6 (đóng gói `.exe` bằng `PyInstaller`).

@@ -38,6 +38,8 @@ class ChordWordTab(ctk.CTkFrame):
             self.output_dir = Path.cwd()
         self.last_output_path: Path | None = None
         self._loading_song = False
+        self._song_pills: list[ctk.CTkButton] = []
+        self._song_pill_states: list[tuple[str, bool] | None] = []
 
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(2, weight=1)
@@ -567,10 +569,15 @@ class ChordWordTab(ctk.CTkFrame):
         self._update_preview()
 
     def _refresh_song_pills(self) -> None:
-        for child in self.song_pills_scroll.winfo_children():
-            child.destroy()
+        while len(self._song_pills) > len(self.songs):
+            self._song_pills.pop().destroy()
+            self._song_pill_states.pop()
+        while len(self._song_pills) < len(self.songs):
+            pill = self._create_song_pill()
+            self._song_pills.append(pill)
+            self._song_pill_states.append(None)
 
-        for idx, draft in enumerate(self.songs):
+        for idx, (draft, pill) in enumerate(zip(self.songs, self._song_pills)):
             is_active = idx == self.active_index
             short_title = draft.title.strip()
             if len(short_title) > 18:
@@ -578,26 +585,47 @@ class ChordWordTab(ctk.CTkFrame):
             label = f"Bài {idx + 1}: {short_title}" if short_title else f"Bài {idx + 1}"
             if draft.columns == 2:
                 label += " (2c)"
-
-            pill = ctk.CTkButton(
-                self.song_pills_scroll,
-                text=label,
-                font=(theme.FONT_UI, 12, "bold" if is_active else "normal"),
-                fg_color=theme.BG_SELECTED if is_active else theme.BG_SUBTLE,
-                hover_color=theme.BG_SELECTED if is_active else theme.BG_HOVER,
-                text_color=theme.ACCENT if is_active else theme.TEXT_PRIMARY,
-                border_width=1,
-                border_color=theme.ACCENT if is_active else theme.BORDER,
-                height=30,
-                corner_radius=6,
-                command=lambda i=idx: self._switch_song(i),
-            )
-            pill.pack(side="left", padx=(0, 6))
+            target_state = (label, is_active)
+            if self._song_pill_states[idx] != target_state:
+                pill.configure(
+                    text=label,
+                    font=(theme.FONT_UI, 12, "bold" if is_active else "normal"),
+                    fg_color=theme.BG_SELECTED if is_active else theme.BG_SUBTLE,
+                    hover_color=theme.BG_SELECTED if is_active else theme.BG_HOVER,
+                    text_color=theme.ACCENT if is_active else theme.TEXT_PRIMARY,
+                    border_color=theme.ACCENT if is_active else theme.BORDER,
+                )
+                self._song_pill_states[idx] = target_state
+            if pill.winfo_manager() != "grid" or int(pill.grid_info().get("column", -1)) != idx:
+                pill.grid(row=0, column=idx, padx=(0, 6), sticky="w")
 
         total = len(self.songs)
         self.btn_song_up.configure(state="normal" if self.active_index > 0 else "disabled")
         self.btn_song_down.configure(state="normal" if self.active_index < total - 1 else "disabled")
         self.btn_delete_song.configure(state="normal" if total > 1 else "disabled")
+
+    def _create_song_pill(self) -> ctk.CTkButton:
+        pill = ctk.CTkButton(
+            self.song_pills_scroll,
+            text="",
+            font=(theme.FONT_UI, 12),
+            fg_color=theme.BG_SUBTLE,
+            hover_color=theme.BG_HOVER,
+            text_color=theme.TEXT_PRIMARY,
+            border_width=1,
+            border_color=theme.BORDER,
+            height=30,
+            corner_radius=6,
+        )
+        pill.configure(command=lambda item=pill: self._switch_song_pill(item))
+        return pill
+
+    def _switch_song_pill(self, pill: ctk.CTkButton) -> None:
+        try:
+            index = self._song_pills.index(pill)
+        except ValueError:
+            return
+        self._switch_song(index)
 
     def _switch_song(self, index: int) -> None:
         if index == self.active_index:
@@ -630,6 +658,9 @@ class ChordWordTab(ctk.CTkFrame):
     def _delete_current_song(self) -> None:
         if len(self.songs) <= 1:
             return
+        removed_pill = self._song_pills.pop(self.active_index)
+        removed_pill.destroy()
+        self._song_pill_states.pop(self.active_index)
         del self.songs[self.active_index]
         next_idx = min(self.active_index, len(self.songs) - 1)
         self._load_song_into_fields(next_idx)

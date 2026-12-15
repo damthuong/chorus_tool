@@ -49,7 +49,12 @@ def _create_styled_pptx(
 
         pres.SaveAs(str(path))
     finally:
+        master = None
+        slide = None
+        tb = None
         pres.Close()
+        pres = None
+        gc.collect()
 
 
 def test_merge_validation_errors(tmp_path: Path):
@@ -102,6 +107,7 @@ def test_merge_preserves_order_and_100_percent_source_themes_and_backgrounds(tmp
             master_accent_rgb=(74, 222, 128),
         )
     finally:
+        gc.collect()
         ppt.Quit()
         ppt = None
         gc.collect()
@@ -156,9 +162,11 @@ def test_merge_preserves_order_and_100_percent_source_themes_and_backgrounds(tmp
             assert slide.Background.Fill.ForeColor.RGB == expected_bgs[idx - 1]
             assert slide.Design.SlideMaster.Theme.ThemeColorScheme(5).RGB == expected_master_accents[idx - 1]
     finally:
+        slide = None
         if pres is not None:
             pres.Close()
             pres = None
+        gc.collect()
         ppt_check.Quit()
         ppt_check = None
         gc.collect()
