@@ -3,8 +3,12 @@
 ## 1. Hình thức & Thẩm mỹ Ứng dụng (`customtkinter` + tư duy `taste-skill`)
 - **Desktop App (Windows GUI)** xây dựng bằng `customtkinter`, gồm **2 Tab** rõ ràng trên một cửa sổ chính.
 - **Định hướng thẩm mỹ áp dụng từ `taste-skill`:**
-  - **Một hệ thống thiết kế duy nhất:** Giao diện sáng sạch, tương phản cao (nền xám nhạt, thẻ nội dung trắng viền mảnh `1px`, chữ than đậm, duy nhất 1 màu nhấn cho nút hành động chính).
-  - **Căn mép trái–phải đồng đều (Equal Edges):** Header, thanh chuyển Tab, khung làm việc và dải thao tác đáy căn thẳng cùng một lề chuẩn (`24px`).
+  - **Một hệ thống thiết kế duy nhất (hỗ trợ 3 Theme chọn ngay trong app):**
+    1. **Sáng sạch** (mặc định — nền `#F8FAFC`, bề mặt `#FFFFFF`, nhấn xanh dương `#1D4ED8`).
+    2. **Tối sân khấu · Xanh dương** (nền `#0F172A`, thẻ `#1E293B`, nhấn `#3B82F6`).
+    3. **Tối sân khấu · Tím Studio** (nền `#111116`, thẻ `#1B1B24`, nhấn `#6366F1`).
+    - Lựa chọn theme lưu trong `%APPDATA%\ToolSlide\user_settings.json` và đổi mượt ngay không mất dữ liệu đang soạn.
+  - **Căn mép trái–phải đồng đều (Equal Edges):** Header, thanh chuyển Tab, khung làm việc và dải thao tác đáy căn thẳng cùng một lề chuẩn; nút phụ có viền mảnh `1px` rõ ràng dễ nhận biết.
   - **Nội dung ngắn gọn, tập trung (Plain Copy):** Nhãn điều khiển súc tích, không lạm dụng icon trang trí hay hộp thoại rườm rà.
   - **Tương tác tinh tế:** Hiệu ứng hover/active gọn gàng khi chọn dòng trong danh sách file, vô hiệu hóa nút thông minh khi chưa đủ điều kiện chạy.
 
@@ -18,7 +22,7 @@ Giao diện đơn giản, trực tiếp, không rườm rà:
    - **Xóa từng file** bằng nút **`✕`** ngay trên dòng (hoặc bấm **`Xóa hết`** ở góc phải).
 4. Ở dải đáy cố định, người dùng **chỉ cần đặt tên (tiêu đề) cho file đích** (mặc định gợi ý lưu cùng thư mục file đầu tiên, có nút đổi thư mục nếu muốn).
 5. Nhấn **Ghép PowerPoint** → ứng dụng ghép theo đúng thứ tự danh sách, **luôn giữ 100% theme và background nguồn** (không hiển thị các tùy chọn chọn theme gây rối).
-6. Dải preview hiển thị thumbnail nguyên slide đầu tiên của từng file để xem cả background, chữ và định dạng; thumbnail chỉ để tham khảo, không áp định dạng lên các slide khác.
+6. Dải preview hiển thị thumbnail nguyên slide đầu tiên của từng file; người dùng có thể bấm chọn 1 thumbnail để áp nền chung cho toàn bộ slide sau khi ghép (bấm lại để bỏ chọn), hoặc bấm **`+ Nền từ file khác`** để lấy nền từ một file PowerPoint (`.pptx`/`.ppt`/`.pptm`) hay file ảnh (`.png`/`.jpg`) nằm ngoài danh sách bài hát cần ghép.
 
 ## 3. Luồng sử dụng Tab 2 — Xóa Hợp Âm & Xuất Word
 1. **Quản lý danh sách từng bài hát (luồng chính đã chốt):**

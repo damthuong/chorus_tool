@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
+import sys
 import threading
 import webbrowser
 from pathlib import Path
@@ -41,12 +43,13 @@ class SettingsDialog(ctk.CTkToplevel):
     ) -> None:
         super().__init__(master)
         self.title("Cài đặt thư mục lưu mặc định")
-        self.geometry("600x286")
         self.resizable(False, False)
         self.configure(fg_color=theme.BG_APP)
         self.transient(master.winfo_toplevel())
+        theme.center_toplevel_on_parent(self, master, 620, 324)
         self.grab_set()
 
+        self._current = current
         self._on_save = on_save
 
         card = ctk.CTkFrame(
@@ -85,8 +88,9 @@ class SettingsDialog(ctk.CTkToplevel):
         self.entry_ppt_dir = ctk.CTkEntry(
             ppt_row,
             placeholder_text="Mặc định (lưu cùng thư mục file PowerPoint đầu tiên)",
+            placeholder_text_color=theme.TEXT_MUTED,
             font=(theme.FONT_UI, 12),
-            fg_color=theme.BG_SURFACE,
+            fg_color=theme.BG_EDITOR,
             border_color=theme.BORDER,
             text_color=theme.TEXT_PRIMARY,
             height=34,
@@ -118,8 +122,9 @@ class SettingsDialog(ctk.CTkToplevel):
         self.entry_word_dir = ctk.CTkEntry(
             word_row,
             placeholder_text="Mặc định (thư mục Documents)",
+            placeholder_text_color=theme.TEXT_MUTED,
             font=(theme.FONT_UI, 12),
-            fg_color=theme.BG_SURFACE,
+            fg_color=theme.BG_EDITOR,
             border_color=theme.BORDER,
             text_color=theme.TEXT_PRIMARY,
             height=34,
@@ -161,6 +166,10 @@ class SettingsDialog(ctk.CTkToplevel):
             corner_radius=6,
             command=self._save,
         ).pack(side="left")
+
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.bind("<Return>", lambda _e: self._save())
+        self.focus_set()
 
     def _clear_entry(self, entry: ctk.CTkEntry) -> None:
         entry.delete(0, "end")
@@ -207,25 +216,37 @@ class SettingsDialog(ctk.CTkToplevel):
         word_dir = self._validate_dir_input(self.entry_word_dir.get(), "Word")
         if word_dir is None:
             return
-        self._on_save(UserSettings(ppt_output_dir=ppt_dir, word_output_dir=word_dir))
+        self._on_save(
+            UserSettings(
+                ppt_output_dir=ppt_dir,
+                word_output_dir=word_dir,
+                theme_id=self._current.theme_id,
+            )
+        )
         self.destroy()
 
 
 class ToolSlideApp(ctk.CTk):
-    """Root application window with clean equal-edge layout and 2-tab switcher."""
+    """Root application window with clean equal-edge layout, 3 themes, and 2-tab switcher."""
 
-    def __init__(self) -> None:
-        super().__init__()
-        ctk.set_appearance_mode("light")
-
+    def __init__(self, initial_settings: UserSettings | None = None) -> None:
         self._app_config = load_app_config()
-        self._user_settings = (
-            UserSettings() if os.environ.get("PYTEST_CURRENT_TEST") else load_user_settings()
-        )
+        if initial_settings is not None:
+            self._user_settings = initial_settings
+        else:
+            self._user_settings = (
+                UserSettings() if os.environ.get("PYTEST_CURRENT_TEST") else load_user_settings()
+            )
+        theme.apply_theme(self._user_settings.theme_id)
+        ctk.set_appearance_mode(theme.APPEARANCE_MODE)
+
+        super().__init__()
         self._settings_dialog: SettingsDialog | None = None
         self._latest_update_result: UpdateCheckResult | None = None
         self._checking_update = False
         self._applying_update = False
+        self._current_tab_name = "Ghép PowerPoint"
+        self.header_frame: ctk.CTkFrame | None = None
 
         self.title(f"{self._app_config.app_name} v{self._app_config.app_version}")
         self.geometry("1160x760")
@@ -238,84 +259,96 @@ class ToolSlideApp(ctk.CTk):
 
         self._build_header()
         self._build_content_area()
-        self._switch_tab("Ghép PowerPoint")
+        self._switch_tab(self._current_tab_name)
+        self._apply_windows_titlebar_mode(theme.APPEARANCE_MODE == "dark")
 
         if self._app_config.auto_check_update and not os.environ.get("PYTEST_CURRENT_TEST"):
             self.after(600, lambda: self._start_update_check(silent=True))
 
     def _build_header(self) -> None:
         header = ctk.CTkFrame(self, fg_color="transparent")
-        header.grid(row=0, column=0, sticky="ew", padx=theme.EDGE_PAD, pady=(18, 12))
+        header.grid(row=0, column=0, sticky="ew", padx=theme.EDGE_PAD, pady=(14, 10))
         header.grid_columnconfigure(0, weight=1)
+        self.header_frame = header
 
-        title_box = ctk.CTkFrame(header, fg_color="transparent")
-        title_box.grid(row=0, column=0, sticky="w")
+        title_row = ctk.CTkFrame(header, fg_color="transparent")
+        title_row.grid(row=0, column=0, sticky="w")
 
-        title_row = ctk.CTkFrame(title_box, fg_color="transparent")
-        title_row.pack(anchor="w")
-
-        ctk.CTkLabel(
+        self.lbl_app_title = ctk.CTkLabel(
             title_row,
             text=self._app_config.app_name,
-            font=(theme.FONT_UI, 19, "bold"),
+            font=(theme.FONT_UI, 18, "bold"),
             text_color=theme.TEXT_PRIMARY,
-        ).pack(side="left")
+        )
+        self.lbl_app_title.pack(side="left")
 
         self.btn_version_badge = ctk.CTkButton(
             title_row,
             text=f"v{self._app_config.app_version}",
-            height=24,
-            width=70,
+            height=26,
+            width=66,
             font=(theme.FONT_UI, 11, "bold"),
             fg_color=theme.BG_SUBTLE,
             hover_color=theme.BG_HOVER,
-            text_color=theme.TEXT_SECONDARY,
+            text_color=theme.TEXT_PRIMARY,
             border_width=1,
             border_color=theme.BORDER,
-            corner_radius=12,
+            corner_radius=13,
             command=self._on_version_badge_click,
         )
         self.btn_version_badge.pack(side="left", padx=(10, 0))
 
+        self.opt_theme = ctk.CTkOptionMenu(
+            title_row,
+            values=[theme.THEME_LABELS[k] for k in theme.THEME_ORDER],
+            height=26,
+            width=132,
+            font=(theme.FONT_UI, 11),
+            fg_color=theme.BG_SUBTLE,
+            button_color=theme.BORDER,
+            button_hover_color=theme.BG_HOVER,
+            text_color=theme.TEXT_PRIMARY,
+            dropdown_fg_color=theme.BG_SURFACE,
+            dropdown_hover_color=theme.BG_HOVER,
+            dropdown_text_color=theme.TEXT_PRIMARY,
+            corner_radius=8,
+            command=self._on_theme_selected,
+        )
+        self.opt_theme.set(theme.THEME_LABELS[theme.CURRENT_THEME_ID])
+        self.opt_theme.pack(side="left", padx=(6, 0))
+
         self.btn_settings = ctk.CTkButton(
             title_row,
             text="Cài đặt",
-            height=24,
-            width=64,
+            height=26,
+            width=68,
             font=(theme.FONT_UI, 11),
             fg_color=theme.BG_SUBTLE,
             hover_color=theme.BG_HOVER,
-            text_color=theme.TEXT_SECONDARY,
+            text_color=theme.TEXT_PRIMARY,
             border_width=1,
             border_color=theme.BORDER,
-            corner_radius=12,
+            corner_radius=13,
             command=self._open_settings_dialog,
         )
         self.btn_settings.pack(side="left", padx=(6, 0))
-
-        ctk.CTkLabel(
-            title_box,
-            text="Ghép PowerPoint giữ nguyên định dạng gốc · Xóa hợp âm & xuất Word theo trang",
-            font=(theme.FONT_UI, 12),
-            text_color=theme.TEXT_SECONDARY,
-        ).pack(anchor="w", pady=(2, 0))
 
         self.tab_switcher = ctk.CTkSegmentedButton(
             header,
             values=["Ghép PowerPoint", "Xóa Hợp Âm & Xuất Word"],
             font=(theme.FONT_UI, 13, "bold"),
-            fg_color=theme.BORDER_LIGHT,
+            fg_color=theme.BG_SUBTLE,
             selected_color=theme.BG_SURFACE,
             selected_hover_color=theme.BG_SURFACE,
-            unselected_color=theme.BORDER_LIGHT,
+            unselected_color=theme.BG_SUBTLE,
             unselected_hover_color=theme.BG_HOVER,
             text_color=theme.TEXT_PRIMARY,
             border_width=3,
-            height=36,
+            height=34,
             corner_radius=theme.RADIUS,
             command=self._switch_tab,
         )
-        self.tab_switcher.set("Ghép PowerPoint")
+        self.tab_switcher.set(self._current_tab_name)
         self.tab_switcher.grid(row=0, column=1, sticky="e")
 
     def _build_content_area(self) -> None:
@@ -340,12 +373,91 @@ class ToolSlideApp(ctk.CTk):
         )
 
     def _switch_tab(self, name: str) -> None:
+        self._current_tab_name = name
+        if hasattr(self, "tab_switcher") and self.tab_switcher.get() != name:
+            self.tab_switcher.set(name)
         if name == "Ghép PowerPoint":
             self.chord_tab.grid_forget()
             self.ppt_tab.grid(row=0, column=0, sticky="nsew")
         else:
             self.ppt_tab.grid_forget()
             self.chord_tab.grid(row=0, column=0, sticky="nsew")
+
+    def _on_theme_selected(self, label: str) -> None:
+        chosen_id = theme.LABEL_TO_THEME_ID.get(label, "light_blue")
+        if chosen_id == self._user_settings.theme_id:
+            return
+        updated = UserSettings(
+            ppt_output_dir=self._user_settings.ppt_output_dir,
+            word_output_dir=self._user_settings.word_output_dir,
+            theme_id=chosen_id,
+        )
+        self._apply_user_settings(
+            updated,
+            persist=not bool(os.environ.get("PYTEST_CURRENT_TEST")),
+        )
+
+    def _apply_windows_titlebar_mode(self, is_dark: bool) -> None:
+        if sys.platform != "win32" or os.environ.get("PYTEST_CURRENT_TEST"):
+            return
+        try:
+            hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
+            if not hwnd:
+                hwnd = self.winfo_id()
+            value = ctypes.c_int(1 if is_dark else 0)
+            # DWMWA_USE_IMMERSIVE_DARK_MODE (20 on Win10 2004+/Win11, 19 on older Win10)
+            for attr in (20, 19):
+                res = ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                    hwnd, attr, ctypes.byref(value), ctypes.sizeof(value)
+                )
+                if res == 0:
+                    break
+            # Force Windows DWM to repaint non-client titlebar immediately without redrawing widgets
+            SWP_NOMOVE = 0x0002
+            SWP_NOSIZE = 0x0001
+            SWP_NOZORDER = 0x0004
+            SWP_FRAMECHANGED = 0x0020
+            ctypes.windll.user32.SetWindowPos(
+                hwnd, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED
+            )
+        except Exception:
+            pass
+
+    def _apply_theme_in_place(self, theme_id: str) -> None:
+        theme.apply_theme(theme_id)
+        self._apply_windows_titlebar_mode(theme.APPEARANCE_MODE == "dark")
+
+        self.configure(fg_color=theme.BG_APP)
+        self.lbl_app_title.configure(text_color=theme.TEXT_PRIMARY)
+        self.opt_theme.configure(
+            fg_color=theme.BG_SUBTLE,
+            button_color=theme.BORDER,
+            button_hover_color=theme.BG_HOVER,
+            text_color=theme.TEXT_PRIMARY,
+            dropdown_fg_color=theme.BG_SURFACE,
+            dropdown_hover_color=theme.BG_HOVER,
+            dropdown_text_color=theme.TEXT_PRIMARY,
+        )
+        self.opt_theme.set(theme.THEME_LABELS[theme.CURRENT_THEME_ID])
+        self.btn_settings.configure(
+            fg_color=theme.BG_SUBTLE,
+            hover_color=theme.BG_HOVER,
+            text_color=theme.TEXT_PRIMARY,
+            border_color=theme.BORDER,
+        )
+        theme.sync_segmented_button_theme(self.tab_switcher)
+        if self._latest_update_result is not None:
+            self._apply_version_badge_result(self._latest_update_result)
+        else:
+            self.btn_version_badge.configure(
+                fg_color=theme.BG_SUBTLE,
+                hover_color=theme.BG_HOVER,
+                text_color=theme.TEXT_PRIMARY,
+                border_color=theme.BORDER,
+            )
+
+        self.ppt_tab.apply_theme_colors()
+        self.chord_tab.apply_theme_colors()
 
     def _open_settings_dialog(self) -> None:
         if self._settings_dialog is not None and self._settings_dialog.winfo_exists():
@@ -359,6 +471,7 @@ class ToolSlideApp(ctk.CTk):
         )
 
     def _apply_user_settings(self, new_settings: UserSettings, *, persist: bool = True) -> None:
+        theme_changed = new_settings.theme_id != theme.CURRENT_THEME_ID
         self._user_settings = new_settings
         if persist:
             try:
@@ -366,6 +479,8 @@ class ToolSlideApp(ctk.CTk):
             except OSError as exc:
                 messagebox.showerror("Không thể lưu cài đặt", str(exc))
                 return
+        if theme_changed:
+            self._apply_theme_in_place(new_settings.theme_id)
         self.ppt_tab.set_default_output_dir(resolve_existing_dir(new_settings.ppt_output_dir))
         self.chord_tab.set_default_output_dir(resolve_existing_dir(new_settings.word_output_dir))
 
@@ -401,46 +516,57 @@ class ToolSlideApp(ctk.CTk):
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _on_update_check_done(self, result: UpdateCheckResult, *, silent: bool) -> None:
-        if not self.winfo_exists():
-            return
-        self._checking_update = False
-        self._latest_update_result = result
-
+    def _apply_version_badge_result(self, result: UpdateCheckResult) -> None:
         if result.has_update and result.latest_version:
             self.btn_version_badge.configure(
                 text=f"Có bản v{result.latest_version} · Cập nhật",
                 fg_color=theme.WARNING_BG,
-                hover_color="#FDE68A",
+                hover_color=theme.WARNING_HOVER,
                 text_color=theme.WARNING,
-                border_color="#F59E0B",
+                border_width=1,
+                border_color=theme.WARNING_BORDER,
             )
-            self._prompt_and_apply_update(result)
         elif result.status == "up_to_date":
             self.btn_version_badge.configure(
                 text=f"v{result.current_version} · Mới nhất",
                 fg_color=theme.SUCCESS_BG,
-                hover_color="#BBF7D0",
+                hover_color=theme.SUCCESS_HOVER,
                 text_color=theme.SUCCESS,
-                border_color="#86EFAC",
+                border_width=1,
+                border_color=theme.SUCCESS_BORDER,
             )
-            if not silent:
-                messagebox.showinfo("Kiểm tra cập nhật", result.message)
         else:
             self.btn_version_badge.configure(
                 text=f"v{result.current_version}",
                 fg_color=theme.BG_SUBTLE,
                 hover_color=theme.BG_HOVER,
-                text_color=theme.TEXT_SECONDARY,
+                text_color=theme.TEXT_PRIMARY,
+                border_width=1,
                 border_color=theme.BORDER,
             )
+
+    def _on_update_check_done(self, result: UpdateCheckResult, *, silent: bool) -> None:
+        if not self.winfo_exists():
+            return
+        self._checking_update = False
+        self._latest_update_result = result
+        self._apply_version_badge_result(result)
+
+        if result.has_update and result.latest_version:
             if not silent:
-                messagebox.showwarning("Không thể kiểm tra cập nhật", result.message)
+                self._prompt_and_apply_update(result)
+        elif result.status == "up_to_date":
+            if not silent:
+                messagebox.showinfo("Kiểm tra cập nhật", result.message, parent=self)
+        else:
+            if not silent:
+                messagebox.showwarning("Không thể kiểm tra cập nhật", result.message, parent=self)
 
     def _prompt_and_apply_update(self, result: UpdateCheckResult) -> None:
         confirm = messagebox.askyesno(
             "Có bản cập nhật mới",
             f"{result.message}\n\nBạn có muốn tải bản mới nhất ngay bây giờ không?",
+            parent=self,
         )
         if not confirm:
             return
@@ -468,29 +594,35 @@ class ToolSlideApp(ctk.CTk):
             self.btn_version_badge.configure(
                 text=f"v{new_ver} · Đã cập nhật" if not apply_res.requires_exit else "Đang khởi động lại...",
                 fg_color=theme.SUCCESS_BG,
+                hover_color=theme.SUCCESS_HOVER,
                 text_color=theme.SUCCESS,
-                border_color="#86EFAC",
+                border_width=1,
+                border_color=theme.SUCCESS_BORDER,
             )
-            messagebox.showinfo("Cập nhật thành công", apply_res.message)
+            messagebox.showinfo("Cập nhật thành công", apply_res.message, parent=self)
             if apply_res.requires_exit:
                 self._close_app()
         elif apply_res.method == "frozen_exe" and apply_res.open_url:
             self.btn_version_badge.configure(
                 text=f"v{self._app_config.app_version} · Mở GitHub",
                 fg_color=theme.WARNING_BG,
+                hover_color=theme.WARNING_HOVER,
                 text_color=theme.WARNING,
-                border_color="#F59E0B",
+                border_width=1,
+                border_color=theme.WARNING_BORDER,
             )
-            if messagebox.askyesno("Mở trang tải bản mới", apply_res.message):
+            if messagebox.askyesno("Mở trang tải bản mới", apply_res.message, parent=self):
                 webbrowser.open(apply_res.open_url)
         else:
             self.btn_version_badge.configure(
                 text=f"v{self._app_config.app_version}",
                 fg_color=theme.BG_SUBTLE,
-                text_color=theme.TEXT_SECONDARY,
+                hover_color=theme.BG_HOVER,
+                text_color=theme.TEXT_PRIMARY,
+                border_width=1,
                 border_color=theme.BORDER,
             )
-            messagebox.showerror("Không thể cập nhật", apply_res.message)
+            messagebox.showerror("Không thể cập nhật", apply_res.message, parent=self)
 
     def _close_app(self) -> None:
         self.withdraw()

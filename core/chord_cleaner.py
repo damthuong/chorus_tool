@@ -176,6 +176,8 @@ def parse_song_lyrics(
         if title_match:
             title_text = title_match.group(1).strip()
             if title_text:
+                if clean_title and title_text.casefold() == clean_title.casefold():
+                    continue
                 parsed.append(
                     ParsedLine(
                         kind="title",

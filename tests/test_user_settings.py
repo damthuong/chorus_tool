@@ -29,7 +29,11 @@ def test_save_and_reload_user_settings_with_unicode_paths(tmp_path: Path):
     word_dir.mkdir()
 
     saved_path = save_user_settings(
-        UserSettings(ppt_output_dir=str(ppt_dir), word_output_dir=str(word_dir)),
+        UserSettings(
+            ppt_output_dir=str(ppt_dir),
+            word_output_dir=str(word_dir),
+            theme_id="dark_indigo",
+        ),
         settings_path=cfg_file,
     )
     assert saved_path.is_file()
@@ -37,5 +41,13 @@ def test_save_and_reload_user_settings_with_unicode_paths(tmp_path: Path):
     reloaded = load_user_settings(cfg_file)
     assert reloaded.ppt_output_dir == str(ppt_dir)
     assert reloaded.word_output_dir == str(word_dir)
+    assert reloaded.theme_id == "dark_indigo"
     assert resolve_existing_dir(reloaded.ppt_output_dir) == ppt_dir
     assert resolve_existing_dir(str(tmp_path / "nonexistent_dir")) is None
+
+
+def test_invalid_theme_id_falls_back_to_light_blue(tmp_path: Path):
+    cfg_file = tmp_path / "user_settings.json"
+    cfg_file.write_text('{"theme_id": "unknown_theme"}', encoding="utf-8")
+    loaded = load_user_settings(cfg_file)
+    assert loaded.theme_id == "light_blue"

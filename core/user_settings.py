@@ -7,13 +7,21 @@ import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+VALID_THEME_IDS = ("light_blue", "dark_blue", "dark_indigo")
+
 
 @dataclass(frozen=True)
 class UserSettings:
-    """User-configurable default save directories for PowerPoint and Word exports."""
+    """User-configurable default save directories and UI theme."""
 
     ppt_output_dir: str = ""
     word_output_dir: str = ""
+    theme_id: str = "light_blue"
+
+
+def normalize_theme_id(raw: str | None) -> str:
+    cleaned = str(raw or "").strip()
+    return cleaned if cleaned in VALID_THEME_IDS else "light_blue"
 
 
 def get_user_settings_path() -> Path:
@@ -55,6 +63,7 @@ def load_user_settings(settings_path: str | Path | None = None) -> UserSettings:
     return UserSettings(
         ppt_output_dir=str(raw.get("ppt_output_dir") or "").strip(),
         word_output_dir=str(raw.get("word_output_dir") or "").strip(),
+        theme_id=normalize_theme_id(raw.get("theme_id")),
     )
 
 
@@ -65,6 +74,11 @@ def save_user_settings(
     """Persist UserSettings as UTF-8 JSON and return the written path."""
     path = Path(settings_path) if settings_path is not None else get_user_settings_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = asdict(settings)
+    normalized = UserSettings(
+        ppt_output_dir=settings.ppt_output_dir.strip(),
+        word_output_dir=settings.word_output_dir.strip(),
+        theme_id=normalize_theme_id(settings.theme_id),
+    )
+    payload = asdict(normalized)
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return path

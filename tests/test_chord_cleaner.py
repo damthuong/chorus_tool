@@ -68,6 +68,10 @@ def test_parse_song_classifies_title_structure_and_lyrics():
     assert inline_line.segments[1].bold is False
     assert inline_line.segments[1].italic is False
 
+    # Explicit # title matching song_title should not duplicate title line
+    dedup = parse_song_lyrics("# Hãy Tôn Vinh Ngài\nLời[C] hát", song_title="Hãy Tôn Vinh Ngài")
+    assert len([ln for ln in dedup if ln.kind == "title"]) == 1
+
 
 def test_strip_structure_brackets_option():
     raw = "[Điệp khúc]\nHãy[Am] hát lên"

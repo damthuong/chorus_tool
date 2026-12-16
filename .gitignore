@@ -15,6 +15,7 @@ __pycache__/
 build/
 dist/
 *.spec
+BUILD_EXE_GUIDE.md
 
 # Temporary & lock files (PowerPoint / Word / merge staging)
 ~$*.pptx
