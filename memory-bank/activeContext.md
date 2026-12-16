@@ -58,6 +58,10 @@
   - `ui/ppt_tab.py`: Đã bind `<MouseWheel>` cho thẻ nổi `ghost`; reset `_selected_background_source` ngay lập tức khi xóa/thay danh sách file.
   - `core/chord_cleaner.py`, `ui/chord_tab.py`: `estimate_page_fit` hỗ trợ `column_split_line` kiểm tra tràn từng cột ở chế độ 2 cột; không ép `8pt` khi đang gõ dở cỡ chữ 2 chữ số; debounce 250ms khi nhập tay tên Font; đồng bộ `<MouseWheel>` 2 cột Live Preview; hủy timer debounce khi chuyển bài.
   - Kiểm thử hồi quy: **34/34 pass** (`.\.venv\Scripts\pytest.exe -v`) và đã đóng gói lại [dist/ToolSlide.exe](file:///d:/CODE/python/tool_slide/dist/ToolSlide.exe).
+- **Hoàn thành Giai đoạn 5P — Undo/Redo như Word (`Ctrl+Z`/`Ctrl+Y`) & Cài đặt đường dẫn lưu mặc định (2026-12-16):**
+  - `ui/chord_tab.py`: Đã bật `undo=True, autoseparators=True, maxundo=-1` trên ô nhập lời `txt_input`, hỗ trợ `Ctrl+Z` (Undo), `Ctrl+Y` / `Ctrl+Shift+Z` (Redo), `Ctrl+A` (Chọn tất cả), `Ctrl+V` ghi đè vùng bôi đen; chèn `edit_separator()` quanh nút Dán / Mở .txt / Xóa để `Ctrl+Z` khôi phục lại ngay khi lỡ bấm nhầm; gọi `edit_reset()` khi đổi bài để tách lịch sử Undo từng bài.
+  - `core/user_settings.py`, `ui/app.py`, `ui/ppt_tab.py`, `ui/chord_tab.py`: Lưu đường dẫn mặc định PowerPoint & Word tại `%APPDATA%\ToolSlide\user_settings.json` (không mất khi update app hoặc chạy `.exe`); thêm nút **`Cài đặt`** gọn trên Header mở `SettingsDialog` cập nhật tức thì cho cả 2 tab.
+  - Kiểm thử hồi quy: **37/37 pass trong 12.99 giây** (đã thêm `tests/test_user_settings.py`, test UI Undo/Redo & Settings, và sửa `test_load_app_config_reads_project_json` đọc động theo `app_config.json`).
 - Người dùng có thể chạy thử ứng dụng ngay bằng lệnh:
   ```powershell
   .\.venv\Scripts\python.exe main.py

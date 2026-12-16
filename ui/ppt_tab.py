@@ -229,11 +229,13 @@ class SlidePreviewDialog(ctk.CTkToplevel):
 class PowerPointMergeTab(ctk.CTkFrame):
     """PowerPoint merger with first-slide previews and destination slide preview."""
 
-    def __init__(self, master) -> None:
+    def __init__(self, master, default_output_dir: Path | None = None) -> None:
         super().__init__(master, fg_color="transparent")
         self.file_paths: list[Path] = []
         self.selected_index: int | None = None
-        self.output_dir: Path | None = None
+        self.output_dir: Path | None = (
+            default_output_dir if (default_output_dir is not None and default_output_dir.is_dir()) else None
+        )
         self.last_output_path: Path | None = None
         self._is_busy = False
         self._first_preview_gen = 0
@@ -270,6 +272,8 @@ class PowerPointMergeTab(ctk.CTkFrame):
         self._build_file_list_panel()
         self._build_first_slide_preview_panel()
         self._build_bottom_bar()
+        if self.output_dir is not None:
+            self._update_folder_label(self.output_dir)
         self._refresh_list()
         self._refresh_first_slide_cards()
 
@@ -840,6 +844,17 @@ class PowerPointMergeTab(ctk.CTkFrame):
                 text_color=theme.ACCENT,
             )
         self._refresh_first_slide_cards()
+
+    def set_default_output_dir(self, folder: Path | None) -> None:
+        if folder is not None and folder.is_dir():
+            self.output_dir = folder
+            self._update_folder_label(folder)
+        else:
+            self.output_dir = None
+            if self.file_paths:
+                self._update_folder_label(self.file_paths[0].parent)
+            else:
+                self.lbl_folder.configure(text="Lưu tại: (theo file đầu tiên)")
 
     def _choose_output_dir(self) -> None:
         initial = str(self.output_dir or (self.file_paths[0].parent if self.file_paths else Path.home()))

@@ -5,7 +5,9 @@ from __future__ import annotations
 import os
 import threading
 import webbrowser
-from tkinter import messagebox
+from pathlib import Path
+from tkinter import filedialog, messagebox
+from typing import Callable
 
 import customtkinter as ctk
 
@@ -17,9 +19,196 @@ from core.updater import (
     load_app_config,
     update_to_latest,
 )
+from core.user_settings import (
+    UserSettings,
+    load_user_settings,
+    resolve_existing_dir,
+    save_user_settings,
+)
 from ui import theme
 from ui.chord_tab import ChordWordTab
 from ui.ppt_tab import PowerPointMergeTab
+
+
+class SettingsDialog(ctk.CTkToplevel):
+    """Compact settings dialog for default PowerPoint and Word output folders."""
+
+    def __init__(
+        self,
+        master,
+        current: UserSettings,
+        on_save: Callable[[UserSettings], None],
+    ) -> None:
+        super().__init__(master)
+        self.title("Cài đặt thư mục lưu mặc định")
+        self.geometry("600x286")
+        self.resizable(False, False)
+        self.configure(fg_color=theme.BG_APP)
+        self.transient(master.winfo_toplevel())
+        self.grab_set()
+
+        self._on_save = on_save
+
+        card = ctk.CTkFrame(
+            self,
+            fg_color=theme.BG_SURFACE,
+            border_width=1,
+            border_color=theme.BORDER_LIGHT,
+            corner_radius=theme.RADIUS,
+        )
+        card.pack(fill="both", expand=True, padx=18, pady=16)
+        card.grid_columnconfigure(0, weight=1)
+
+        btn_cfg = {
+            "font": (theme.FONT_UI, 12),
+            "fg_color": theme.BG_SUBTLE,
+            "hover_color": theme.BG_HOVER,
+            "text_color": theme.TEXT_PRIMARY,
+            "border_width": 1,
+            "border_color": theme.BORDER,
+            "height": 34,
+            "corner_radius": 6,
+        }
+
+        # PowerPoint default save folder
+        ctk.CTkLabel(
+            card,
+            text="Thư mục lưu mặc định PowerPoint:",
+            font=(theme.FONT_UI, 12, "bold"),
+            text_color=theme.TEXT_PRIMARY,
+        ).grid(row=0, column=0, sticky="w", padx=16, pady=(14, 4))
+
+        ppt_row = ctk.CTkFrame(card, fg_color="transparent")
+        ppt_row.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 10))
+        ppt_row.grid_columnconfigure(0, weight=1)
+
+        self.entry_ppt_dir = ctk.CTkEntry(
+            ppt_row,
+            placeholder_text="Mặc định (lưu cùng thư mục file PowerPoint đầu tiên)",
+            font=(theme.FONT_UI, 12),
+            fg_color=theme.BG_SURFACE,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT_PRIMARY,
+            height=34,
+            corner_radius=6,
+        )
+        if current.ppt_output_dir:
+            self.entry_ppt_dir.insert(0, current.ppt_output_dir)
+        self.entry_ppt_dir.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+
+        ctk.CTkButton(
+            ppt_row, text="Chọn...", width=72, command=self._browse_ppt_dir, **btn_cfg
+        ).grid(row=0, column=1, padx=(0, 6))
+        ctk.CTkButton(
+            ppt_row, text="Mặc định", width=78, command=lambda: self._clear_entry(self.entry_ppt_dir), **btn_cfg
+        ).grid(row=0, column=2)
+
+        # Word default save folder
+        ctk.CTkLabel(
+            card,
+            text="Thư mục lưu mặc định Word (.docx):",
+            font=(theme.FONT_UI, 12, "bold"),
+            text_color=theme.TEXT_PRIMARY,
+        ).grid(row=2, column=0, sticky="w", padx=16, pady=(2, 4))
+
+        word_row = ctk.CTkFrame(card, fg_color="transparent")
+        word_row.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 10))
+        word_row.grid_columnconfigure(0, weight=1)
+
+        self.entry_word_dir = ctk.CTkEntry(
+            word_row,
+            placeholder_text="Mặc định (thư mục Documents)",
+            font=(theme.FONT_UI, 12),
+            fg_color=theme.BG_SURFACE,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT_PRIMARY,
+            height=34,
+            corner_radius=6,
+        )
+        if current.word_output_dir:
+            self.entry_word_dir.insert(0, current.word_output_dir)
+        self.entry_word_dir.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+
+        ctk.CTkButton(
+            word_row, text="Chọn...", width=72, command=self._browse_word_dir, **btn_cfg
+        ).grid(row=0, column=1, padx=(0, 6))
+        ctk.CTkButton(
+            word_row, text="Mặc định", width=78, command=lambda: self._clear_entry(self.entry_word_dir), **btn_cfg
+        ).grid(row=0, column=2)
+
+        ctk.CTkLabel(
+            card,
+            text="Cài đặt được lưu trong AppData nên sẽ không bị mất khi bạn cập nhật phiên bản mới.",
+            font=(theme.FONT_UI, 11),
+            text_color=theme.TEXT_MUTED,
+        ).grid(row=4, column=0, sticky="w", padx=16, pady=(2, 12))
+
+        footer = ctk.CTkFrame(card, fg_color="transparent")
+        footer.grid(row=5, column=0, sticky="e", padx=16, pady=(0, 14))
+
+        ctk.CTkButton(footer, text="Hủy", width=80, command=self.destroy, **btn_cfg).pack(
+            side="left", padx=(0, 8)
+        )
+        ctk.CTkButton(
+            footer,
+            text="Lưu cài đặt",
+            width=116,
+            height=34,
+            font=(theme.FONT_UI, 12, "bold"),
+            fg_color=theme.ACCENT,
+            hover_color=theme.ACCENT_HOVER,
+            text_color=theme.ACCENT_TEXT,
+            corner_radius=6,
+            command=self._save,
+        ).pack(side="left")
+
+    def _clear_entry(self, entry: ctk.CTkEntry) -> None:
+        entry.delete(0, "end")
+
+    def _browse_dir(self, entry: ctk.CTkEntry, title: str) -> None:
+        current = entry.get().strip()
+        initial = current if (current and Path(current).is_dir()) else str(Path.home())
+        chosen = filedialog.askdirectory(parent=self, title=title, initialdir=initial)
+        if chosen:
+            entry.delete(0, "end")
+            entry.insert(0, str(Path(chosen)))
+
+    def _browse_ppt_dir(self) -> None:
+        self._browse_dir(self.entry_ppt_dir, "Chọn thư mục lưu mặc định PowerPoint")
+
+    def _browse_word_dir(self) -> None:
+        self._browse_dir(self.entry_word_dir, "Chọn thư mục lưu mặc định Word")
+
+    def _validate_dir_input(self, raw: str, label: str) -> str | None:
+        cleaned = raw.strip()
+        if not cleaned:
+            return ""
+        candidate = Path(cleaned).expanduser()
+        if candidate.is_dir():
+            return str(candidate)
+        create = messagebox.askyesno(
+            "Thư mục chưa tồn tại",
+            f"Thư mục lưu {label} chưa tồn tại:\n{candidate}\n\nBạn có muốn tạo mới thư mục này không?",
+            parent=self,
+        )
+        if not create:
+            return None
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            return str(candidate)
+        except OSError as exc:
+            messagebox.showerror("Không thể tạo thư mục", str(exc), parent=self)
+            return None
+
+    def _save(self) -> None:
+        ppt_dir = self._validate_dir_input(self.entry_ppt_dir.get(), "PowerPoint")
+        if ppt_dir is None:
+            return
+        word_dir = self._validate_dir_input(self.entry_word_dir.get(), "Word")
+        if word_dir is None:
+            return
+        self._on_save(UserSettings(ppt_output_dir=ppt_dir, word_output_dir=word_dir))
+        self.destroy()
 
 
 class ToolSlideApp(ctk.CTk):
@@ -30,6 +219,10 @@ class ToolSlideApp(ctk.CTk):
         ctk.set_appearance_mode("light")
 
         self._app_config = load_app_config()
+        self._user_settings = (
+            UserSettings() if os.environ.get("PYTEST_CURRENT_TEST") else load_user_settings()
+        )
+        self._settings_dialog: SettingsDialog | None = None
         self._latest_update_result: UpdateCheckResult | None = None
         self._checking_update = False
         self._applying_update = False
@@ -84,6 +277,22 @@ class ToolSlideApp(ctk.CTk):
         )
         self.btn_version_badge.pack(side="left", padx=(10, 0))
 
+        self.btn_settings = ctk.CTkButton(
+            title_row,
+            text="Cài đặt",
+            height=24,
+            width=64,
+            font=(theme.FONT_UI, 11),
+            fg_color=theme.BG_SUBTLE,
+            hover_color=theme.BG_HOVER,
+            text_color=theme.TEXT_SECONDARY,
+            border_width=1,
+            border_color=theme.BORDER,
+            corner_radius=12,
+            command=self._open_settings_dialog,
+        )
+        self.btn_settings.pack(side="left", padx=(6, 0))
+
         ctk.CTkLabel(
             title_box,
             text="Ghép PowerPoint giữ nguyên định dạng gốc · Xóa hợp âm & xuất Word theo trang",
@@ -121,8 +330,14 @@ class ToolSlideApp(ctk.CTk):
         self.container.grid_columnconfigure(0, weight=1)
         self.container.grid_rowconfigure(0, weight=1)
 
-        self.ppt_tab = PowerPointMergeTab(self.container)
-        self.chord_tab = ChordWordTab(self.container)
+        self.ppt_tab = PowerPointMergeTab(
+            self.container,
+            default_output_dir=resolve_existing_dir(self._user_settings.ppt_output_dir),
+        )
+        self.chord_tab = ChordWordTab(
+            self.container,
+            default_output_dir=resolve_existing_dir(self._user_settings.word_output_dir),
+        )
 
     def _switch_tab(self, name: str) -> None:
         if name == "Ghép PowerPoint":
@@ -131,6 +346,28 @@ class ToolSlideApp(ctk.CTk):
         else:
             self.ppt_tab.grid_forget()
             self.chord_tab.grid(row=0, column=0, sticky="nsew")
+
+    def _open_settings_dialog(self) -> None:
+        if self._settings_dialog is not None and self._settings_dialog.winfo_exists():
+            self._settings_dialog.lift()
+            self._settings_dialog.focus_force()
+            return
+        self._settings_dialog = SettingsDialog(
+            self,
+            current=self._user_settings,
+            on_save=self._apply_user_settings,
+        )
+
+    def _apply_user_settings(self, new_settings: UserSettings, *, persist: bool = True) -> None:
+        self._user_settings = new_settings
+        if persist:
+            try:
+                save_user_settings(new_settings)
+            except OSError as exc:
+                messagebox.showerror("Không thể lưu cài đặt", str(exc))
+                return
+        self.ppt_tab.set_default_output_dir(resolve_existing_dir(new_settings.ppt_output_dir))
+        self.chord_tab.set_default_output_dir(resolve_existing_dir(new_settings.word_output_dir))
 
     def _safe_after(self, callback) -> None:
         try:

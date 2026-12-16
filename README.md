@@ -20,8 +20,10 @@
 - **Mỗi bài hát tự động nằm trên 1 trang A4 riêng**, Tiêu đề cỡ `24 pt` in đậm căn giữa toàn trang.
 - **Chia 2 cột cân bằng & Live Preview 2 cột song song:** tự cân theo khổ/dòng thực tế, 2 cột ngang hàng tuyệt đối từ dòng đầu tiên trong Word, kèm nút **`◀ Tự động ▶`** dịch điểm chia **từng dòng một**.
 - **Cỡ chữ lời & Font** hỗ trợ vừa chọn nhanh trong danh sách vừa **nhập tay trực tiếp** (`8–48 pt`, mọi font đã cài trên máy).
+- Hỗ trợ thao tác soạn thảo như Microsoft Word trong ô nhập lời: **`Ctrl+Z`** (Hoàn tác — kể cả khi lỡ bấm **Xóa** / **Dán**), **`Ctrl+Y` / `Ctrl+Shift+Z`** (Làm lại), **`Ctrl+A`** (Chọn tất cả), **`Ctrl+V`** ghi đè vùng bôi đen.
 
-### 3. Quản lý phiên bản & Tự động cập nhật
+### 3. Cài đặt thư mục lưu & Quản lý phiên bản
+- Nút **`Cài đặt`** trên thanh tiêu đề cho phép thiết lập đường dẫn lưu mặc định riêng cho **PowerPoint** và **Word**; cấu hình được lưu tại `%APPDATA%\ToolSlide\user_settings.json` nên **không bị mất khi cập nhật app hay dùng bản `.exe`**.
 - Phiên bản hiện tại được quản lý trong [app_config.json](app_config.json) (`app_version`).
 - Khi mở ứng dụng, app tự kiểm tra ngầm xem đã là bản mới nhất chưa và hiển thị trạng thái trên góc tiêu đề (`v1.0.0 · Mới nhất` hoặc `Có bản vX.Y.Z · Cập nhật`).
 - Khi có bản mới:
@@ -94,7 +96,8 @@ tool_slide/
 │   ├── ppt_preview.py       # Render thumbnail slide đầu & preview slide đích
 │   ├── chord_cleaner.py     # Xóa hợp âm, nhận diện cấu trúc & chia 2 cột
 │   ├── word_exporter.py     # Xuất file Word (.docx) chuẩn tiếng Việt
-│   └── updater.py           # Kiểm tra phiên bản & cập nhật qua Git / ZIP
+│   ├── updater.py           # Kiểm tra phiên bản & cập nhật qua Git / ZIP / Releases
+│   └── user_settings.py     # Lưu thư mục lưu mặc định trong AppData
 ├── ui/
 │   ├── app.py               # Cửa sổ chính, chuyển tab & badge cập nhật
 │   ├── ppt_tab.py           # Giao diện Tab 1 (Ghép PowerPoint)

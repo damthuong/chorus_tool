@@ -7,6 +7,7 @@ Tách biệt hoàn toàn phần xử lý nghiệp vụ (`core/`) và phần giao
 - `core/chord_cleaner.py`: Tách hợp âm, chuẩn hóa khoảng trắng, phân loại dòng (`title`, `structure`, `lyric`, `empty`).
 - `core/word_exporter.py`: Tạo file `.docx` với `python-docx`.
 - `app_config.json` & `core/updater.py`: Cấu hình `app_version`, kiểm tra bản mới nhất từ remote Git (`git fetch` + `git show <remote>/<branch>:app_config.json`, fallback raw GitHub) và cập nhật an toàn qua `git pull --ff-only`.
+- `core/user_settings.py`: Lưu cài đặt cá nhân người dùng (`ppt_output_dir`, `word_output_dir`) tại `%APPDATA%\ToolSlide\user_settings.json` (tách biệt với `app_config.json` để giữ nguyên cài đặt khi cập nhật app hoặc chạy `.exe`).
 - `ui/app.py`, `ui/ppt_tab.py`, `ui/chord_tab.py`: Giao diện `customtkinter`.
 
 ## 2. Quyết Định Kỹ Thuật Trọng Tâm

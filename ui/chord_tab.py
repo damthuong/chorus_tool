@@ -39,13 +39,11 @@ class SongDraft:
 class ChordWordTab(ctk.CTkFrame):
     """Multi-song chord removal and per-page Word layout configurator."""
 
-    def __init__(self, master) -> None:
+    def __init__(self, master, default_output_dir: Path | None = None) -> None:
         super().__init__(master, fg_color="transparent")
         self.songs: list[SongDraft] = [SongDraft()]
         self.active_index: int = 0
-        self.output_dir: Path = Path.home() / "Documents"
-        if not self.output_dir.exists():
-            self.output_dir = Path.cwd()
+        self.output_dir: Path = self._resolve_word_default_dir(default_output_dir)
         self.last_output_path: Path | None = None
         self._loading_song = False
         self._last_effective_split: int = 1
@@ -338,9 +336,24 @@ class ChordWordTab(ctk.CTkFrame):
             text_color=theme.TEXT_PRIMARY,
             corner_radius=6,
             wrap="word",
+            undo=True,
+            autoseparators=True,
+            maxundo=-1,
         )
         self.txt_input.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 14))
         self.txt_input.bind("<KeyRelease>", lambda _e: self._on_lyric_typed())
+        tb = self.txt_input._textbox
+        tb.configure(undo=True, autoseparators=True, maxundo=-1)
+        tb.bind("<Control-z>", self._undo_editor)
+        tb.bind("<Control-Z>", self._undo_editor)
+        tb.bind("<Control-y>", self._redo_editor)
+        tb.bind("<Control-Y>", self._redo_editor)
+        tb.bind("<Control-Shift-z>", self._redo_editor)
+        tb.bind("<Control-Shift-Z>", self._redo_editor)
+        tb.bind("<Control-a>", self._select_all_editor)
+        tb.bind("<Control-A>", self._select_all_editor)
+        tb.bind("<Control-v>", self._on_ctrl_v_editor)
+        tb.bind("<Control-V>", self._on_ctrl_v_editor)
 
         # Right card: Styled Live Preview
         right = ctk.CTkFrame(
@@ -719,6 +732,7 @@ class ChordWordTab(ctk.CTkFrame):
             self.txt_input.delete("1.0", "end")
             if draft.raw_text:
                 self.txt_input.insert("1.0", draft.raw_text)
+            self.txt_input._textbox.edit_reset()
 
             self.seg_columns.set("2 cột" if draft.columns == 2 else "1 cột")
             self.opt_font_size.set(str(draft.lyric_font_size))
@@ -955,12 +969,52 @@ class ChordWordTab(ctk.CTkFrame):
         self.songs[self.active_index].column_split_line = None
         self._update_preview()
 
+    def _undo_editor(self, _event=None) -> str:
+        tb = self.txt_input._textbox
+        try:
+            tb.edit_undo()
+        except tk.TclError:
+            return "break"
+        self._save_current_song_fields()
+        self._update_preview()
+        return "break"
+
+    def _redo_editor(self, _event=None) -> str:
+        tb = self.txt_input._textbox
+        try:
+            tb.edit_redo()
+        except tk.TclError:
+            return "break"
+        self._save_current_song_fields()
+        self._update_preview()
+        return "break"
+
+    def _select_all_editor(self, _event=None) -> str:
+        tb = self.txt_input._textbox
+        tb.tag_add("sel", "1.0", "end-1c")
+        tb.mark_set("insert", "end-1c")
+        tb.see("insert")
+        return "break"
+
+    def _on_ctrl_v_editor(self, _event=None) -> str:
+        self._paste_from_clipboard()
+        return "break"
+
     def _paste_from_clipboard(self) -> None:
         try:
             clip = self.clipboard_get()
         except tk.TclError:
             return
-        self.txt_input.insert("insert", clip)
+        tb = self.txt_input._textbox
+        tb.edit_separator()
+        try:
+            sel_first = tb.index("sel.first")
+            sel_last = tb.index("sel.last")
+            tb.delete(sel_first, sel_last)
+        except tk.TclError:
+            pass
+        tb.insert("insert", clip)
+        tb.edit_separator()
         self._on_field_changed()
 
     def _load_txt_file(self) -> None:
@@ -971,12 +1025,20 @@ class ChordWordTab(ctk.CTkFrame):
         if not path:
             return
         content = Path(path).read_text(encoding="utf-8", errors="replace")
-        self.txt_input.delete("1.0", "end")
-        self.txt_input.insert("1.0", content)
+        tb = self.txt_input._textbox
+        tb.edit_separator()
+        tb.delete("1.0", "end")
+        tb.insert("1.0", content)
+        tb.edit_separator()
         self._on_field_changed()
 
     def _clear_editor(self) -> None:
-        self.txt_input.delete("1.0", "end")
+        tb = self.txt_input._textbox
+        if not tb.get("1.0", "end-1c"):
+            return
+        tb.edit_separator()
+        tb.delete("1.0", "end")
+        tb.edit_separator()
         self._on_field_changed()
 
     def _render_lines_to_text_widget(
@@ -1087,6 +1149,17 @@ class ChordWordTab(ctk.CTkFrame):
         if fit_state != self._last_fit_state:
             self.lbl_fit.configure(text=fit_state[0], text_color=fit_state[1], fg_color=fit_state[2])
             self._last_fit_state = fit_state
+
+    @staticmethod
+    def _resolve_word_default_dir(default_output_dir: Path | None) -> Path:
+        if default_output_dir is not None and default_output_dir.is_dir():
+            return default_output_dir
+        docs = Path.home() / "Documents"
+        return docs if docs.exists() else Path.cwd()
+
+    def set_default_output_dir(self, folder: Path | None) -> None:
+        self.output_dir = self._resolve_word_default_dir(folder)
+        self._update_folder_label()
 
     def _choose_output_dir(self) -> None:
         chosen = filedialog.askdirectory(title="Chọn thư mục lưu file Word", initialdir=str(self.output_dir))

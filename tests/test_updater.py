@@ -20,8 +20,10 @@ def test_parse_and_compare_semver_versions():
 
 
 def test_load_app_config_reads_project_json():
+    raw = json.loads((Path(__file__).resolve().parent.parent / "app_config.json").read_text(encoding="utf-8"))
     cfg = updater.load_app_config()
-    assert cfg.app_version == "1.0.0"
+    assert cfg.app_version == raw["app_version"]
+    assert updater.parse_version(cfg.app_version) >= (1, 0, 0)
     assert cfg.git_remote == "origin"
     assert cfg.git_branch == "main"
     assert "github.com/damthuong/chorus_tool" in cfg.repo_url

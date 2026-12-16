@@ -277,3 +277,55 @@ def test_ppt_file_rows_support_inline_move_delete_drag_and_clear_all(tmp_path: P
         assert tab.file_paths == []
     finally:
         app.destroy()
+
+
+def test_chord_editor_supports_word_like_undo_redo_and_app_settings(tmp_path: Path):
+    from core.user_settings import UserSettings
+
+    ppt_dir = tmp_path / "PPT_Out"
+    word_dir = tmp_path / "Word_Out"
+    ppt_dir.mkdir()
+    word_dir.mkdir()
+
+    app = ToolSlideApp()
+    try:
+        app._switch_tab("Xóa Hợp Âm & Xuất Word")
+        tab = app.chord_tab
+        tb = tab.txt_input._textbox
+
+        # Type lyrics then accidentally click Clear -> Ctrl+Z restores full lyrics & preview
+        tb.edit_separator()
+        tb.insert("1.0", "[Chorus]\nHãy[Am] tôn vinh Ngài")
+        tb.edit_separator()
+        tab._on_field_changed()
+        assert "Hãy tôn vinh Ngài" in tab.preview_text.get("1.0", "end-1c")
+
+        tab._clear_editor()
+        assert tab.txt_input.get("1.0", "end-1c") == ""
+
+        tab._undo_editor()
+        assert "Hãy[Am] tôn vinh Ngài" in tab.txt_input.get("1.0", "end-1c")
+        assert "Hãy tôn vinh Ngài" in tab.preview_text.get("1.0", "end-1c")
+
+        tab._redo_editor()
+        assert tab.txt_input.get("1.0", "end-1c") == ""
+
+        # Undo restores again, then switching to a new song resets undo stack so songs don't bleed
+        tab._undo_editor()
+        tab._add_song()
+        tab._undo_editor()
+        assert tab.txt_input.get("1.0", "end-1c") == ""
+
+        # Apply user settings updates both tabs immediately and resetting restores defaults
+        app._apply_user_settings(
+            UserSettings(ppt_output_dir=str(ppt_dir), word_output_dir=str(word_dir)),
+            persist=False,
+        )
+        assert app.ppt_tab.output_dir == ppt_dir
+        assert app.chord_tab.output_dir == word_dir
+
+        app._apply_user_settings(UserSettings(), persist=False)
+        assert app.ppt_tab.output_dir is None
+        assert "theo file đầu tiên" in app.ppt_tab.lbl_folder.cget("text")
+    finally:
+        app.destroy()
