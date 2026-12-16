@@ -108,6 +108,12 @@ def test_estimate_page_fit_handles_font_size_and_two_columns():
     assert over_20_2c is False
     assert cap_14_1c > cap_20_1c
 
+    # Lopsided manual split pushing 25 lines into column 1 must warn overflow even though total fits 2 columns
+    _, _, over_lopsided = estimate_page_fit(
+        parsed, lyric_font_size=20, columns=2, column_split_line=25
+    )
+    assert over_lopsided is True
+
 
 def test_split_lines_for_two_columns_balances_stanzas_and_supports_line_shift():
     raw = """

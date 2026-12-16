@@ -229,12 +229,14 @@ class ToolSlideApp(ctk.CTk):
             new_ver = apply_res.new_version or self._app_config.app_version
             self._latest_update_result = None
             self.btn_version_badge.configure(
-                text=f"v{new_ver} · Đã cập nhật",
+                text=f"v{new_ver} · Đã cập nhật" if not apply_res.requires_exit else "Đang khởi động lại...",
                 fg_color=theme.SUCCESS_BG,
                 text_color=theme.SUCCESS,
                 border_color="#86EFAC",
             )
             messagebox.showinfo("Cập nhật thành công", apply_res.message)
+            if apply_res.requires_exit:
+                self._close_app()
         elif apply_res.method == "frozen_exe" and apply_res.open_url:
             self.btn_version_badge.configure(
                 text=f"v{self._app_config.app_version} · Mở GitHub",
@@ -242,7 +244,7 @@ class ToolSlideApp(ctk.CTk):
                 text_color=theme.WARNING,
                 border_color="#F59E0B",
             )
-            if messagebox.askyesno("Bản đóng gói (.exe)", apply_res.message):
+            if messagebox.askyesno("Mở trang tải bản mới", apply_res.message):
                 webbrowser.open(apply_res.open_url)
         else:
             self.btn_version_badge.configure(

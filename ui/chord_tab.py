@@ -51,6 +51,7 @@ class ChordWordTab(ctk.CTkFrame):
         self._last_effective_split: int = 1
         self._last_total_lines: int = 0
         self._preview_after_id: str | None = None
+        self._font_name_after_id: str | None = None
         self._btn_states: dict[str, str] = {}
         self._last_fit_state: tuple[str, str, str] | None = None
         self._song_pills: list[ctk.CTkButton] = []
@@ -228,7 +229,7 @@ class ChordWordTab(ctk.CTkFrame):
         )
         self.opt_font_size.set("20")
         self.opt_font_size.pack(side="left", padx=(0, 12))
-        self.opt_font_size.bind("<KeyRelease>", lambda _e: self._on_font_size_changed(self.opt_font_size.get()))
+        self.opt_font_size.bind("<KeyRelease>", lambda _e: self._on_font_size_typed())
         self.opt_font_size.bind("<Return>", lambda _e: self._commit_font_size_input())
         self.opt_font_size.bind("<FocusOut>", lambda _e: self._commit_font_size_input())
 
@@ -256,7 +257,7 @@ class ChordWordTab(ctk.CTkFrame):
         )
         self.opt_font_name.set("Times New Roman")
         self.opt_font_name.pack(side="left", padx=(0, 12))
-        self.opt_font_name.bind("<KeyRelease>", lambda _e: self._on_font_name_changed(self.opt_font_name.get()))
+        self.opt_font_name.bind("<KeyRelease>", lambda _e: self._on_font_name_typed())
         self.opt_font_name.bind("<Return>", lambda _e: self._on_font_name_changed(self.opt_font_name.get()))
         self.opt_font_name.bind("<FocusOut>", lambda _e: self._on_font_name_changed(self.opt_font_name.get()))
 
@@ -499,12 +500,22 @@ class ChordWordTab(ctk.CTkFrame):
         self.preview_two_col_scroll.grid(row=0, column=3, sticky="ns", padx=(2, 0))
         self.preview_col_left.configure(yscrollcommand=self.preview_two_col_scroll.set)
         self.preview_col_right.configure(yscrollcommand=self.preview_two_col_scroll.set)
+        self.preview_col_left.bind("<MouseWheel>", self._on_two_col_mousewheel)
+        self.preview_col_right.bind("<MouseWheel>", self._on_two_col_mousewheel)
 
         self._configure_preview_tags()
 
     def _scroll_two_columns(self, *args) -> None:
         self.preview_col_left.yview(*args)
         self.preview_col_right.yview(*args)
+
+    def _on_two_col_mousewheel(self, event) -> str:
+        delta = getattr(event, "delta", 0)
+        if delta != 0:
+            units = -int(delta / 120) if abs(delta) >= 120 else (-1 if delta > 0 else 1)
+            self.preview_col_left.yview_scroll(units * 2, "units")
+            self.preview_col_right.yview_scroll(units * 2, "units")
+        return "break"
 
     def _parse_font_size(self, raw: str, fallback: int = 20) -> int:
         try:
@@ -690,6 +701,12 @@ class ChordWordTab(ctk.CTkFrame):
         )
 
     def _load_song_into_fields(self, index: int) -> None:
+        if self._preview_after_id is not None:
+            try:
+                self.after_cancel(self._preview_after_id)
+            except Exception:
+                pass
+            self._preview_after_id = None
         self._loading_song = True
         try:
             self.active_index = index
@@ -871,6 +888,21 @@ class ChordWordTab(ctk.CTkFrame):
         self._refresh_song_pills()
         self._update_preview()
 
+    def _on_font_size_typed(self) -> None:
+        """Apply typed font size immediately only once it is a complete in-range value (8..48)."""
+        if not self.songs:
+            return
+        raw = self.opt_font_size.get().strip()
+        try:
+            value = int(float(raw))
+        except (TypeError, ValueError):
+            return
+        if 8 <= value <= 48:
+            draft = self.songs[self.active_index]
+            if draft.lyric_font_size != value:
+                draft.lyric_font_size = value
+                self._schedule_preview_update(60)
+
     def _on_font_size_changed(self, _value: str) -> None:
         self._save_current_song_fields()
         self._update_preview()
@@ -884,7 +916,27 @@ class ChordWordTab(ctk.CTkFrame):
         self.opt_font_size.set(str(parsed_size))
         self._update_preview()
 
+    def _on_font_name_typed(self) -> None:
+        if self._font_name_after_id is not None:
+            try:
+                self.after_cancel(self._font_name_after_id)
+            except Exception:
+                pass
+        self._font_name_after_id = self.after(250, self._run_scheduled_font_name)
+
+    def _run_scheduled_font_name(self) -> None:
+        self._font_name_after_id = None
+        if self.winfo_exists():
+            self._configure_preview_tags()
+            self._update_preview()
+
     def _on_font_name_changed(self, _value: str) -> None:
+        if self._font_name_after_id is not None:
+            try:
+                self.after_cancel(self._font_name_after_id)
+            except Exception:
+                pass
+            self._font_name_after_id = None
         self._configure_preview_tags()
         self._update_preview()
 
@@ -1015,6 +1067,7 @@ class ChordWordTab(ctk.CTkFrame):
             parsed,
             lyric_font_size=draft.lyric_font_size,
             columns=draft.columns,
+            column_split_line=draft.column_split_line,
         )
         if est_lines == 0:
             fit_state = ("Chưa có nội dung", theme.TEXT_SECONDARY, theme.BG_SUBTLE)

@@ -370,6 +370,7 @@ def estimate_page_fit(
     *,
     lyric_font_size: int = 20,
     columns: int = 1,
+    column_split_line: int | None = None,
 ) -> tuple[int, int, bool]:
     """Estimate wrapped line count vs approximate A4 single-page capacity.
 
@@ -387,22 +388,31 @@ def estimate_page_fit(
         else max(28, round(46 * (20 / max(10, lyric_font_size))))
     )
 
+    body_items: list[ParsedLine] = []
     body_lines = 0
     has_title = False
     for item in parsed_lines:
         if item.kind == "title":
             has_title = True
             continue
-        if item.kind == "empty":
-            body_lines += 1
-            continue
-        text_len = len(item.plain_text)
-        wrapped = max(1, (text_len + chars_per_line - 1) // chars_per_line)
-        body_lines += wrapped
+        body_items.append(item)
+        body_lines += _line_visual_weight(item, chars_per_line)
 
     # Title takes ~2.5 body lines at the top of the page
     title_reserve = 3 if has_title else 0
     usable_per_col = max(10, base_capacity_per_col - title_reserve)
     total_capacity = usable_per_col * (2 if columns >= 2 else 1)
 
-    return (body_lines, total_capacity, body_lines > total_capacity)
+    overflows = body_lines > total_capacity
+    if columns >= 2 and body_items and not overflows:
+        left_lines, right_lines, _, _ = split_lines_for_two_columns(
+            body_items,
+            column_split_line=column_split_line,
+            lyric_font_size=lyric_font_size,
+        )
+        left_w = sum(_line_visual_weight(ln, chars_per_line) for ln in left_lines)
+        right_w = sum(_line_visual_weight(ln, chars_per_line) for ln in right_lines)
+        if max(left_w, right_w) > usable_per_col:
+            overflows = True
+
+    return (body_lines, total_capacity, overflows)

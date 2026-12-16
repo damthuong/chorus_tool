@@ -27,7 +27,7 @@
 - Khi có bản mới:
   - Máy có Git: tự động cập nhật bằng `git pull --ff-only`.
   - Máy chưa cài Git (chạy từ thư mục source): tự động tải gói `.zip` mới nhất từ GitHub và cập nhật code (giữ nguyên `.venv/`).
-  - Bản đóng gói `.exe`: mở trang GitHub để tải bản mới.
+  - Bản đóng gói `.exe`: tự tải `ToolSlide.exe` mới từ GitHub Releases, xác minh file hợp lệ, tự thay thế và khởi động lại ứng dụng (fallback mở trang GitHub Releases nếu chưa đăng Release hoặc thiếu quyền ghi).
 
 ---
 
@@ -76,6 +76,7 @@ python -m venv .venv
    ```powershell
    .\.venv\Scripts\python.exe build_exe.py
    ```
+3. Tạo **Release mới trên GitHub** và đính kèm file `ToolSlide.exe` (giữ nguyên tên file `ToolSlide.exe`) để đường dẫn cố định `releases/latest/download/ToolSlide.exe` tự động trỏ tới bản mới nhất.
 
 ---
 

@@ -595,6 +595,7 @@ class PowerPointMergeTab(ctk.CTkFrame):
             return
         self.file_paths = [Path(p).resolve() for p in paths]
         self.selected_index = 0 if self.file_paths else None
+        self._sync_selected_background_with_files()
         if self.output_dir is None and self.file_paths:
             self._update_folder_label(self.file_paths[0].parent)
         self._refresh_list()
@@ -793,6 +794,17 @@ class PowerPointMergeTab(ctk.CTkFrame):
             "has_result": None,
             "grid_column": None,
         }
+
+    def _sync_selected_background_with_files(self) -> None:
+        if self._selected_background_source is None:
+            return
+        valid_sources = {path.resolve() for path in self.file_paths}
+        if self._selected_background_source not in valid_sources:
+            self._selected_background_source = None
+            self.lbl_first_preview_status.configure(
+                text="· Chưa chọn nền · Giữ nguyên định dạng từng file",
+                text_color=theme.TEXT_SECONDARY,
+            )
 
     def _toggle_first_slide_preview(self) -> None:
         self._preview_collapsed = not self._preview_collapsed
@@ -1172,14 +1184,18 @@ class PowerPointMergeTab(ctk.CTkFrame):
         inner = tk.Frame(ghost, bg=theme.BG_SURFACE, padx=10, pady=5)
         inner.pack(fill="both", expand=True, padx=2, pady=2)
 
-        tk.Label(
+        ghost_lbl = tk.Label(
             inner,
             text=f"⋮⋮  {index + 1:02d}   {path.name}",
             bg=theme.BG_SURFACE,
             fg=theme.TEXT_PRIMARY,
             font=(theme.FONT_UI, 11, "bold"),
             anchor="w",
-        ).pack(side="left", fill="x", expand=True)
+        )
+        ghost_lbl.pack(side="left", fill="x", expand=True)
+
+        for widget in (ghost, inner, ghost_lbl):
+            widget.bind("<MouseWheel>", self._on_drag_mousewheel)
 
         ghost.geometry(f"{width}x{height}+{x_pos}+{max(0, y_root - height // 2)}")
         self._drag_ghost = ghost
@@ -1307,6 +1323,7 @@ class PowerPointMergeTab(ctk.CTkFrame):
         self._file_row_widgets.pop(index)["frame"].destroy()
         del self.file_paths[index]
         self._hovered_index = None
+        self._sync_selected_background_with_files()
         if not self.file_paths:
             self.selected_index = None
         elif self.selected_index is not None and self.selected_index >= len(self.file_paths):

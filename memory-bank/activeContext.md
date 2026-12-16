@@ -53,6 +53,11 @@
   - Kiểm thử: **33/33 pass** (đã thêm 5 unit test trong `tests/test_updater.py`).
 - **Hoàn thành Giai đoạn 6 — Đóng gói `.exe` bằng `PyInstaller` (2026-12-16):**
   - Đã tạo script [build_exe.py](file:///d:/CODE/python/tool_slide/build_exe.py) (tích hợp bản vá CPython 3.10.0 `bpo-45392` cho `dis._unpack_opargs`) và build thành công [dist/ToolSlide.exe](file:///d:/CODE/python/tool_slide/dist/ToolSlide.exe) (`--onefile --windowed --collect-all customtkinter --add-data "app_config.json;."`).
+- **Hoàn thành Giai đoạn 5O — Khắc phục 7 điểm review & tự tải/thay thế `ToolSlide.exe` (2026-12-16):**
+  - `app_config.json`, `core/updater.py`, `ui/app.py`: Đã thêm `exe_download_url` (`releases/latest/download/ToolSlide.exe`), ưu tiên `sys._MEIPASS/app_config.json` khi chạy `.exe`, kiểm tra chữ ký PE (`MZ`) + dung lượng hợp lệ, dùng PowerShell `-EncodedCommand` (UTF-16LE, an toàn với dấu tiếng Việt/khoảng trắng) đợi PID cũ tắt, thay thế `.exe` và tự mở lại app (fallback 1 hộp thoại mở GitHub Releases nếu lỗi quyền ghi/404).
+  - `ui/ppt_tab.py`: Đã bind `<MouseWheel>` cho thẻ nổi `ghost`; reset `_selected_background_source` ngay lập tức khi xóa/thay danh sách file.
+  - `core/chord_cleaner.py`, `ui/chord_tab.py`: `estimate_page_fit` hỗ trợ `column_split_line` kiểm tra tràn từng cột ở chế độ 2 cột; không ép `8pt` khi đang gõ dở cỡ chữ 2 chữ số; debounce 250ms khi nhập tay tên Font; đồng bộ `<MouseWheel>` 2 cột Live Preview; hủy timer debounce khi chuyển bài.
+  - Kiểm thử hồi quy: **34/34 pass** (`.\.venv\Scripts\pytest.exe -v`) và đã đóng gói lại [dist/ToolSlide.exe](file:///d:/CODE/python/tool_slide/dist/ToolSlide.exe).
 - Người dùng có thể chạy thử ứng dụng ngay bằng lệnh:
   ```powershell
   .\.venv\Scripts\python.exe main.py

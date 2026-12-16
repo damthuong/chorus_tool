@@ -45,6 +45,9 @@ description: Quy chuẩn kỹ thuật và định dạng cho 2 tính năng ghép
 - **Không phá vỡ tính năng sẵn có:** Khi người dùng yêu cầu **thêm, sửa hoặc xóa** một tính năng, chỉ chỉnh sửa đúng phạm vi của tính năng đó; tuyệt đối không tự ý thay đổi logic, luồng thao tác, định dạng đầu ra hay giao diện của các tính năng đang chạy ổn trước đó.
 - **Kiểm thử hồi quy bắt buộc:** Trước khi báo hoàn thành bất kỳ thay đổi nào, phải chạy lại toàn bộ bộ test (`pytest`) của **tất cả các tính năng hiện có** (kể cả những phần không sửa trực tiếp) để xác nhận không có lỗi phát sinh.
 
-## 5. Đóng Gói `.exe`
-- **Không** tự động đóng gói `.exe` trong quá trình code ban đầu.
-- Chỉ thực hiện đóng gói bằng `PyInstaller` sau khi người dùng trực tiếp kiểm tra ứng dụng và xác nhận đã ổn.
+## 5. Đóng Gói `.exe` & Phát Hành Bản Mới
+- **Không** tự động đóng gói `.exe` trong quá trình code ban đầu; chỉ thực hiện đóng gói bằng `PyInstaller` sau khi người dùng kiểm thử và xác nhận ổn định (hoặc khi có lệnh rõ ràng).
+- **Quy trình bắt buộc mỗi khi cập nhật / phát hành lại file `.exe`:**
+  1. Tăng trường `"app_version"` trong `app_config.json`, commit và push lên nhánh `main`.
+  2. Chạy `.\.venv\Scripts\python.exe build_exe.py` để đóng gói lại `dist/ToolSlide.exe`.
+  3. **Tạo Release mới trên GitHub và đính kèm file `ToolSlide.exe`** (giữ đúng tên file `ToolSlide.exe`) để đường dẫn cố định `https://github.com/damthuong/chorus_tool/releases/latest/download/ToolSlide.exe` luôn tự trỏ tới bản mới nhất cho tính năng tự cập nhật.

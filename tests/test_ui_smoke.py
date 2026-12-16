@@ -191,6 +191,11 @@ def test_chord_tab_two_column_preview_splits_by_line_and_supports_custom_font_in
         assert tab.songs[0].column_split_line is None
         assert tab.btn_split_auto.cget("text") == "Tự động"
 
+        # Partial single-digit input "1" while typing "17" must not jump to 8pt
+        tab.opt_font_size.set("1")
+        tab._on_font_size_typed()
+        assert tab.songs[0].lyric_font_size == 20
+
         # Verify custom typed font size & font name via CTkComboBox
         tab.opt_font_size.set("17")
         tab._commit_font_size_input()
@@ -243,9 +248,11 @@ def test_ppt_file_rows_support_inline_move_delete_drag_and_clear_all(tmp_path: P
         assert tab.file_paths == [f2, f1, f3]
         assert tab._swap_flash_indices == {0, 2}
 
-        # Inline ✕ deletes row 1 (f1) directly
+        # Deleting the file selected as background immediately clears _selected_background_source
+        tab._selected_background_source = f1
         tab._remove_row_widget(tab._file_row_widgets[1])
         assert tab.file_paths == [f2, f3]
+        assert tab._selected_background_source is None
 
         # Collapse / expand first-slide preview to enlarge file list
         tab._toggle_first_slide_preview()

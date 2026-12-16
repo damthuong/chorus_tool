@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -17,6 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 _DEFAULT_REPO_URL = "https://github.com/damthuong/chorus_tool.git"
+_DEFAULT_EXE_URL = "https://github.com/damthuong/chorus_tool/releases/latest/download/ToolSlide.exe"
+_MIN_VALID_EXE_BYTES = 1_000_000
 _SKIP_OVERWRITE_NAMES = {".venv", ".git", "__pycache__", ".pytest_cache", "dist", "build"}
 
 
@@ -29,6 +32,7 @@ class AppConfig:
     git_remote: str = "origin"
     git_branch: str = "main"
     repo_url: str = _DEFAULT_REPO_URL
+    exe_download_url: str = _DEFAULT_EXE_URL
     auto_check_update: bool = True
 
 
@@ -46,13 +50,14 @@ class UpdateCheckResult:
 
 @dataclass(frozen=True)
 class UpdateApplyResult:
-    """Outcome of applying the latest version via Git pull or GitHub ZIP fallback."""
+    """Outcome of applying the latest version via Git pull, GitHub ZIP, or EXE self-replace."""
 
     ok: bool
-    method: str  # "git" | "zip" | "frozen_exe" | "error"
+    method: str  # "git" | "zip" | "exe_replace" | "frozen_exe" | "error"
     message: str
     new_version: str | None = None
     open_url: str | None = None
+    requires_exit: bool = False
 
 
 def get_project_root() -> Path:
@@ -65,9 +70,14 @@ def get_project_root() -> Path:
 def _resolve_config_path(config_path: str | Path | None = None) -> Path:
     if config_path is not None:
         return Path(config_path)
-    candidates: list[Path] = [get_project_root() / "app_config.json"]
+    candidates: list[Path] = []
     meipass = getattr(sys, "_MEIPASS", None)
-    if meipass:
+    # When running as a frozen .exe, prefer the bundled config so an external
+    # stale app_config.json in the same folder cannot report the wrong version.
+    if getattr(sys, "frozen", False) and meipass:
+        candidates.append(Path(meipass) / "app_config.json")
+    candidates.append(get_project_root() / "app_config.json")
+    if meipass and Path(meipass) / "app_config.json" not in candidates:
         candidates.append(Path(meipass) / "app_config.json")
     candidates.append(Path(__file__).resolve().parent.parent / "app_config.json")
     for cand in candidates:
@@ -87,12 +97,22 @@ def load_app_config(config_path: str | Path | None = None) -> AppConfig:
         return AppConfig()
     if not isinstance(raw, dict):
         return AppConfig()
+    repo_url = str(raw.get("repo_url") or AppConfig.repo_url).strip()
+    raw_exe_url = str(raw.get("exe_download_url") or "").strip()
+    if not raw_exe_url:
+        parsed_gh = _parse_github_owner_repo(repo_url)
+        raw_exe_url = (
+            f"https://github.com/{parsed_gh[0]}/{parsed_gh[1]}/releases/latest/download/ToolSlide.exe"
+            if parsed_gh
+            else AppConfig.exe_download_url
+        )
     return AppConfig(
         app_name=str(raw.get("app_name") or AppConfig.app_name).strip(),
         app_version=str(raw.get("app_version") or AppConfig.app_version).strip(),
         git_remote=str(raw.get("git_remote") or AppConfig.git_remote).strip(),
         git_branch=str(raw.get("git_branch") or AppConfig.git_branch).strip(),
-        repo_url=str(raw.get("repo_url") or AppConfig.repo_url).strip(),
+        repo_url=repo_url,
+        exe_download_url=raw_exe_url,
         auto_check_update=bool(raw.get("auto_check_update", True)),
     )
 
@@ -140,8 +160,129 @@ def _github_web_url(config: AppConfig) -> str:
     parsed = _parse_github_owner_repo(config.repo_url)
     if parsed:
         owner, repo = parsed
-        return f"https://github.com/{owner}/{repo}"
+        return f"https://github.com/{owner}/{repo}/releases/latest"
     return config.repo_url
+
+
+def _ps_single_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _build_exe_replace_ps_command(pid: int, staged_exe: Path, target_exe: Path) -> str:
+    """Build a UTF-16LE Base64 PowerShell command safe for Unicode paths & spaces."""
+    script = (
+        f"Wait-Process -Id {int(pid)} -ErrorAction SilentlyContinue; "
+        f"$src = {_ps_single_quote(str(staged_exe))}; "
+        f"$dst = {_ps_single_quote(str(target_exe))}; "
+        "for ($i = 0; $i -lt 25; $i++) { "
+        "try { Move-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop; break } "
+        "catch { Start-Sleep -Milliseconds 300 } "
+        "}; "
+        "if (Test-Path -LiteralPath $dst) { Start-Process -FilePath $dst }"
+    )
+    return base64.b64encode(script.encode("utf-16le")).decode("ascii")
+
+
+def _spawn_exe_replacer(pid: int, staged_exe: Path, target_exe: Path) -> None:
+    encoded = _build_exe_replace_ps_command(pid, staged_exe, target_exe)
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    subprocess.Popen(
+        [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-EncodedCommand",
+            encoded,
+        ],
+        close_fds=True,
+        creationflags=creationflags,
+    )
+
+
+def _apply_frozen_exe_update(
+    config: AppConfig,
+    *,
+    current_exe: Path | None = None,
+    timeout: float = 60.0,
+    min_exe_bytes: int = _MIN_VALID_EXE_BYTES,
+) -> UpdateApplyResult:
+    target_exe = (current_exe or Path(sys.executable)).resolve()
+    releases_url = _github_web_url(config)
+    download_url = config.exe_download_url.strip()
+    if not download_url:
+        return UpdateApplyResult(
+            ok=False,
+            method="frozen_exe",
+            open_url=releases_url,
+            message="Chưa cấu hình đường dẫn tải bản .exe mới. Bạn có muốn mở trang GitHub Releases không?",
+        )
+
+    staged_exe = target_exe.with_name(f"{target_exe.name}.new")
+    # Verify write permission before downloading a large binary
+    try:
+        staged_exe.write_bytes(b"")
+        staged_exe.unlink(missing_ok=True)
+    except OSError:
+        return UpdateApplyResult(
+            ok=False,
+            method="frozen_exe",
+            open_url=releases_url,
+            message=(
+                f"Không có quyền ghi đè tại thư mục '{target_exe.parent}'. "
+                "Bạn có muốn mở trang GitHub Releases để tải bản mới thủ công không?"
+            ),
+        )
+
+    try:
+        req = urllib.request.Request(download_url, headers={"User-Agent": "ToolSlideUpdater/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with staged_exe.open("wb") as out_f:
+                shutil.copyfileobj(resp, out_f, length=65536)
+
+        size = staged_exe.stat().st_size if staged_exe.exists() else 0
+        with staged_exe.open("rb") as chk:
+            magic = chk.read(2)
+        if size < min_exe_bytes or magic != b"MZ":
+            staged_exe.unlink(missing_ok=True)
+            return UpdateApplyResult(
+                ok=False,
+                method="frozen_exe",
+                open_url=releases_url,
+                message=(
+                    "File tải về không phải bản .exe hợp lệ (có thể chưa đăng Release trên GitHub). "
+                    "Bạn có muốn mở trang GitHub Releases không?"
+                ),
+            )
+
+        _spawn_exe_replacer(os.getpid(), staged_exe, target_exe)
+        return UpdateApplyResult(
+            ok=True,
+            method="exe_replace",
+            requires_exit=True,
+            message="Đã tải xong phiên bản mới! Ứng dụng sẽ tự đóng, cập nhật và mở lại trong giây lát.",
+        )
+    except urllib.error.HTTPError as exc:
+        staged_exe.unlink(missing_ok=True)
+        return UpdateApplyResult(
+            ok=False,
+            method="frozen_exe",
+            open_url=releases_url,
+            message=(
+                f"Chưa tìm thấy file ToolSlide.exe trên GitHub Releases (HTTP {exc.code}). "
+                "Bạn có muốn mở trang GitHub để kiểm tra không?"
+            ),
+        )
+    except Exception as exc:
+        staged_exe.unlink(missing_ok=True)
+        return UpdateApplyResult(
+            ok=False,
+            method="frozen_exe",
+            open_url=releases_url,
+            message=f"Không thể tải tự động bản .exe mới ({exc}). Bạn có muốn mở trang GitHub không?",
+        )
 
 
 def _run_git(args: list[str], cwd: Path, timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
@@ -305,16 +446,10 @@ def update_to_latest(
     *,
     timeout: float = 30.0,
 ) -> UpdateApplyResult:
-    """Update the application to the latest version via Git pull, or GitHub ZIP fallback."""
+    """Update the application via EXE self-replace (frozen), Git pull, or GitHub ZIP fallback."""
     if project_dir is None and getattr(sys, "frozen", False):
         config = load_app_config()
-        web_url = _github_web_url(config)
-        return UpdateApplyResult(
-            ok=False,
-            method="frozen_exe",
-            open_url=web_url,
-            message="Bạn đang chạy bản đóng gói (.exe). Nhấn OK để mở trang GitHub tải phiên bản mới nhất.",
-        )
+        return _apply_frozen_exe_update(config, timeout=max(timeout, 60.0))
 
     root = Path(project_dir).resolve() if project_dir is not None else get_project_root()
     config = load_app_config(root / "app_config.json")

@@ -113,3 +113,65 @@ def test_update_to_latest_falls_back_to_github_zip_without_git(tmp_path: Path, m
     assert res.new_version == "1.3.0"
     assert (tmp_path / "main.py").read_text(encoding="utf-8") == "# updated main"
     assert venv_marker.read_text(encoding="utf-8") == "keep-me"
+
+
+def test_frozen_exe_prefers_meipass_config_and_self_replaces_with_unicode_path(tmp_path: Path, monkeypatch):
+    import base64
+
+    meipass_dir = tmp_path / "meipass"
+    app_dir = tmp_path / "Thư mục Tiếng Việt"
+    meipass_dir.mkdir()
+    app_dir.mkdir()
+    (meipass_dir / "app_config.json").write_text(json.dumps({"app_version": "2.0.0"}), encoding="utf-8")
+    (app_dir / "app_config.json").write_text(json.dumps({"app_version": "1.0.0"}), encoding="utf-8")
+
+    fake_exe = app_dir / "ToolSlide.exe"
+    fake_exe.write_bytes(b"MZ" + b"0" * 64)
+
+    monkeypatch.setattr(updater.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(updater.sys, "_MEIPASS", str(meipass_dir), raising=False)
+    monkeypatch.setattr(updater.sys, "executable", str(fake_exe))
+
+    cfg = updater.load_app_config()
+    assert cfg.app_version == "2.0.0"
+
+    # Reject non-PE HTML payload and remove staged .new file
+    class _HtmlResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self, _n=-1):
+            return b"<html>404</html>"
+
+    bad_payload = io.BytesIO(b"<html>404</html>")
+    monkeypatch.setattr(updater.urllib.request, "urlopen", lambda _req, timeout=60.0: bad_payload)
+    bad_res = updater._apply_frozen_exe_update(cfg, current_exe=fake_exe, min_exe_bytes=16)
+    assert bad_res.ok is False
+    assert bad_res.method == "frozen_exe"
+    assert not (app_dir / "ToolSlide.exe.new").exists()
+
+    # Valid PE binary spawns UTF-16LE encoded PowerShell replacer with Unicode path intact
+    spawned: list[tuple[int, Path, Path]] = []
+    valid_pe = io.BytesIO(b"MZ" + b"\x90" * 128)
+    monkeypatch.setattr(updater.urllib.request, "urlopen", lambda _req, timeout=60.0: valid_pe)
+    monkeypatch.setattr(
+        updater,
+        "_spawn_exe_replacer",
+        lambda pid, src, dst: spawned.append((pid, src, dst)),
+    )
+
+    ok_res = updater._apply_frozen_exe_update(cfg, current_exe=fake_exe, min_exe_bytes=32)
+    assert ok_res.ok is True
+    assert ok_res.method == "exe_replace"
+    assert ok_res.requires_exit is True
+    assert len(spawned) == 1
+    assert spawned[0][1] == app_dir / "ToolSlide.exe.new"
+    assert spawned[0][2] == fake_exe
+
+    encoded_ps = updater._build_exe_replace_ps_command(1234, spawned[0][1], spawned[0][2])
+    decoded_ps = base64.b64decode(encoded_ps).decode("utf-16le")
+    assert "Thư mục Tiếng Việt" in decoded_ps
+    assert "Wait-Process -Id 1234" in decoded_ps
