@@ -14,7 +14,7 @@
 - **Xem trước slide đích** ngay trong ứng dụng sau khi ghép xong.
 
 ### 2. Tab Xóa Hợp Âm & Xuất Word (`.docx`)
-- Quản lý danh sách nhiều bài hát (`Bài 1`, `Bài 2`, ...), hỗ trợ thêm/xóa/đổi thứ tự bài và tách nhanh theo dấu `---`.
+- Quản lý danh sách nhiều bài hát (`Bài 1`, `Bài 2`, ...), hỗ trợ thêm/xóa/đổi thứ tự bài.
 - Tự động xóa hợp âm trong ngoặc vuông (`[Am]`, `[G7/B]`, `[Fmaj7]`, `[N.C.]`...) nhưng **giữ nguyên nhãn cấu trúc** (`[Chorus]`, `[Verse]`, `[Bridge]`, `Bright:`, `Điệp khúc:`, `ĐK:`...) và định dạng **in đậm + nghiêng**.
 - Tùy chọn **Bỏ ngoặc `[ ]` cấu trúc** nếu muốn hiển thị gọn (`Chorus` thay vì `[Chorus]`).
 - **Mỗi bài hát tự động nằm trên 1 trang A4 riêng**, Tiêu đề cỡ `24 pt` in đậm căn giữa toàn trang.

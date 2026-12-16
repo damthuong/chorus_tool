@@ -26,9 +26,8 @@ Giao diện đơn giản, trực tiếp, không rườm rà:
 
 ## 3. Luồng sử dụng Tab 2 — Xóa Hợp Âm & Xuất Word
 1. **Quản lý danh sách từng bài hát (luồng chính đã chốt):**
-   - Thanh danh sách bài (`Bài 1`, `Bài 2`, ...) có nút **`+ Thêm bài`**, đổi thứ tự lên/xuống và **Xóa bài** — không cần nhớ cú pháp `---` hay `#`.
+   - Thanh danh sách bài (`Bài 1`, `Bài 2`, ...) có nút **`+ Thêm bài`**, đổi thứ tự lên/xuống và **Xóa bài**.
    - Khi chọn một bài: nhập **Tiêu đề bài** (cỡ 24 in đậm căn giữa) và dán đoạn text có hợp âm vào ô bên trái.
-   - *(Tùy chọn phụ)* Hỗ trợ nút tách nhanh nếu người dùng lỡ dán nhiều bài cách nhau bằng `---`.
 2. Bố cục 2 cột cân đối 50/50 thẳng mép cho bài đang chọn:
    - **Cột trái:** Ô dán đoạn text nhạc có hợp âm, kèm nút *Dán*, *Mở .txt*, *Xóa*.
    - **Cột phải:** Ô **Xem trước trực tiếp (Live Preview)** hiển thị ngay kết quả đã xóa hợp âm kèm mô phỏng trực quan và cảnh báo ước lượng nếu bài có nguy cơ tràn khỏi 1 trang. Khi chọn **2 cột**, khung Live Preview hiển thị **Tiêu đề căn giữa phía trên** và **2 cột trái–phải song song** khớp đúng điểm ngắt cột khi xuất Word.

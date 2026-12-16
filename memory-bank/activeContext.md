@@ -80,6 +80,7 @@
   - `ui/ppt_tab.py`: Tự ẩn scrollbar ở `scroll_list`, `first_slide_scroll`, `SlidePreviewDialog`; thêm nút `Bỏ nền ngoài` xóa hẳn card nền ngoài; bỏ dấu `· ` thừa; giữ màu ngữ nghĩa trạng thái và cập nhật theme cho `SlidePreviewDialog` đang mở; truyền `parent=self` cho mọi `filedialog`; dọn `export_ui_state`/`restore_ui_state`.
   - `ui/chord_tab.py`: Tự ẩn scrollbar ở `song_pills_scroll`, `preview_scroll`, `preview_two_col_scroll`; để trống `lbl_word_status` lúc đầu; đổi `opt_font_size`/`opt_font_name` sang `BG_EDITOR`; cập nhật màu con trỏ gõ `insertbackground`; giữ màu trạng thái khi đổi theme; truyền `parent=self` cho `filedialog`; dọn `export_ui_state`/`restore_ui_state`.
   - `tests/test_ui_smoke.py`: Thêm bài test kiểm toán đệ quy toàn bộ cây widget (từ gốc tới mọi `CTkBaseClass`, `tk.Canvas`, `tk.Text`, `tk.Entry`, kể cả `SlidePreviewDialog`) khi chuyển vòng `Stage Dark` → `Daylight` → `Midnight Studio` → `Stage Dark` → `Daylight`. Full suite: **41/41 pass**.
+- **Gỡ tính năng "Tách theo ---" (2026-12-16):** Đã xóa hoàn toàn nút `Tách theo ---`, `_split_current_by_separator` trong `ui/chord_tab.py`, `_SONG_SEPARATOR_RE` & `split_songs_from_text` trong `core/chord_cleaner.py`, và `test_split_songs_from_text_utility` trong `tests/test_chord_cleaner.py` theo yêu cầu người dùng.
 - Người dùng có thể chạy thử ứng dụng ngay bằng lệnh:
   ```powershell
   .\.venv\Scripts\python.exe main.py

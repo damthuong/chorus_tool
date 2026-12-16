@@ -16,7 +16,6 @@ from core.chord_cleaner import (
     estimate_page_fit,
     parse_song_lyrics,
     split_lines_for_two_columns,
-    split_songs_from_text,
 )
 from core.word_exporter import SongInput, export_songs_to_word
 from ui import theme
@@ -125,15 +124,6 @@ class ChordWordTab(ctk.CTkFrame):
 
         self.btn_song_down = ctk.CTkButton(controls, text="Xuống", width=54, command=self._move_song_down, **btn_cfg)
         self.btn_song_down.pack(side="left", padx=(0, 4))
-
-        self.btn_split_batch = ctk.CTkButton(
-            controls,
-            text="Tách theo ---",
-            width=90,
-            command=self._split_current_by_separator,
-            **btn_cfg,
-        )
-        self.btn_split_batch.pack(side="left", padx=(0, 4))
 
         self.btn_delete_song = ctk.CTkButton(
             controls,
@@ -889,31 +879,6 @@ class ChordWordTab(ctk.CTkFrame):
         next_idx = min(self.active_index, len(self.songs) - 1)
         self._load_song_into_fields(next_idx)
 
-    def _split_current_by_separator(self) -> None:
-        self._save_current_song_fields()
-        current = self.songs[self.active_index]
-        chunks = split_songs_from_text(current.raw_text)
-        if len(chunks) <= 1:
-            messagebox.showinfo(
-                "Tách bài theo ---",
-                "Không tìm thấy dấu phân cách '---' giữa các bài trong ô nội dung hiện tại.",
-                parent=self,
-            )
-            return
-
-        new_drafts = [
-            SongDraft(
-                title=title or (current.title if idx == 0 else ""),
-                raw_text=body,
-                lyric_font_size=current.lyric_font_size,
-                title_font_size=current.title_font_size,
-                columns=current.columns,
-            )
-            for idx, (title, body) in enumerate(chunks)
-        ]
-        self.songs[self.active_index : self.active_index + 1] = new_drafts
-        self._load_song_into_fields(self.active_index)
-
     def _schedule_preview_update(self, delay_ms: int = 90) -> None:
         if self._preview_after_id is not None:
             try:
@@ -1309,7 +1274,6 @@ class ChordWordTab(ctk.CTkFrame):
         for btn in (
             self.btn_song_up,
             self.btn_song_down,
-            self.btn_split_batch,
             self._btn_paste,
             self._btn_load_txt,
             self._btn_clear_txt,

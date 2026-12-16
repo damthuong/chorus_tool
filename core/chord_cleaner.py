@@ -60,7 +60,6 @@ _INLINE_STRUCTURE_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
-_SONG_SEPARATOR_RE = re.compile(r"^\s*(?:---+|===+)\s*$")
 _EXPLICIT_TITLE_RE = re.compile(r"^\s*(?:#\s+|tiêu\s*đề\s*:\s*)(.+)$", re.IGNORECASE)
 
 
@@ -226,38 +225,6 @@ def parse_song_lyrics(
         parsed.pop()
 
     return parsed
-
-
-def split_songs_from_text(raw_text: str) -> list[tuple[str, str]]:
-    """Utility to split a multi-song block separated by --- / === into (title, body) pairs."""
-    normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n")
-    blocks: list[list[str]] = [[]]
-    for line in normalized.split("\n"):
-        if _SONG_SEPARATOR_RE.match(line):
-            blocks.append([])
-        else:
-            blocks[-1].append(line)
-
-    songs: list[tuple[str, str]] = []
-    for block in blocks:
-        # Trim leading/trailing empty lines inside each block
-        while block and not block[0].strip():
-            block.pop(0)
-        while block and not block[-1].strip():
-            block.pop()
-        if not block:
-            continue
-
-        title = ""
-        first_match = _EXPLICIT_TITLE_RE.match(block[0])
-        if first_match:
-            title = first_match.group(1).strip()
-            body = "\n".join(block[1:]).lstrip("\n")
-        else:
-            body = "\n".join(block)
-        songs.append((title, body))
-
-    return songs
 
 
 def _trim_empty_lines(lines: list[ParsedLine]) -> list[ParsedLine]:

@@ -6,7 +6,6 @@ from core.chord_cleaner import (
     is_chord_group,
     parse_song_lyrics,
     split_lines_for_two_columns,
-    split_songs_from_text,
 )
 
 
@@ -79,22 +78,6 @@ def test_strip_structure_brackets_option():
     assert parsed[0].kind == "structure"
     assert parsed[0].plain_text == "Điệp khúc"
     assert parsed[1].plain_text == "Hãy hát lên"
-
-
-def test_split_songs_from_text_utility():
-    text = """
-    # Bài Một
-    Hãy[Am] tôn vinh Ngài
-    ---
-    # Bài Hai
-    Chúa[C] là ánh sáng
-    """
-    songs = split_songs_from_text(text)
-    assert len(songs) == 2
-    assert songs[0][0] == "Bài Một"
-    assert "Hãy[Am] tôn vinh Ngài" in songs[0][1]
-    assert songs[1][0] == "Bài Hai"
-    assert "Chúa[C] là ánh sáng" in songs[1][1]
 
 
 def test_estimate_page_fit_handles_font_size_and_two_columns():
