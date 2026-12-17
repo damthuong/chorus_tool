@@ -6,7 +6,9 @@ description: Quy tắc làm việc cốt lõi và hướng dẫn sử dụng Mem
 
 ## 1. Quy Trình Làm Việc (Bắt Buộc)
 - **Đọc Memory Bank trước khi làm việc:** Đầu mỗi phiên mới, luôn đọc các file trong `memory-bank/` (tối thiểu `activeContext.md`, `progress.md`, `productContext.md`, `systemPatterns.md`) trước khi đề xuất hay sửa đổi bất kỳ nội dung nào.
-- **Lên kế hoạch trước, chỉ code khi có lệnh:** Nếu người dùng yêu cầu lên kế hoạch hoặc thảo luận, **tuyệt đối chỉ lập/cập nhật kế hoạch**, không tự ý tạo file code, cài thư viện hay tạo `.venv` cho đến khi người dùng ra lệnh bắt đầu triển khai rõ ràng.
+- **Lên kế hoạch trước, tuyệt đối không tự ý sửa code:**
+  - **Không được thực hành tạo/sửa/xóa code** (hay cài thư viện, chạy lệnh thay đổi workspace) khi **chưa làm rõ hết vấn đề cần làm** và **người dùng chưa yêu cầu/xác nhận cho phép sửa rõ ràng**.
+  - Khi người dùng mới góp ý, báo lỗi, mô tả vấn đề hoặc thảo luận: **chỉ phân tích, hỏi lại các điểm chưa rõ và trình bày kế hoạch đề xuất**, chờ người dùng duyệt và ra lệnh triển khai rồi mới bắt đầu sửa code.
 - **Cập nhật Memory Bank:** Sau mỗi bước thay đổi kế hoạch hoặc hoàn thành một giai đoạn code, cập nhật lại `memory-bank/activeContext.md` và `memory-bank/progress.md`.
 - **Ngôn ngữ phản hồi:** Trả lời bằng tiếng Việt ngắn gọn, rõ ràng, đi thẳng vào trọng tâm.
 

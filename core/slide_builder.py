@@ -258,11 +258,15 @@ def parse_script_to_slides(
     *,
     song_title: str = "",
     include_title_slide: bool = True,
+    hide_structure_labels: bool = False,
 ) -> list[SlideSpec]:
     """Parse editable slide script using the strict rule:
 
     - Single newline ('\\n'): line break inside the same PowerPoint slide.
     - Double newline ('\\n\\n', blank line): start a new PowerPoint slide.
+
+    Also strips musical chord brackets (e.g. [Am], [G7/B]) if pasted directly,
+    and optionally hides structure labels ([Verse]/[Chorus]) without mutating user text.
     """
     slides: list[SlideSpec] = []
     effective_title = str(song_title or "").strip()
@@ -275,7 +279,35 @@ def parse_script_to_slides(
 
     raw_blocks = re.split(r"\n[ \t]*\n+", normalized)
     for block_idx, block in enumerate(raw_blocks):
-        lines = [ln.strip() for ln in block.split("\n") if ln.strip()]
+        lines: list[str] = []
+        for raw_ln in block.split("\n"):
+            stripped = raw_ln.strip()
+            if not stripped:
+                continue
+            parsed_lines = parse_song_lyrics(
+                stripped,
+                song_title="",
+                smart_chord_only=True,
+                strip_structure_brackets=False,
+            )
+            for pl in parsed_lines:
+                if pl.kind == "empty":
+                    continue
+                if pl.kind == "structure":
+                    if not hide_structure_labels and pl.plain_text.strip():
+                        lines.append(pl.plain_text.strip())
+                    continue
+                has_inline_prefix = (
+                    len(pl.segments) >= 2 and pl.segments[0].bold and pl.segments[0].italic
+                )
+                if has_inline_prefix and hide_structure_labels:
+                    lyric_only = "".join(seg.text for seg in pl.segments[1:]).strip()
+                    if lyric_only:
+                        lines.append(lyric_only)
+                else:
+                    text = pl.plain_text.strip()
+                    if text:
+                        lines.append(text)
         if lines:
             slides.append(SlideSpec(kind="lyric", lines=tuple(lines), stanza_index=block_idx))
 

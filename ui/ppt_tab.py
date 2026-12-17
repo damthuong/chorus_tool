@@ -715,6 +715,8 @@ class PowerPointMergeTab(ctk.CTkFrame):
             self._set_preview_status("Chưa chọn nền (giữ nguyên từng file)", "neutral")
         self._sync_external_bg_button()
         self._refresh_first_slide_cards()
+        if self._selected_background_source is None:
+            self._set_first_slide_preview_collapsed(False)
 
     def _pick_batch_files(self) -> None:
         paths = filedialog.askopenfilenames(
@@ -1028,6 +1030,12 @@ class PowerPointMergeTab(ctk.CTkFrame):
         if self._selected_background_source not in valid_sources:
             self._selected_background_source = None
             self._set_preview_status("Chưa chọn nền (giữ nguyên từng file)", "neutral")
+            self._set_first_slide_preview_collapsed(False)
+
+    def _set_first_slide_preview_collapsed(self, collapsed: bool) -> None:
+        if self._preview_collapsed == collapsed:
+            return
+        self._toggle_first_slide_preview()
 
     def _toggle_first_slide_preview(self) -> None:
         self._preview_collapsed = not self._preview_collapsed
@@ -1046,6 +1054,9 @@ class PowerPointMergeTab(ctk.CTkFrame):
         if self._selected_background_source == source:
             self._selected_background_source = None
             self._set_preview_status("Chưa chọn nền (giữ nguyên từng file)", "neutral")
+            self._refresh_first_slide_cards()
+            self._set_first_slide_preview_collapsed(False)
+            return
         else:
             info = self._first_slide_previews.get(source)
             if info is None or info.background_path is None or not info.background_path.is_file():
@@ -1056,10 +1067,8 @@ class PowerPointMergeTab(ctk.CTkFrame):
             prefix = "Đang dùng nền ngoài" if source == ext_key else "Đang dùng nền từ"
             self._set_preview_status(f"{prefix}: {source.name} (bấm lại để bỏ)", "accent")
             self._refresh_first_slide_cards()
-            if not self._preview_collapsed:
-                self._toggle_first_slide_preview()
+            self._set_first_slide_preview_collapsed(True)
             return
-        self._refresh_first_slide_cards()
 
     def set_default_output_dir(self, folder: Path | None) -> None:
         if folder is not None and folder.is_dir():
@@ -1129,20 +1138,10 @@ class PowerPointMergeTab(ctk.CTkFrame):
             border_color=theme.BORDER_LIGHT,
             corner_radius=6,
         )
-        row.grid_columnconfigure(2, weight=1)
-
-        drag_lbl = ctk.CTkLabel(
-            row,
-            text="⋮⋮",
-            font=(theme.FONT_UI, 13, "bold"),
-            text_color=theme.TEXT_MUTED,
-            width=22,
-            cursor="hand2",
-        )
-        drag_lbl.grid(row=0, column=0, padx=(8, 2), pady=4)
+        row.grid_columnconfigure(1, weight=1)
 
         num_lbl = ctk.CTkLabel(row, text="", font=(theme.FONT_UI, 12, "bold"), width=30, cursor="hand2")
-        num_lbl.grid(row=0, column=1, padx=(2, 8), pady=4)
+        num_lbl.grid(row=0, column=0, padx=(10, 8), pady=4)
 
         name_lbl = ctk.CTkLabel(
             row,
@@ -1152,7 +1151,7 @@ class PowerPointMergeTab(ctk.CTkFrame):
             anchor="w",
             cursor="hand2",
         )
-        name_lbl.grid(row=0, column=2, sticky="ew", pady=4)
+        name_lbl.grid(row=0, column=1, sticky="ew", pady=4)
 
         dir_lbl = ctk.CTkLabel(
             row,
@@ -1162,10 +1161,10 @@ class PowerPointMergeTab(ctk.CTkFrame):
             anchor="e",
             cursor="hand2",
         )
-        dir_lbl.grid(row=0, column=3, padx=(10, 10), pady=4)
+        dir_lbl.grid(row=0, column=2, padx=(10, 10), pady=4)
 
         action_box = ctk.CTkFrame(row, fg_color="transparent")
-        action_box.grid(row=0, column=4, padx=(0, 8), pady=3, sticky="e")
+        action_box.grid(row=0, column=3, padx=(0, 8), pady=3, sticky="e")
 
         icon_btn_cfg = {
             "width": 28,
@@ -1201,7 +1200,6 @@ class PowerPointMergeTab(ctk.CTkFrame):
 
         row_data: dict[str, object] = {
             "frame": row,
-            "drag": drag_lbl,
             "number": num_lbl,
             "name": name_lbl,
             "directory": dir_lbl,
@@ -1219,7 +1217,7 @@ class PowerPointMergeTab(ctk.CTkFrame):
         btn_down.configure(command=lambda item=row_data: self._move_row_widget(item, 1))
         btn_delete.configure(command=lambda item=row_data: self._remove_row_widget(item))
 
-        for widget in (row, drag_lbl, num_lbl, name_lbl, dir_lbl):
+        for widget in (row, num_lbl, name_lbl, dir_lbl):
             widget.bind("<Enter>", lambda _event, item=row_data: self._on_row_enter(item))
             widget.bind("<Leave>", lambda _event, item=row_data: self._on_row_leave(item))
             widget.bind("<ButtonPress-1>", lambda event, item=row_data: self._on_row_drag_start(item, event))
@@ -1267,32 +1265,26 @@ class PowerPointMergeTab(ctk.CTkFrame):
         if row_data["visual_state"] != visual_state:
             if visual_state == "dragging_source":
                 row.configure(fg_color=theme.BG_SUBTLE, border_color=theme.BORDER, border_width=1)
-                row_data["drag"].configure(text_color=theme.TEXT_MUTED)
                 row_data["number"].configure(text_color=theme.TEXT_MUTED)
                 row_data["name"].configure(text_color=theme.TEXT_MUTED, font=(theme.FONT_UI, 13))
             elif visual_state == "drop_target":
                 row.configure(fg_color=theme.BG_SELECTED, border_color=theme.ACCENT, border_width=2)
-                row_data["drag"].configure(text_color=theme.ACCENT)
                 row_data["number"].configure(text_color=theme.ACCENT)
                 row_data["name"].configure(text_color=theme.ACCENT, font=(theme.FONT_UI, 13, "bold"))
             elif visual_state == "swapped":
                 row.configure(fg_color=theme.SUCCESS_BG, border_color=theme.SUCCESS, border_width=2)
-                row_data["drag"].configure(text_color=theme.SUCCESS)
                 row_data["number"].configure(text_color=theme.SUCCESS)
                 row_data["name"].configure(text_color=theme.TEXT_PRIMARY, font=(theme.FONT_UI, 13, "bold"))
             elif visual_state == "selected":
                 row.configure(fg_color=theme.BG_ROW_SELECTED, border_color=theme.ACCENT, border_width=1)
-                row_data["drag"].configure(text_color=theme.ACCENT)
                 row_data["number"].configure(text_color=theme.ACCENT)
                 row_data["name"].configure(text_color=theme.TEXT_PRIMARY, font=(theme.FONT_UI, 13, "bold"))
             elif visual_state == "hover":
                 row.configure(fg_color=theme.BG_SUBTLE, border_color=theme.BORDER, border_width=1)
-                row_data["drag"].configure(text_color=theme.TEXT_SECONDARY)
                 row_data["number"].configure(text_color=theme.TEXT_SECONDARY)
                 row_data["name"].configure(text_color=theme.TEXT_PRIMARY, font=(theme.FONT_UI, 13))
             else:
                 row.configure(fg_color=theme.BG_SURFACE, border_color=theme.BORDER_LIGHT, border_width=1)
-                row_data["drag"].configure(text_color=theme.TEXT_MUTED)
                 row_data["number"].configure(text_color=theme.TEXT_MUTED)
                 row_data["name"].configure(text_color=theme.TEXT_PRIMARY, font=(theme.FONT_UI, 13))
             row_data["visual_state"] = visual_state
@@ -1419,7 +1411,7 @@ class PowerPointMergeTab(ctk.CTkFrame):
 
         ghost_lbl = tk.Label(
             inner,
-            text=f"⋮⋮  {index + 1:02d}   {path.name}",
+            text=f"{index + 1:02d}   {path.name}",
             bg=theme.BG_SURFACE,
             fg=theme.TEXT_PRIMARY,
             font=(theme.FONT_UI, 11, "bold"),
@@ -1845,7 +1837,6 @@ class PowerPointMergeTab(ctk.CTkFrame):
 
         for idx, row in enumerate(self._file_row_widgets):
             row["visual_state"] = None
-            row["drag"].configure(text_color=theme.TEXT_MUTED)
             row["number"].configure(text_color=theme.ACCENT)
             row["name"].configure(text_color=theme.TEXT_PRIMARY)
             row["directory"].configure(text_color=theme.TEXT_MUTED)

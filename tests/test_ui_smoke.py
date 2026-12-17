@@ -182,14 +182,28 @@ def test_chord_tab_two_column_preview_splits_by_line_and_supports_custom_font_in
 
         left_text = tab.preview_col_left.get("1.0", "end-1c")
         right_text = tab.preview_col_right.get("1.0", "end-1c")
-        assert "[Verse 1]" in left_text
-        assert "[Bridge]" in right_text
+        assert "Verse 1" in left_text
+        assert "[Verse 1]" not in left_text
+        assert "Bridge" in right_text
+        assert "[Bridge]" not in right_text
 
-        # Shift split point by 1 line left and verify label updates to "Dòng X/6"
+        # Non-structure [...] like [x2] is removed just like chords, while [Chorus] keeps inner text
+        tab.txt_input.insert("end", "\nHát lên [x2]")
+        tab._on_field_changed()
+        combined_preview = (
+            tab.preview_col_left.get("1.0", "end-1c")
+            + "\n"
+            + tab.preview_col_right.get("1.0", "end-1c")
+        )
+        assert "[x2]" not in combined_preview
+        assert "x2" not in combined_preview
+        assert "Hát lên" in combined_preview
+
+        # Shift split point by 1 line left and verify label updates to "Dòng X/7"
         before_split = tab._last_effective_split
         tab._shift_column_split(-1)
         assert tab.songs[0].column_split_line == before_split - 1
-        assert f"Dòng {before_split - 1}/6" == tab.btn_split_auto.cget("text")
+        assert f"Dòng {before_split - 1}/7" == tab.btn_split_auto.cget("text")
 
         # Reset back to auto
         tab._reset_column_split()
@@ -210,11 +224,12 @@ def test_chord_tab_two_column_preview_splits_by_line_and_supports_custom_font_in
         tab._on_font_name_changed("Tahoma")
         assert tab._get_font_name() == "Tahoma"
 
-        # Verify concise non-clipped header/checkbox labels and Vietnamese PermissionError helper
+        # Verify concise non-clipped header, removed bracket checkbox, concise fit badge, and Vietnamese PermissionError helper
         from ui import theme
 
         assert tab._lbl_right_hdr.cget("text") == "Xem trước (Word)"
-        assert tab.chk_strip_brackets.cget("text") == "Bỏ ngoặc [ ]"
+        assert not hasattr(tab, "chk_strip_brackets")
+        assert "(" not in tab.lbl_fit.cget("text")
         friendly = theme.format_file_save_error(
             PermissionError(13, "Permission denied"), Path("Loi_bai_hat_sach.docx"), "Microsoft Word"
         )
@@ -240,6 +255,7 @@ def test_ppt_file_rows_support_inline_move_delete_drag_and_clear_all(tmp_path: P
 
         assert hasattr(tab, "btn_clear")
         assert len(tab._file_row_widgets) == 3
+        assert "drag" not in tab._file_row_widgets[0]
         assert tab._file_row_widgets[0]["btn_up"].cget("state") == "disabled"
         assert tab._file_row_widgets[2]["btn_down"].cget("state") == "disabled"
 
@@ -263,11 +279,13 @@ def test_ppt_file_rows_support_inline_move_delete_drag_and_clear_all(tmp_path: P
         assert tab.file_paths == [f2, f1, f3]
         assert tab._swap_flash_indices == {0, 2}
 
-        # Deleting the file selected as background immediately clears _selected_background_source
+        # Deleting the file selected as background clears _selected_background_source and re-expands preview
         tab._selected_background_source = f1
+        tab._set_first_slide_preview_collapsed(True)
         tab._remove_row_widget(tab._file_row_widgets[1])
         assert tab.file_paths == [f2, f3]
         assert tab._selected_background_source is None
+        assert tab._preview_collapsed is False
 
         # Collapse / expand first-slide preview to enlarge file list
         tab._toggle_first_slide_preview()
@@ -608,16 +626,26 @@ def test_full_widget_tree_theme_audit_and_autohide_scrollbars_and_clear_external
             assert app.chord_tab.lbl_word_status.cget("text_color") == theme.THEMES[expected_id]["DANGER"]
             # Caret color matches current text color
             assert app.chord_tab.txt_input._textbox.cget("insertbackground") == theme.THEMES[expected_id]["TEXT_PRIMARY"]
-            assert app.slide_tab.txt_input._textbox.cget("insertbackground") == theme.THEMES[expected_id]["TEXT_PRIMARY"]
+            assert not hasattr(app.slide_tab, "txt_input")
+            assert not hasattr(app.slide_tab, "seg_left_mode")
             assert app.slide_tab.txt_script._textbox.cget("insertbackground") == theme.THEMES[expected_id]["TEXT_PRIMARY"]
 
-        # Verify "Bỏ nền ngoài" completely removes external background card & hides button
+        # Verify "Bỏ nền ngoài" removes external background card, hides button, and auto-expands preview strip
+        app.ppt_tab._set_first_slide_preview_collapsed(True)
         app.ppt_tab._clear_external_background()
         app.update_idletasks()
         assert app.ppt_tab._external_background_source is None
         assert app.ppt_tab._selected_background_source is None
+        assert app.ppt_tab._preview_collapsed is False
         assert app.ppt_tab.btn_clear_external_bg.winfo_manager() == ""
         assert len(app.ppt_tab._first_slide_cards) == 1
+
+        # Verify "Bỏ mẫu ngoài" on Tab 2 clears template and auto-expands template strip
+        app.slide_tab._set_template_strip_collapsed(True)
+        app.slide_tab._clear_custom_template()
+        app.update_idletasks()
+        assert app.slide_tab._selected_template_source is None
+        assert app.slide_tab._tpl_collapsed is False
 
         dlg.destroy()
     finally:
@@ -672,8 +700,8 @@ def test_three_tab_order_and_slide_tab_import_picker_and_export(tmp_path: Path, 
         picker._confirm()
         app.update_idletasks()
 
-        # Importing opens 'Chỉnh Slide' with pre-split script and 16:9 visual stage preview
-        assert app.slide_tab._left_mode == "Chỉnh Slide"
+        # Importing populates the single Chỉnh Slide editor and 16:9 visual stage preview
+        assert not hasattr(app.slide_tab, "txt_input")
         assert len(app.slide_tab.songs) == 1
         assert app.slide_tab.entry_output_name.get() == "Ngợi Khen Cha"
         assert len(app.slide_tab._current_slides) == 2  # Slide 1 Title + Slide 2 Lyrics
@@ -687,6 +715,15 @@ def test_three_tab_order_and_slide_tab_import_picker_and_export(tmp_path: Path, 
         app.slide_tab._update_slide_preview()
         assert len(app.slide_tab._current_slides) == 3  # Slide 1 Title + 2 custom lyric slides
         assert len(app.slide_tab._slide_chips) == 3
+
+        # Toggling 'Ẩn [Verse]/[Chorus]' after manual edits must NEVER revert or erase manual edits
+        app.slide_tab.var_hide_structure.set(False)
+        app.slide_tab._on_hide_structure_changed()
+        assert app.slide_tab.txt_script.get("1.0", "end-1c") == "Ngợi khen Cha nhân từ\n\nNgợi khen danh Ngài"
+        assert len(app.slide_tab._current_slides) == 3
+        app.slide_tab.var_hide_structure.set(True)
+        app.slide_tab._on_hide_structure_changed()
+        assert app.slide_tab.txt_script.get("1.0", "end-1c") == "Ngợi khen Cha nhân từ\n\nNgợi khen danh Ngài"
 
         # Navigate 16:9 preview slides with ◀ / ▶ and chip selection
         app.slide_tab._select_preview_slide(0)
@@ -815,6 +852,21 @@ def test_slide_tab_keeps_selected_template_after_changing_folder_and_real_com_ex
         tab._toggle_template_selection(target_card["frame"])
         assert tab._selected_template_source == mau_sang
         assert tab.opt_text_color.get() == "Đen"
+        # Template's own font and size are pinned at the top of dropdown lists so user can switch back anytime
+        assert tab.opt_font_name.get() == "Tahoma (Mẫu)"
+        assert tab.opt_font_name.cget("values")[0] == "Tahoma (Mẫu)"
+        assert tab.opt_font_size.get() == "34 (Mẫu)"
+        assert tab.opt_font_size.cget("values")[0] == "34 (Mẫu)"
+
+        # Switching to another font/size then back to template's "(Mẫu)" option restores exact template defaults
+        tab.opt_font_name.set("Arial")
+        tab.opt_font_size.set("44")
+        assert tab._collect_options().font_name_override == "Arial"
+        assert tab._collect_options().font_size_override == 44
+        tab.opt_font_name.set("Tahoma (Mẫu)")
+        tab.opt_font_size.set("34 (Mẫu)")
+        assert tab._collect_options().font_name_override is None
+        assert tab._collect_options().font_size_override is None
 
         # Changing output_dir to dir_b is completely decoupled from template_dir & selected template
         tab.output_dir = dir_b

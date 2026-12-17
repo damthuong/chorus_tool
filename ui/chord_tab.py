@@ -251,26 +251,10 @@ class ChordWordTab(ctk.CTkFrame):
             command=self._on_font_name_changed,
         )
         self.opt_font_name.set("Times New Roman")
-        self.opt_font_name.pack(side="left", padx=(0, 10))
+        self.opt_font_name.pack(side="left")
         self.opt_font_name.bind("<KeyRelease>", lambda _e: self._on_font_name_typed())
         self.opt_font_name.bind("<Return>", lambda _e: self._on_font_name_changed(self.opt_font_name.get()))
         self.opt_font_name.bind("<FocusOut>", lambda _e: self._on_font_name_changed(self.opt_font_name.get()))
-
-        self.var_strip_brackets = ctk.BooleanVar(value=False)
-        self.chk_strip_brackets = ctk.CTkCheckBox(
-            right_opts,
-            text="Bỏ ngoặc [ ]",
-            variable=self.var_strip_brackets,
-            font=(theme.FONT_UI, 12),
-            text_color=theme.TEXT_PRIMARY,
-            fg_color=theme.ACCENT,
-            hover_color=theme.ACCENT_HOVER,
-            border_color=theme.BORDER,
-            checkbox_width=18,
-            checkbox_height=18,
-            command=self._update_preview,
-        )
-        self.chk_strip_brackets.pack(side="left")
 
     def _build_editor_preview_split(self) -> None:
         split = ctk.CTkFrame(self, fg_color="transparent")
@@ -370,7 +354,8 @@ class ChordWordTab(ctk.CTkFrame):
 
         right_hdr = ctk.CTkFrame(right, fg_color="transparent")
         right_hdr.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 6))
-        right_hdr.grid_columnconfigure(0, weight=1)
+        right_hdr.grid_columnconfigure(0, weight=0)
+        right_hdr.grid_columnconfigure(1, weight=1)
 
         self._lbl_right_hdr = ctk.CTkLabel(
             right_hdr,
@@ -388,29 +373,29 @@ class ChordWordTab(ctk.CTkFrame):
         self.btn_split_prev = ctk.CTkButton(
             self.col_split_controls,
             text="◀",
-            width=26,
+            width=24,
             command=lambda: self._shift_column_split(-1),
             **mini_btn,
         )
-        self.btn_split_prev.pack(side="left", padx=(0, 3))
+        self.btn_split_prev.pack(side="left", padx=(0, 2))
 
         self.btn_split_auto = ctk.CTkButton(
             self.col_split_controls,
             text="Tự động",
-            width=74,
+            width=68,
             command=self._reset_column_split,
             **mini_btn,
         )
-        self.btn_split_auto.pack(side="left", padx=(0, 3))
+        self.btn_split_auto.pack(side="left", padx=(0, 2))
 
         self.btn_split_next = ctk.CTkButton(
             self.col_split_controls,
             text="▶",
-            width=26,
+            width=24,
             command=lambda: self._shift_column_split(1),
             **mini_btn,
         )
-        self.btn_split_next.pack(side="left", padx=(0, 8))
+        self.btn_split_next.pack(side="left", padx=(0, 6))
 
         self.lbl_fit = ctk.CTkLabel(
             right_hdr_controls,
@@ -1102,8 +1087,8 @@ class ChordWordTab(ctk.CTkFrame):
         parsed = parse_song_lyrics(
             draft.raw_text,
             song_title=draft.title,
-            smart_chord_only=True,
-            strip_structure_brackets=self.var_strip_brackets.get(),
+            smart_chord_only=False,
+            strip_structure_brackets=True,
         )
 
         if draft.columns >= 2:
@@ -1169,23 +1154,14 @@ class ChordWordTab(ctk.CTkFrame):
         if est_lines == 0:
             fit_state = ("Chưa có nội dung", theme.TEXT_SECONDARY, theme.BG_SUBTLE)
         elif overflows:
-            if draft.columns >= 2:
-                hint = (
-                    "chỉnh chia cột / giảm cỡ chữ"
-                    if est_lines <= max_cap
-                    else "gợi ý giảm cỡ chữ"
-                )
-            else:
-                hint = "gợi ý giảm cỡ chữ / 2 cột"
             fit_state = (
-                f"~{est_lines}/{max_cap} dòng · Dễ tràn 1 trang ({hint})",
+                f"~{est_lines}/{max_cap} dòng · Dễ tràn 1 trang",
                 theme.WARNING,
                 theme.WARNING_BG,
             )
         else:
-            col_txt = "2 cột" if draft.columns == 2 else "1 cột"
             fit_state = (
-                f"~{est_lines}/{max_cap} dòng ({col_txt}, {draft.lyric_font_size}pt) · Vừa 1 trang",
+                f"~{est_lines}/{max_cap} dòng · Vừa 1 trang",
                 theme.SUCCESS,
                 theme.SUCCESS_BG,
             )
@@ -1254,7 +1230,6 @@ class ChordWordTab(ctk.CTkFrame):
             if not overwrite:
                 return
 
-        strip_brackets = self.var_strip_brackets.get()
         song_inputs = [
             SongInput(
                 title=s.title,
@@ -1262,8 +1237,8 @@ class ChordWordTab(ctk.CTkFrame):
                 lyric_font_size=s.lyric_font_size,
                 title_font_size=s.title_font_size,
                 columns=s.columns,
-                smart_chord_only=True,
-                strip_structure_brackets=strip_brackets,
+                smart_chord_only=False,
+                strip_structure_brackets=True,
                 column_split_line=s.column_split_line,
             )
             for s in non_empty
@@ -1375,12 +1350,6 @@ class ChordWordTab(ctk.CTkFrame):
             )
             if hasattr(combo, "_entry"):
                 combo._entry.configure(insertbackground=theme.TEXT_PRIMARY)
-        self.chk_strip_brackets.configure(
-            text_color=theme.TEXT_PRIMARY,
-            fg_color=theme.ACCENT,
-            hover_color=theme.ACCENT_HOVER,
-            border_color=theme.BORDER,
-        )
 
         self._preview_wrap.configure(fg_color=theme.BG_PREVIEW, border_color=theme.BORDER_LIGHT)
         self.preview_two_col_frame.configure(fg_color=theme.BG_PREVIEW)

@@ -48,12 +48,30 @@ _LINES_MODE_LABELS = {
 }
 _LINES_MODE_TO_LABEL = {v: k for k, v in _LINES_MODE_LABELS.items()}
 
+_BASE_FONT_OPTIONS: list[str] = [
+    "Segoe UI",
+    "Arial",
+    "Calibri",
+    "Times New Roman",
+    "Tahoma",
+    "Georgia",
+]
+_BASE_FONT_SIZE_OPTIONS: list[str] = ["28", "32", "36", "40", "44", "48", "54"]
+_TEMPLATE_OPTION_SUFFIX = " (Mẫu)"
+
 _BASE_TEXT_COLOR_OPTIONS: dict[str, str] = {
     "Trắng": "#FFFFFF",
     "Đen": "#000000",
     "Vàng nhạt": "#FEF08A",
     "Xanh đậm": "#1E3A8A",
 }
+
+
+def _strip_template_option_suffix(value: str) -> str:
+    text = str(value or "").strip()
+    if text.endswith(_TEMPLATE_OPTION_SUFFIX):
+        return text[: -len(_TEMPLATE_OPTION_SUFFIX)].strip()
+    return text
 
 
 def _short_filename(name: str, max_len: int = 34) -> str:
@@ -316,7 +334,6 @@ class SongSlideTab(ctk.CTkFrame):
         self._cached_tpl_style: TemplatePreviewStyle = TemplatePreviewStyle()
         self._applied_tpl_style: TemplatePreviewStyle = TemplatePreviewStyle()
         self._color_options_map: dict[str, str] = dict(_BASE_TEXT_COLOR_OPTIONS)
-        self._left_mode: str = "Lời gốc"
 
         # Template discovery & preview state (auto-populated from output_dir + optional custom file)
         self._dir_templates: list[Path] = []
@@ -343,6 +360,7 @@ class SongSlideTab(ctk.CTkFrame):
         self._build_bottom_bar()
 
         self._load_song_into_fields(0)
+        self._sync_left_hint_visibility()
         self._refresh_song_pills()
         self._update_slide_preview()
         self._scan_template_dir(trigger_render=not bool(os.environ.get("PYTEST_CURRENT_TEST")))
@@ -490,7 +508,7 @@ class SongSlideTab(ctk.CTkFrame):
             dropdown_hover_color=theme.BG_HOVER,
             dropdown_text_color=theme.TEXT_PRIMARY,
             corner_radius=6,
-            command=lambda _v: self._on_auto_split_option_changed(),
+            command=lambda _v: self._on_lines_mode_changed(),
         )
         self.opt_lines_mode.set("2–3 dòng")
         self.opt_lines_mode.pack(side="left", padx=(0, 12))
@@ -523,11 +541,11 @@ class SongSlideTab(ctk.CTkFrame):
             border_color=theme.BORDER,
             checkbox_width=18,
             checkbox_height=18,
-            command=self._on_auto_split_option_changed,
+            command=self._on_hide_structure_changed,
         )
         self.chk_hide_structure.pack(side="left")
 
-        # Row 1: Optional typography overrides (all default to 'Theo mẫu')
+        # Row 1: Typography controls (template's own font/size added at top when a template is selected)
         row1 = ctk.CTkFrame(cfg, fg_color="transparent")
         row1.grid(row=1, column=0, sticky="ew", padx=14, pady=(2, 8))
 
@@ -544,8 +562,8 @@ class SongSlideTab(ctk.CTkFrame):
 
         self.opt_font_name = ctk.CTkComboBox(
             row1,
-            values=["Segoe UI", "Arial", "Calibri", "Times New Roman", "Tahoma", "Georgia"],
-            width=146,
+            values=list(_BASE_FONT_OPTIONS),
+            width=164,
             height=28,
             font=(theme.FONT_UI, 12),
             fg_color=theme.BG_EDITOR,
@@ -570,8 +588,8 @@ class SongSlideTab(ctk.CTkFrame):
 
         self.opt_font_size = ctk.CTkComboBox(
             row1,
-            values=["28", "32", "36", "40", "44", "48", "54"],
-            width=82,
+            values=list(_BASE_FONT_SIZE_OPTIONS),
+            width=96,
             height=28,
             font=(theme.FONT_UI, 12),
             fg_color=theme.BG_EDITOR,
@@ -618,7 +636,7 @@ class SongSlideTab(ctk.CTkFrame):
         split.grid_columnconfigure(1, weight=1, uniform="slide_split")
         split.grid_rowconfigure(0, weight=1)
 
-        # Left card: Dual-mode editor ('Chỉnh Slide' with Enterx1/Enterx2 rule & 'Lời gốc' raw input)
+        # Left card: Single slide script editor (Enterx1 = newline in slide, Enterx2 = next slide)
         left = ctk.CTkFrame(
             split,
             fg_color=theme.BG_SURFACE,
@@ -629,28 +647,19 @@ class SongSlideTab(ctk.CTkFrame):
         self._left_card = left
         left.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
         left.grid_columnconfigure(0, weight=1)
-        left.grid_rowconfigure(2, weight=1)
+        left.grid_rowconfigure(1, weight=1)
 
         left_hdr = ctk.CTkFrame(left, fg_color="transparent")
-        left_hdr.grid(row=0, column=0, sticky="ew", padx=14, pady=(8, 4))
+        left_hdr.grid(row=0, column=0, sticky="ew", padx=14, pady=(8, 6))
         left_hdr.grid_columnconfigure(0, weight=1)
 
-        self.seg_left_mode = ctk.CTkSegmentedButton(
+        self._lbl_left_hdr = ctk.CTkLabel(
             left_hdr,
-            values=["Chỉnh Slide", "Lời gốc"],
-            font=(theme.FONT_UI, 11, "bold"),
-            fg_color=theme.BG_SUBTLE,
-            selected_color=theme.BG_SURFACE,
-            selected_hover_color=theme.BG_SURFACE,
-            unselected_color=theme.BG_SUBTLE,
-            unselected_hover_color=theme.BG_HOVER,
+            text="Chỉnh Slide",
+            font=(theme.FONT_UI, 12, "bold"),
             text_color=theme.TEXT_PRIMARY,
-            border_width=2,
-            height=26,
-            command=self._switch_left_mode,
         )
-        self.seg_left_mode.set("Lời gốc")
-        self.seg_left_mode.grid(row=0, column=0, sticky="w")
+        self._lbl_left_hdr.grid(row=0, column=0, sticky="w")
 
         left_btns = ctk.CTkFrame(left_hdr, fg_color="transparent")
         left_btns.grid(row=0, column=1, sticky="e")
@@ -672,33 +681,6 @@ class SongSlideTab(ctk.CTkFrame):
         self._btn_load_txt = ctk.CTkButton(left_btns, text="Mở .txt", width=58, command=self._load_txt_file, **mini_btn)
         self._btn_load_txt.pack(side="left")
 
-        self.lbl_left_hint = ctk.CTkLabel(
-            left,
-            text="Dán lời gốc (có hợp âm) để tự lọc & chia 2–3 dòng · Chuyển sang 'Chỉnh Slide' để tự chỉnh ngắt dòng.",
-            font=(theme.FONT_UI, 11),
-            text_color=theme.TEXT_MUTED,
-            anchor="w",
-        )
-        self.lbl_left_hint.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 4))
-
-        self.txt_input = ctk.CTkTextbox(
-            left,
-            font=(theme.FONT_UI, 13),
-            fg_color=theme.BG_EDITOR,
-            border_width=1,
-            border_color=theme.BORDER,
-            text_color=theme.TEXT_PRIMARY,
-            scrollbar_button_color=theme.BORDER,
-            scrollbar_button_hover_color=theme.TEXT_MUTED,
-            corner_radius=6,
-            wrap="word",
-            undo=True,
-            autoseparators=True,
-            maxundo=-1,
-        )
-        self.txt_input.bind("<KeyRelease>", lambda _e: self._on_lyric_typed())
-        self._bind_editor_shortcuts(self.txt_input, self._on_lyric_typed)
-
         self.txt_script = ctk.CTkTextbox(
             left,
             font=(theme.FONT_UI, 13),
@@ -716,11 +698,25 @@ class SongSlideTab(ctk.CTkFrame):
         )
         self.txt_script.bind("<KeyRelease>", lambda _e: self._on_script_typed())
         self.txt_script._textbox.bind("<ButtonRelease-1>", lambda _e: self._sync_preview_to_script_cursor())
+        self.txt_script._textbox.bind("<FocusIn>", lambda _e: self._sync_left_hint_visibility(focused=True))
+        self.txt_script._textbox.bind("<FocusOut>", lambda _e: self._sync_left_hint_visibility(focused=False))
         self._bind_editor_shortcuts(self.txt_script, self._on_script_typed)
+        self.txt_script.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 12))
 
-        self.txt_input.grid(row=2, column=0, sticky="nsew", padx=14, pady=(0, 12))
+        # Centered hint overlay inside the left editor, matching the right stage hint visually
+        self.lbl_left_hint = ctk.CTkLabel(
+            self.txt_script,
+            text="Enter 1 lần: xuống dòng trong cùng slide\nEnter 2 lần (dòng trống): sang slide khác",
+            font=(theme.FONT_UI, 12),
+            fg_color=theme.BG_EDITOR,
+            text_color=theme.TEXT_MUTED,
+            justify="center",
+            cursor="xterm",
+        )
+        self.lbl_left_hint.bind("<Button-1>", self._focus_script_from_hint)
+        self.lbl_left_hint.place(relx=0.5, rely=0.5, anchor="center")
 
-        # Right card: Visual 16:9 Live Slide Stage + navigation + slide chip strip
+        # Right card: Visual 16:9 Live Slide Stage (exact top & bottom alignment with left editor)
         right = ctk.CTkFrame(
             split,
             fg_color=theme.BG_SURFACE,
@@ -734,7 +730,7 @@ class SongSlideTab(ctk.CTkFrame):
         right.grid_rowconfigure(1, weight=1)
 
         right_hdr = ctk.CTkFrame(right, fg_color="transparent")
-        right_hdr.grid(row=0, column=0, sticky="ew", padx=14, pady=(8, 4))
+        right_hdr.grid(row=0, column=0, sticky="ew", padx=14, pady=(8, 6))
         right_hdr.grid_columnconfigure(0, weight=1)
 
         self._lbl_right_hdr = ctk.CTkLabel(
@@ -788,30 +784,28 @@ class SongSlideTab(ctk.CTkFrame):
             border_color=theme.BORDER_LIGHT,
             corner_radius=6,
         )
-        self._stage_frame.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 6))
+        self._stage_frame.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 12))
         self._stage_frame.grid_columnconfigure(0, weight=1)
         self._stage_frame.grid_rowconfigure(0, weight=1)
 
         self.lbl_slide_stage = ctk.CTkLabel(
             self._stage_frame,
-            text="Nhập lời bài hát hoặc bấm 'Lấy từ Tab Word' để xem trước slide 16:9...",
+            text="Nhập lời bài hát hoặc bấm 'Lấy từ Tab Word'\nđể xem trước slide 16:9...",
             font=(theme.FONT_UI, 12),
             text_color=theme.TEXT_MUTED,
-            wraplength=360,
             justify="center",
         )
         self.lbl_slide_stage.grid(row=0, column=0, padx=10, pady=10)
         self._stage_frame.bind("<Configure>", self._on_stage_configure)
 
         self.slide_chips_scroll = ctk.CTkScrollableFrame(
-            right,
+            self._stage_frame,
             orientation="horizontal",
             height=30,
-            fg_color=theme.BG_SURFACE,
+            fg_color=theme.BG_PREVIEW,
             scrollbar_button_color=theme.BORDER,
             scrollbar_button_hover_color=theme.TEXT_MUTED,
         )
-        self.slide_chips_scroll.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 8))
         theme.install_autohide_scrollable_frame_scrollbar(self.slide_chips_scroll, orientation="horizontal")
 
     def _build_template_panel(self) -> None:
@@ -1120,34 +1114,26 @@ class SongSlideTab(ctk.CTkFrame):
         tb.bind("<Control-v>", lambda _e: self._paste_into_textbox(textbox, on_change))
         tb.bind("<Control-V>", lambda _e: self._paste_into_textbox(textbox, on_change))
 
-    def _active_editor(self) -> tuple[ctk.CTkTextbox, Callable[[], None]]:
-        if self._left_mode == "Chỉnh Slide":
-            return self.txt_script, self._on_script_typed
-        return self.txt_input, self._on_lyric_typed
+    def _focus_script_from_hint(self, _event=None) -> None:
+        self.lbl_left_hint.place_forget()
+        self.txt_script._textbox.focus_set()
 
-    def _switch_left_mode(self, mode: str) -> None:
-        self._left_mode = mode
-        if self.seg_left_mode.get() != mode:
-            self.seg_left_mode.set(mode)
-        if mode == "Chỉnh Slide":
-            # Ensure script is populated from raw_text if user hasn't edited script yet
-            if self.songs:
-                draft = self.songs[self.active_index]
-                if not draft.slide_script.strip() and draft.raw_text.strip():
-                    self._generate_script_for_draft(draft, self._collect_options())
-                    self._set_textbox_content(self.txt_script, draft.slide_script, reset_undo=True)
-            self.txt_input.grid_forget()
-            self.txt_script.grid(row=2, column=0, sticky="nsew", padx=14, pady=(0, 12))
-            self.lbl_left_hint.configure(
-                text="Enter 1 lần: xuống dòng trong cùng slide · Enter 2 lần (dòng trống): sang slide khác."
-            )
+    def _sync_left_hint_visibility(self, *, focused: bool | None = None) -> None:
+        if not hasattr(self, "lbl_left_hint"):
+            return
+        has_text = bool(self.txt_script.get("1.0", "end-1c").strip())
+        if focused is None:
+            try:
+                focused = self.focus_get() is self.txt_script._textbox
+            except Exception:
+                focused = False
+        if has_text or focused:
+            self.lbl_left_hint.place_forget()
         else:
-            self.txt_script.grid_forget()
-            self.txt_input.grid(row=2, column=0, sticky="nsew", padx=14, pady=(0, 12))
-            self.lbl_left_hint.configure(
-                text="Dán lời gốc (có hợp âm) để tự lọc & chia 2–3 dòng · Chuyển sang 'Chỉnh Slide' để tự chỉnh ngắt dòng."
-            )
-        self._update_slide_preview()
+            self.lbl_left_hint.place(relx=0.5, rely=0.5, anchor="center")
+
+    def _active_editor(self) -> tuple[ctk.CTkTextbox, Callable[[], None]]:
+        return self.txt_script, self._on_script_typed
 
     @staticmethod
     def _set_textbox_content(textbox: ctk.CTkTextbox, content: str, *, reset_undo: bool = False) -> None:
@@ -1169,29 +1155,47 @@ class SongSlideTab(ctk.CTkFrame):
         draft.slide_script = format_slides_to_script(auto_slides)
         draft.script_manually_edited = False
 
-    def _resplit_script_from_raw(self) -> None:
+    def _on_hide_structure_changed(self) -> None:
+        """Toggle hiding [Verse]/[Chorus] without ever discarding manual slide edits."""
         if not self.songs:
             return
         self._save_current_song_fields()
         draft = self.songs[self.active_index]
-        source_text = draft.raw_text if draft.raw_text.strip() else draft.slide_script
-        if not source_text.strip():
-            return
-        if not draft.raw_text.strip():
-            draft.raw_text = source_text
-            self._set_textbox_content(self.txt_input, draft.raw_text, reset_undo=True)
-        self._generate_script_for_draft(draft, self._collect_options())
-        self._set_textbox_content(self.txt_script, draft.slide_script, reset_undo=False)
-        self._switch_left_mode("Chỉnh Slide")
-
-    def _on_auto_split_option_changed(self) -> None:
-        if not self.songs:
-            return
-        self._save_current_song_fields()
-        draft = self.songs[self.active_index]
-        if draft.raw_text.strip():
+        if not draft.script_manually_edited and draft.raw_text.strip():
             self._generate_script_for_draft(draft, self._collect_options())
             self._set_textbox_content(self.txt_script, draft.slide_script, reset_undo=False)
+        self._update_slide_preview()
+
+    def _on_lines_mode_changed(self) -> None:
+        """Re-split slides when lines/slide mode changes; preserve manual edits by splitting current script."""
+        if not self.songs:
+            return
+        self._save_current_song_fields()
+        draft = self.songs[self.active_index]
+        opts = self._collect_options()
+        if not draft.script_manually_edited and draft.raw_text.strip():
+            self._generate_script_for_draft(draft, opts)
+            self._set_textbox_content(self.txt_script, draft.slide_script, reset_undo=False)
+        elif draft.slide_script.strip():
+            resplit_slides = build_song_slides(
+                draft.slide_script,
+                song_title=draft.title,
+                lines_mode=opts.lines_mode,
+                include_title_slide=False,
+                hide_structure_labels=opts.hide_structure_labels,
+            )
+            new_script = format_slides_to_script(resplit_slides)
+            if new_script != draft.slide_script:
+                tb = self.txt_script._textbox
+                tb.configure(autoseparators=False)
+                try:
+                    tb.edit_separator()
+                    tb.delete("1.0", "end")
+                    tb.insert("1.0", new_script)
+                    tb.edit_separator()
+                finally:
+                    tb.configure(autoseparators=True)
+                draft.slide_script = new_script
         self._update_slide_preview()
 
     def _save_current_song_fields(self) -> None:
@@ -1199,7 +1203,6 @@ class SongSlideTab(ctk.CTkFrame):
             return
         draft = self.songs[self.active_index]
         draft.title = self.entry_title.get()
-        draft.raw_text = self.txt_input.get("1.0", "end-1c")
         draft.slide_script = self.txt_script.get("1.0", "end-1c")
         draft.output_filename = self.entry_output_name.get()
 
@@ -1219,7 +1222,6 @@ class SongSlideTab(ctk.CTkFrame):
             if draft.title:
                 self.entry_title.insert(0, draft.title)
 
-            self._set_textbox_content(self.txt_input, draft.raw_text, reset_undo=True)
             self._set_textbox_content(self.txt_script, draft.slide_script, reset_undo=True)
 
             self.entry_output_name.delete(0, "end")
@@ -1232,6 +1234,7 @@ class SongSlideTab(ctk.CTkFrame):
         finally:
             self._loading_song = False
 
+        self._sync_left_hint_visibility()
         self._refresh_song_pills()
         self._update_slide_preview()
 
@@ -1356,7 +1359,6 @@ class SongSlideTab(ctk.CTkFrame):
             self.songs.extend(new_drafts)
 
         self._load_song_into_fields(target_idx)
-        self._switch_left_mode("Chỉnh Slide")
         self._set_status(f"Đã lấy {len(new_drafts)} bài từ Tab Lời Nhạc (Word).", "success")
 
     # ── Editing & Undo/Redo ───────────────────────────────────────────────────
@@ -1384,27 +1386,19 @@ class SongSlideTab(ctk.CTkFrame):
         auto_name = format_song_filename(draft.title, fallback="") if draft.title.strip() else ""
         draft.custom_filename_edited = bool(current_name.strip()) and current_name != auto_name
 
-    def _on_lyric_typed(self) -> None:
-        if self._loading_song or not self.songs:
-            return
-        draft = self.songs[self.active_index]
-        draft.raw_text = self.txt_input.get("1.0", "end-1c")
-        self._generate_script_for_draft(draft, self._collect_options())
-        self._set_textbox_content(self.txt_script, draft.slide_script, reset_undo=False)
-        self._schedule_preview_update()
-
     def _on_script_typed(self) -> None:
         if self._loading_song or not self.songs:
             return
         draft = self.songs[self.active_index]
         draft.slide_script = self.txt_script.get("1.0", "end-1c")
         draft.script_manually_edited = True
+        self._sync_left_hint_visibility()
         self._sync_preview_to_script_cursor(update_now=False)
         self._schedule_preview_update()
 
     def _sync_preview_to_script_cursor(self, *, update_now: bool = True) -> None:
         """Jump the 16:9 slide preview to match whichever block the cursor is inside."""
-        if self._left_mode != "Chỉnh Slide" or not self.songs:
+        if not self.songs:
             return
         try:
             before = self.txt_script._textbox.get("1.0", "insert")
@@ -1530,15 +1524,30 @@ class SongSlideTab(ctk.CTkFrame):
     # ── Options & Live Slide Breakdown Preview ────────────────────────────────
 
     def _sync_typography_controls_from_template(self) -> None:
-        """Populate Font, Font Size, and Color controls with the exact values from the selected template."""
+        """Populate Font, Font Size, and Color controls, pinning the template's own font/size to the dropdowns."""
         tpl_style = self._resolve_preview_template_style()
         self._applied_tpl_style = tpl_style
+        has_template = self._selected_template_source is not None
 
-        font_val = tpl_style.lyric_font or "Segoe UI"
-        self.opt_font_name.set(font_val)
+        font_val = (tpl_style.lyric_font or "Segoe UI").strip()
+        if has_template:
+            tpl_font_entry = f"{font_val}{_TEMPLATE_OPTION_SUFFIX}"
+            font_values = [tpl_font_entry, *_BASE_FONT_OPTIONS]
+            self.opt_font_name.configure(values=font_values)
+            self.opt_font_name.set(tpl_font_entry)
+        else:
+            self.opt_font_name.configure(values=list(_BASE_FONT_OPTIONS))
+            self.opt_font_name.set(font_val)
 
         size_val = str(max(12, min(96, round(tpl_style.lyric_size))))
-        self.opt_font_size.set(size_val)
+        if has_template:
+            tpl_size_entry = f"{size_val}{_TEMPLATE_OPTION_SUFFIX}"
+            size_values = [tpl_size_entry, *_BASE_FONT_SIZE_OPTIONS]
+            self.opt_font_size.configure(values=size_values)
+            self.opt_font_size.set(tpl_size_entry)
+        else:
+            self.opt_font_size.configure(values=list(_BASE_FONT_SIZE_OPTIONS))
+            self.opt_font_size.set(size_val)
 
         color_hex = (tpl_style.lyric_color_hex or "#FFFFFF").upper()
         color_label = _color_hex_to_display_label(color_hex)
@@ -1553,14 +1562,14 @@ class SongSlideTab(ctk.CTkFrame):
         lines_mode = _LINES_MODE_LABELS.get(self.opt_lines_mode.get(), "balanced_2_3")
         tpl = self._applied_tpl_style
 
-        raw_font = self.opt_font_name.get().strip()
+        raw_font = _strip_template_option_suffix(self.opt_font_name.get())
         font_override = (
             raw_font
             if (raw_font and raw_font.lower() != (tpl.lyric_font or "").strip().lower())
             else None
         )
 
-        raw_size = self.opt_font_size.get().strip()
+        raw_size = _strip_template_option_suffix(self.opt_font_size.get())
         size_override: int | None = None
         if raw_size:
             try:
@@ -1593,6 +1602,7 @@ class SongSlideTab(ctk.CTkFrame):
                 draft.slide_script,
                 song_title=draft.title,
                 include_title_slide=opts.include_title_slide,
+                hide_structure_labels=opts.hide_structure_labels,
             )
         return build_song_slides(
             draft.raw_text,
@@ -1705,7 +1715,7 @@ class SongSlideTab(ctk.CTkFrame):
             prev_ref = self._stage_img_ref
             self.lbl_slide_stage.configure(image="")
             self.lbl_slide_stage.configure(
-                text="Nhập lời bài hát hoặc bấm 'Lấy từ Tab Word' để xem trước slide 16:9...",
+                text="Nhập lời bài hát hoặc bấm 'Lấy từ Tab Word'\nđể xem trước slide 16:9...",
                 text_color=theme.TEXT_MUTED,
             )
             self._stage_img_ref = None
@@ -1717,6 +1727,7 @@ class SongSlideTab(ctk.CTkFrame):
             )
             self._set_btn_state("prev_slide", self.btn_prev_slide, "disabled")
             self._set_btn_state("next_slide", self.btn_next_slide, "disabled")
+            self.slide_chips_scroll.grid_forget()
             while self._slide_chips:
                 self._slide_chips.pop().destroy()
                 self._slide_chip_states.pop()
@@ -1748,7 +1759,8 @@ class SongSlideTab(ctk.CTkFrame):
             options=opts,
         )
         avail_w, avail_h = getattr(self, "_stage_avail_size", (self._stage_size[0], self._stage_size[1]))
-        disp_w, disp_h = self._compute_stage_display_size(avail_w, avail_h, aspect)
+        chip_reserve = 40 if len(slides) >= 2 else 0
+        disp_w, disp_h = self._compute_stage_display_size(avail_w, max(120, avail_h - chip_reserve), aspect)
         self._stage_size = (disp_w, disp_h)
         new_ctk_img = ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=(disp_w, disp_h))
         prev_ref = self._stage_img_ref
@@ -1770,6 +1782,10 @@ class SongSlideTab(ctk.CTkFrame):
 
     def _refresh_slide_chips(self) -> None:
         slides = self._current_slides
+        if len(slides) < 2:
+            self.slide_chips_scroll.grid_forget()
+        elif self.slide_chips_scroll.winfo_manager() != "grid":
+            self.slide_chips_scroll.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 6))
         while len(self._slide_chips) > len(slides):
             self._slide_chips.pop().destroy()
             self._slide_chip_states.pop()
@@ -1844,6 +1860,7 @@ class SongSlideTab(ctk.CTkFrame):
             self._set_tpl_status("Chưa chọn mẫu (nền tối mặc định)", "neutral")
             self._sync_typography_controls_from_template()
             self._update_slide_preview()
+            self._set_template_strip_collapsed(False)
         self._refresh_template_cards()
         if trigger_render and self._dir_templates:
             self._trigger_template_previews(list(self._dir_templates))
@@ -1907,6 +1924,13 @@ class SongSlideTab(ctk.CTkFrame):
         self._sync_custom_tpl_button()
         self._refresh_template_cards()
         self._update_slide_preview()
+        if self._selected_template_source is None:
+            self._set_template_strip_collapsed(False)
+
+    def _set_template_strip_collapsed(self, collapsed: bool) -> None:
+        if self._tpl_collapsed == collapsed:
+            return
+        self._toggle_template_strip()
 
     def _toggle_template_strip(self) -> None:
         self._tpl_collapsed = not self._tpl_collapsed
@@ -2079,6 +2103,7 @@ class SongSlideTab(ctk.CTkFrame):
             self._sync_typography_controls_from_template()
             self._refresh_template_cards()
             self._update_slide_preview()
+            self._set_template_strip_collapsed(False)
         else:
             self._selected_template_source = source
             kind_lbl = "Ảnh nền" if source.suffix.lower() in IMAGE_TEMPLATE_EXTS else "Mẫu"
@@ -2086,8 +2111,7 @@ class SongSlideTab(ctk.CTkFrame):
             self._sync_typography_controls_from_template()
             self._refresh_template_cards()
             self._update_slide_preview()
-            if not self._tpl_collapsed:
-                self._toggle_template_strip()
+            self._set_template_strip_collapsed(True)
 
     # ── Export PowerPoint(s) & Destination Preview ────────────────────────────
 
@@ -2341,14 +2365,14 @@ class SongSlideTab(ctk.CTkFrame):
 
         for lbl in (
             self._lbl_title,
+            self._lbl_left_hdr,
             self._lbl_right_hdr,
             self._lbl_tpl_title,
             self._lbl_output_name,
         ):
             lbl.configure(text_color=theme.TEXT_PRIMARY)
 
-        self.lbl_left_hint.configure(text_color=theme.TEXT_MUTED)
-        theme.sync_segmented_button_theme(self.seg_left_mode)
+        self.lbl_left_hint.configure(fg_color=theme.BG_EDITOR, text_color=theme.TEXT_MUTED)
 
         for lbl in (
             self._lbl_lines_mode,
@@ -2373,19 +2397,18 @@ class SongSlideTab(ctk.CTkFrame):
             if hasattr(entry, "_entry"):
                 entry._entry.configure(insertbackground=theme.TEXT_PRIMARY)
 
-        for tb_widget in (self.txt_input, self.txt_script):
-            tb_widget.configure(
-                fg_color=theme.BG_EDITOR,
-                border_color=theme.BORDER,
-                text_color=theme.TEXT_PRIMARY,
-                scrollbar_button_color=theme.BORDER,
-                scrollbar_button_hover_color=theme.TEXT_MUTED,
-            )
-            tb_widget._textbox.configure(
-                bg=theme.BG_EDITOR,
-                fg=theme.TEXT_PRIMARY,
-                insertbackground=theme.TEXT_PRIMARY,
-            )
+        self.txt_script.configure(
+            fg_color=theme.BG_EDITOR,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT_PRIMARY,
+            scrollbar_button_color=theme.BORDER,
+            scrollbar_button_hover_color=theme.TEXT_MUTED,
+        )
+        self.txt_script._textbox.configure(
+            bg=theme.BG_EDITOR,
+            fg=theme.TEXT_PRIMARY,
+            insertbackground=theme.TEXT_PRIMARY,
+        )
 
         for opt in (self.opt_lines_mode, self.opt_text_color):
             opt.configure(
@@ -2424,7 +2447,7 @@ class SongSlideTab(ctk.CTkFrame):
         self._stage_frame.configure(fg_color=theme.BG_PREVIEW, border_color=theme.BORDER_LIGHT)
         self.lbl_slide_stage.configure(text_color=theme.TEXT_MUTED)
         theme.sync_scrollable_frame_theme(self.song_pills_scroll, fg_color=theme.BG_SURFACE)
-        theme.sync_scrollable_frame_theme(self.slide_chips_scroll, fg_color=theme.BG_SURFACE)
+        theme.sync_scrollable_frame_theme(self.slide_chips_scroll, fg_color=theme.BG_PREVIEW)
         theme.sync_scrollable_frame_theme(
             self.template_scroll, fg_color=theme.BG_APP, border_color=theme.BORDER_LIGHT
         )
@@ -2446,6 +2469,7 @@ class SongSlideTab(ctk.CTkFrame):
 
         self._song_pill_states = [None] * len(self._song_pills)
         self._slide_chip_states = [None] * len(self._slide_chips)
+        self._sync_left_hint_visibility()
         self._refresh_song_pills()
         self._update_slide_preview()
 
