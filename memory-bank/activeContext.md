@@ -141,6 +141,10 @@
   - `ui/chord_tab.py`: Đổi tiêu đề khung xem trước thành `Xem trước (Word)` (căn trái, không bị đẩy mất chữ khi bật 2 cột) và rút gọn checkbox `Bỏ ngoặc [ ] cấu trúc` → `Bỏ ngoặc [ ]`.
   - `ui/theme.py`, `ui/chord_tab.py`, `ui/slide_tab.py`, `ui/ppt_tab.py`: Thêm `format_file_save_error()` dịch lỗi `PermissionError` / file đang mở trong Word hoặc PowerPoint sang tiếng Việt rõ ràng kèm hướng dẫn đóng file hoặc đổi tên trên cả 3 tab.
   - Kiểm thử hồi quy: toàn bộ **53/53 test** (`tests/test_ui_smoke.py` 12/12 pass + toàn bộ test core/Word/PowerPoint pass).
+- **Hoàn thành sửa lỗi SSL tự cập nhật trên Windows & phát hành GitHub Release `v1.2.1` (2026-12-17):**
+  - `core/updater.py`: Thêm `_create_ssl_context()` & `_urlopen()` dùng chung cho cả kiểm tra phiên bản, tải ZIP và tải `.exe` — ưu tiên gói chứng chỉ chuẩn `certifi` và có fallback chỉ nạp kho `ROOT` của Windows (`VERIFY_X509_TRUSTED_FIRST`), khắc phục dứt điểm lỗi ngẫu nhiên `SSL: CERTIFICATE_VERIFY_FAILED (unable to get issuer certificate)` do OpenSSL 1.1.1 trên Windows nạp trùng bản ký chéo ở kho `CA`.
+  - `requirements.txt`, `build_exe.py`: Thêm `certifi>=2024.0.0` và `--collect-data certifi` để nhúng `certifi/cacert.pem` vào `ToolSlide.exe`.
+  - Kiểm thử: **54/54 pass** (`.\.venv\Scripts\pytest.exe -v`) + kiểm chứng 10/10 lần kết nối HTTPS thành công ở cả 2 nhánh (`certifi` và Windows `ROOT` fallback). Đã đóng gói `ToolSlide.exe` (`v1.2.1`) và đăng lên GitHub Release `v1.2.1`.
 - Người dùng có thể chạy thử ứng dụng ngay bằng lệnh:
   ```powershell
   .\.venv\Scripts\python.exe main.py

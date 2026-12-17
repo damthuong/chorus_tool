@@ -40,6 +40,8 @@ def main() -> None:
             "ToolSlide",
             "--collect-all",
             "customtkinter",
+            "--collect-data",
+            "certifi",
             "--add-data",
             "app_config.json;.",
             "main.py",

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -202,6 +203,52 @@ def _spawn_exe_replacer(pid: int, staged_exe: Path, target_exe: Path) -> None:
     )
 
 
+def _create_ssl_context() -> ssl.SSLContext:
+    """Build a reliable TLS client context resilient to Windows CA-store collisions.
+
+    On Windows with OpenSSL 1.1.1, Python's default context mixes the Windows
+    ``CA`` (intermediate) and ``ROOT`` stores into one ``X509_STORE``. Duplicate
+    subjects (e.g. a cross-signed ``USERTrust ECC Certification Authority`` in
+    ``CA`` alongside the self-signed root in ``ROOT``) can cause intermittent
+    ``unable to get issuer certificate`` failures against GitHub.
+    """
+    try:
+        import certifi
+
+        cafile = certifi.where()
+        if cafile and Path(cafile).is_file():
+            return ssl.create_default_context(cafile=cafile)
+    except Exception:
+        pass
+
+    if hasattr(ssl, "enum_certificates"):
+        try:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = True
+            ctx.verify_mode = ssl.CERT_REQUIRED
+            if hasattr(ssl, "VERIFY_X509_TRUSTED_FIRST"):
+                ctx.verify_flags |= ssl.VERIFY_X509_TRUSTED_FIRST
+            purpose_oid = ssl.Purpose.SERVER_AUTH.oid
+            der_certs = bytearray()
+            for cert_bytes, encoding, trust in ssl.enum_certificates("ROOT"):
+                if encoding != "x509_asn":
+                    continue
+                if trust is True or (isinstance(trust, (set, frozenset)) and purpose_oid in trust):
+                    der_certs.extend(cert_bytes)
+            if der_certs:
+                ctx.load_verify_locations(cadata=bytes(der_certs))
+                return ctx
+        except Exception:
+            pass
+
+    return ssl.create_default_context()
+
+
+def _urlopen(req: urllib.request.Request, *, timeout: float):
+    """Open an HTTPS/HTTP request using the project's hardened SSL context."""
+    return urllib.request.urlopen(req, timeout=timeout, context=_create_ssl_context())
+
+
 def _apply_frozen_exe_update(
     config: AppConfig,
     *,
@@ -238,7 +285,7 @@ def _apply_frozen_exe_update(
 
     try:
         req = urllib.request.Request(download_url, headers={"User-Agent": "ToolSlideUpdater/1.0"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _urlopen(req, timeout=timeout) as resp:
             with staged_exe.open("wb") as out_f:
                 shutil.copyfileobj(resp, out_f, length=65536)
 
@@ -307,7 +354,7 @@ def _fetch_remote_config_via_http(config: AppConfig, timeout: float = 8.0) -> di
     if not url:
         return None
     req = urllib.request.Request(url, headers={"User-Agent": "ToolSlideUpdater/1.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _urlopen(req, timeout=timeout) as resp:
         data = resp.read().decode("utf-8", errors="replace")
     parsed = json.loads(data)
     return parsed if isinstance(parsed, dict) else None
@@ -413,7 +460,7 @@ def _apply_update_from_zip(project_dir: Path, config: AppConfig, timeout: float 
     with tempfile.TemporaryDirectory(prefix="tool_slide_update_") as tmp_dir:
         tmp_path = Path(tmp_dir)
         zip_path = tmp_path / "latest.zip"
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _urlopen(req, timeout=timeout) as resp:
             zip_path.write_bytes(resp.read())
 
         extract_dir = tmp_path / "extracted"

@@ -107,7 +107,7 @@ def test_update_to_latest_falls_back_to_github_zip_without_git(tmp_path: Path, m
             return zip_bytes
 
     monkeypatch.setattr(updater.shutil, "which", lambda _name: None)
-    monkeypatch.setattr(updater.urllib.request, "urlopen", lambda _req, timeout=30.0: _FakeResp())
+    monkeypatch.setattr(updater.urllib.request, "urlopen", lambda _req, timeout=30.0, **_kw: _FakeResp())
 
     res = updater.update_to_latest(tmp_path)
     assert res.ok is True
@@ -149,7 +149,7 @@ def test_frozen_exe_prefers_meipass_config_and_self_replaces_with_unicode_path(t
             return b"<html>404</html>"
 
     bad_payload = io.BytesIO(b"<html>404</html>")
-    monkeypatch.setattr(updater.urllib.request, "urlopen", lambda _req, timeout=60.0: bad_payload)
+    monkeypatch.setattr(updater.urllib.request, "urlopen", lambda _req, timeout=60.0, **_kw: bad_payload)
     bad_res = updater._apply_frozen_exe_update(cfg, current_exe=fake_exe, min_exe_bytes=16)
     assert bad_res.ok is False
     assert bad_res.method == "frozen_exe"
@@ -158,7 +158,13 @@ def test_frozen_exe_prefers_meipass_config_and_self_replaces_with_unicode_path(t
     # Valid PE binary spawns UTF-16LE encoded PowerShell replacer with Unicode path intact
     spawned: list[tuple[int, Path, Path]] = []
     valid_pe = io.BytesIO(b"MZ" + b"\x90" * 128)
-    monkeypatch.setattr(updater.urllib.request, "urlopen", lambda _req, timeout=60.0: valid_pe)
+    captured_contexts: list[object] = []
+
+    def _fake_urlopen(_req, timeout=60.0, context=None):
+        captured_contexts.append(context)
+        return valid_pe
+
+    monkeypatch.setattr(updater.urllib.request, "urlopen", _fake_urlopen)
     monkeypatch.setattr(
         updater,
         "_spawn_exe_replacer",
@@ -173,7 +179,37 @@ def test_frozen_exe_prefers_meipass_config_and_self_replaces_with_unicode_path(t
     assert spawned[0][1] == app_dir / "ToolSlide.exe.new"
     assert spawned[0][2] == fake_exe
 
+    assert len(captured_contexts) == 1
+    assert isinstance(captured_contexts[0], updater.ssl.SSLContext)
+    assert captured_contexts[0].verify_mode == updater.ssl.CERT_REQUIRED
+    assert captured_contexts[0].check_hostname is True
+
     encoded_ps = updater._build_exe_replace_ps_command(1234, spawned[0][1], spawned[0][2])
     decoded_ps = base64.b64decode(encoded_ps).decode("utf-16le")
     assert "Thư mục Tiếng Việt" in decoded_ps
     assert "Wait-Process -Id 1234" in decoded_ps
+
+
+def test_create_ssl_context_loads_verified_ca_bundle(monkeypatch):
+    ctx = updater._create_ssl_context()
+    assert isinstance(ctx, updater.ssl.SSLContext)
+    assert ctx.verify_mode == updater.ssl.CERT_REQUIRED
+    assert ctx.check_hostname is True
+    assert ctx.cert_store_stats()["x509_ca"] > 50
+
+    # Also verify Windows ROOT-only fallback path when certifi is unavailable
+    import builtins
+
+    real_import = builtins.__import__
+
+    def _no_certifi(name, *args, **kwargs):
+        if name == "certifi":
+            raise ImportError("simulated missing certifi")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _no_certifi)
+    fallback_ctx = updater._create_ssl_context()
+    assert isinstance(fallback_ctx, updater.ssl.SSLContext)
+    assert fallback_ctx.verify_mode == updater.ssl.CERT_REQUIRED
+    assert fallback_ctx.check_hostname is True
+    assert fallback_ctx.cert_store_stats()["x509_ca"] > 0
