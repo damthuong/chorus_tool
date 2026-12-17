@@ -6,6 +6,7 @@ from core.chord_cleaner import (
     is_chord_group,
     parse_song_lyrics,
     split_lines_for_two_columns,
+    trim_edge_markers,
 )
 
 
@@ -78,6 +79,32 @@ def test_strip_structure_brackets_option():
     assert parsed[0].kind == "structure"
     assert parsed[0].plain_text == "Điệp khúc"
     assert parsed[1].plain_text == "Hãy hát lên"
+
+
+def test_trim_edge_markers_strips_numbers_and_punctuation_without_breaking_chords_or_structure():
+    raw = "\n".join(
+        [
+            "# Ngợi Khen Cha",
+            "[Verse 1]",
+            "1. Dương quang cõi trần,...",
+            "2) Hãy[Am] tôn vinh Ngài: ?",
+            "- Chúa yêu con thật bao la! 1",
+            "",
+            "Điệp khúc: 3. Hát lên nào,,;",
+            "Ngợi khen Ngài[G].",
+        ]
+    )
+    cleaned = trim_edge_markers(raw)
+    assert cleaned.splitlines() == [
+        "# Ngợi Khen Cha",
+        "[Verse 1]",
+        "Dương quang cõi trần",
+        "Hãy[Am] tôn vinh Ngài",
+        "Chúa yêu con thật bao la",
+        "",
+        "Điệp khúc: Hát lên nào",
+        "Ngợi khen Ngài[G]",
+    ]
 
 
 def test_estimate_page_fit_handles_font_size_and_two_columns():

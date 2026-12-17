@@ -316,3 +316,38 @@ def center_toplevel_on_parent(window, master, width: int, height: int) -> None:
         window.geometry(f"{width}x{height}+{x}+{y}")
     except Exception:
         window.geometry(f"{width}x{height}")
+
+
+def format_file_save_error(
+    exc: Exception, target_path=None, app_label: str = "ứng dụng khác"
+) -> str:
+    """Translate OS/COM file-locking errors into clear, actionable Vietnamese messages."""
+    raw = str(exc or "").strip()
+    low = raw.lower()
+    fname = getattr(target_path, "name", None) or (str(target_path) if target_path else "đầu ra")
+
+    is_locked = (
+        isinstance(exc, PermissionError)
+        or getattr(exc, "errno", None) == 13
+        or "permission denied" in low
+        or "access is denied" in low
+        or "being used by another process" in low
+        or "sharing violation" in low
+        or "read-only" in low
+        or "0x80030020" in low
+        or "0x80070020" in low
+    )
+    if is_locked:
+        return (
+            f"Không thể ghi đè file '{fname}' vì file đang được mở trong {app_label} "
+            f"(hoặc ứng dụng khác).\n\n"
+            f"Vui lòng đóng file đó rồi xuất lại, hoặc đổi sang tên file khác."
+        )
+
+    if isinstance(exc, FileNotFoundError) or getattr(exc, "errno", None) == 2:
+        return (
+            f"Không tìm thấy thư mục lưu cho file '{fname}'. "
+            f"Vui lòng kiểm tra hoặc chọn lại thư mục lưu."
+        )
+
+    return raw or f"Không thể lưu file '{fname}'."

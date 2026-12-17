@@ -12,10 +12,12 @@ VALID_THEME_IDS = ("light_blue", "dark_blue", "dark_indigo")
 
 @dataclass(frozen=True)
 class UserSettings:
-    """User-configurable default save directories and UI theme."""
+    """User-configurable default folders (separated by role) and UI theme."""
 
     ppt_output_dir: str = ""
     word_output_dir: str = ""
+    slide_template_dir: str = ""
+    song_slide_output_dir: str = ""
     theme_id: str = "light_blue"
 
 
@@ -63,6 +65,8 @@ def load_user_settings(settings_path: str | Path | None = None) -> UserSettings:
     return UserSettings(
         ppt_output_dir=str(raw.get("ppt_output_dir") or "").strip(),
         word_output_dir=str(raw.get("word_output_dir") or "").strip(),
+        slide_template_dir=str(raw.get("slide_template_dir") or "").strip(),
+        song_slide_output_dir=str(raw.get("song_slide_output_dir") or "").strip(),
         theme_id=normalize_theme_id(raw.get("theme_id")),
     )
 
@@ -77,6 +81,8 @@ def save_user_settings(
     normalized = UserSettings(
         ppt_output_dir=settings.ppt_output_dir.strip(),
         word_output_dir=settings.word_output_dir.strip(),
+        slide_template_dir=settings.slide_template_dir.strip(),
+        song_slide_output_dir=settings.song_slide_output_dir.strip(),
         theme_id=normalize_theme_id(settings.theme_id),
     )
     payload = asdict(normalized)

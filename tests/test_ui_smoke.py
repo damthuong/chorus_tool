@@ -105,7 +105,12 @@ def test_clicking_first_slide_preview_selects_and_deselects_background(tmp_path:
         app.update()
         assert tab._selected_background_source == source
         assert card["frame"].cget("border_width") == 2
+        # Selecting a background auto-collapses the preview strip
+        assert tab._preview_collapsed is True
 
+        # Re-expand to click again and deselect
+        tab._toggle_first_slide_preview()
+        app.update()
         card["image"]._label.event_generate("<Button-1>")
         app.update()
         assert tab._selected_background_source is None
@@ -204,6 +209,16 @@ def test_chord_tab_two_column_preview_splits_by_line_and_supports_custom_font_in
         tab.opt_font_name.set("Tahoma")
         tab._on_font_name_changed("Tahoma")
         assert tab._get_font_name() == "Tahoma"
+
+        # Verify concise non-clipped header/checkbox labels and Vietnamese PermissionError helper
+        from ui import theme
+
+        assert tab._lbl_right_hdr.cget("text") == "Xem trước (Word)"
+        assert tab.chk_strip_brackets.cget("text") == "Bỏ ngoặc [ ]"
+        friendly = theme.format_file_save_error(
+            PermissionError(13, "Permission denied"), Path("Loi_bai_hat_sach.docx"), "Microsoft Word"
+        )
+        assert "đang được mở trong Microsoft Word" in friendly
     finally:
         app.destroy()
 
@@ -284,8 +299,10 @@ def test_chord_editor_supports_word_like_undo_redo_and_app_settings(tmp_path: Pa
 
     ppt_dir = tmp_path / "PPT_Out"
     word_dir = tmp_path / "Word_Out"
-    ppt_dir.mkdir()
-    word_dir.mkdir()
+    tpl_dir = tmp_path / "Slide_Templates"
+    song_slide_dir = tmp_path / "Song_Slides_Out"
+    for d in (ppt_dir, word_dir, tpl_dir, song_slide_dir):
+        d.mkdir()
 
     app = ToolSlideApp()
     try:
@@ -316,16 +333,24 @@ def test_chord_editor_supports_word_like_undo_redo_and_app_settings(tmp_path: Pa
         tab._undo_editor()
         assert tab.txt_input.get("1.0", "end-1c") == ""
 
-        # Apply user settings updates both tabs immediately and resetting restores defaults
+        # Apply user settings updates all 4 separated folder paths across all 3 tabs immediately
         app._apply_user_settings(
-            UserSettings(ppt_output_dir=str(ppt_dir), word_output_dir=str(word_dir)),
+            UserSettings(
+                ppt_output_dir=str(ppt_dir),
+                word_output_dir=str(word_dir),
+                slide_template_dir=str(tpl_dir),
+                song_slide_output_dir=str(song_slide_dir),
+            ),
             persist=False,
         )
         assert app.ppt_tab.output_dir == ppt_dir
         assert app.chord_tab.output_dir == word_dir
+        assert app.slide_tab.template_dir == tpl_dir
+        assert app.slide_tab.output_dir == song_slide_dir
 
         app._apply_user_settings(UserSettings(), persist=False)
         assert app.ppt_tab.output_dir is None
+        assert app.slide_tab.template_dir is None
         assert "theo file đầu tiên" in app.ppt_tab.lbl_folder.cget("text")
     finally:
         app.destroy()
@@ -428,7 +453,7 @@ def test_live_switching_all_three_themes_preserves_both_tabs_state(tmp_path: Pat
         assert app.opt_theme.get() == "Midnight Studio"
         assert id(app.ppt_tab) == ppt_tab_id
         assert id(app.chord_tab) == chord_tab_id
-        assert app._current_tab_name == "Xóa Hợp Âm & Xuất Word"
+        assert app._current_tab_name == "Lời Nhạc (Word)"
         assert app.ppt_tab.file_paths == [deck]
         assert app.chord_tab.entry_title.get() == "Ngài Là Vua"
         assert "Ngài[G] là Vua muôn vua" in app.chord_tab.txt_input.get("1.0", "end-1c")
@@ -528,7 +553,7 @@ def test_full_widget_tree_theme_audit_and_autohide_scrollbars_and_clear_external
         app.update_idletasks()
         assert theme.CURRENT_THEME_ID == "dark_blue"
 
-        # Populate Tab 1 (list row, external bg, status success, open SlidePreviewDialog)
+        # Populate Tab 1 (Word) + Tab 2 (Tạo Slide) + Tab 3 (Ghép Slide)
         app.ppt_tab.file_paths = [deck]
         app.ppt_tab._refresh_list()
         app.ppt_tab._set_external_background_source(ext_bg)
@@ -538,18 +563,30 @@ def test_full_widget_tree_theme_audit_and_autohide_scrollbars_and_clear_external
         dlg = SlidePreviewDialog(app.ppt_tab, tmp_path / "merged.pptx", [slide1])
         app.ppt_tab._dest_preview_dialog = dlg
 
-        # Populate Tab 2 (1 song + 2-column mode + status danger)
         app.chord_tab.entry_title.insert(0, "Bài Kiểm Toán")
         app.chord_tab.txt_input.insert("1.0", "[Verse]\nLời[C] bài hát thử nghiệm")
         app.chord_tab._on_field_changed()
         app.chord_tab._set_word_status("Lỗi: thử giữ màu đỏ", "danger")
+
+        app.slide_tab.import_songs([("ngợi khen cha", "[Chorus]\nNgợi[C] khen Cha nhân từ\nNgợi[G] khen danh Ngài")])
+        app.slide_tab.set_custom_template(ext_bg)
+        assert app.slide_tab._tpl_collapsed is True
+        app.slide_tab._set_status("Hoàn tất! Đã tạo: Ngợi Khen Cha.pptx", "success")
         app.update()
 
-        # Verify scrollbars auto-hide when content does not overflow
+        # Re-expand strips briefly to verify scrollbars auto-hide cleanly across all 3 tabs
+        app.ppt_tab._toggle_first_slide_preview()
+        app.slide_tab._toggle_template_strip()
+        app.update()
+
+        # Verify scrollbars auto-hide across all 3 tabs + SlidePreviewDialog
         assert not app.ppt_tab.scroll_list._scrollbar.winfo_ismapped()
         assert not app.ppt_tab.first_slide_scroll._scrollbar.winfo_ismapped()
         assert not app.chord_tab.song_pills_scroll._scrollbar.winfo_ismapped()
         assert not app.chord_tab.preview_scroll.winfo_ismapped()
+        assert not app.slide_tab.song_pills_scroll._scrollbar.winfo_ismapped()
+        assert not app.slide_tab.slide_chips_scroll._scrollbar.winfo_ismapped()
+        assert not app.slide_tab.template_scroll._scrollbar.winfo_ismapped()
         assert not dlg._thumb_strip._scrollbar.winfo_ismapped()
 
         # Transition across all themes starting from Stage Dark -> Daylight -> Midnight Studio -> Daylight
@@ -565,11 +602,14 @@ def test_full_widget_tree_theme_audit_and_autohide_scrollbars_and_clear_external
             stale_dlg = _collect_stale_theme_colors(dlg, expected_id)
             assert stale_main == [], f"Stale colors in main window for {expected_id}: {stale_main}"
             assert stale_dlg == [], f"Stale colors in SlidePreviewDialog for {expected_id}: {stale_dlg}"
-            # Semantic status colors preserved across theme switches
+            # Semantic status colors preserved across theme switches on all 3 tabs
             assert app.ppt_tab.lbl_status.cget("text_color") == theme.THEMES[expected_id]["SUCCESS"]
+            assert app.slide_tab.lbl_status.cget("text_color") == theme.THEMES[expected_id]["SUCCESS"]
             assert app.chord_tab.lbl_word_status.cget("text_color") == theme.THEMES[expected_id]["DANGER"]
             # Caret color matches current text color
             assert app.chord_tab.txt_input._textbox.cget("insertbackground") == theme.THEMES[expected_id]["TEXT_PRIMARY"]
+            assert app.slide_tab.txt_input._textbox.cget("insertbackground") == theme.THEMES[expected_id]["TEXT_PRIMARY"]
+            assert app.slide_tab.txt_script._textbox.cget("insertbackground") == theme.THEMES[expected_id]["TEXT_PRIMARY"]
 
         # Verify "Bỏ nền ngoài" completely removes external background card & hides button
         app.ppt_tab._clear_external_background()
@@ -580,5 +620,246 @@ def test_full_widget_tree_theme_audit_and_autohide_scrollbars_and_clear_external
         assert len(app.ppt_tab._first_slide_cards) == 1
 
         dlg.destroy()
+    finally:
+        app.destroy()
+
+
+def test_three_tab_order_and_slide_tab_import_picker_and_export(tmp_path: Path, monkeypatch):
+    import ui.slide_tab as slide_tab_module
+    from ui.app import TAB_MERGE, TAB_SLIDE, TAB_WORD
+
+    calls = []
+
+    class ImmediateThread:
+        def __init__(self, *, target, **_kwargs):
+            self.target = target
+
+        def start(self):
+            self.target()
+
+    monkeypatch.setattr(slide_tab_module, "threading", SimpleNamespace(Thread=ImmediateThread))
+    monkeypatch.setattr(
+        slide_tab_module,
+        "create_song_presentation",
+        lambda slides, out, **kwargs: calls.append((slides, Path(out), kwargs)) or Path(out),
+    )
+
+    app = ToolSlideApp()
+    try:
+        # Verify new 3-tab order & default tab
+        assert app.tab_switcher.cget("values") == [TAB_WORD, TAB_SLIDE, TAB_MERGE]
+        assert app._current_tab_name == TAB_WORD
+
+        # Create 2 songs in Tab 1 (Lời Nhạc Word) with longer full title
+        app.chord_tab.entry_title.insert(0, "ngợi khen cha")
+        app.chord_tab.txt_input.insert("1.0", "[Verse]\nNgợi[C] khen Cha nhân từ\nNgợi[G] khen danh Ngài")
+        app.chord_tab._on_field_changed()
+        app.chord_tab._add_song()
+        app.chord_tab.entry_title.insert(0, "cùng đến dâng lên lời suy tôn")
+        app.chord_tab.txt_input.insert("1.0", "[Chorus]\nCùng[Am] đến dâng lên lời suy tôn")
+        app.chord_tab._on_field_changed()
+
+        # Switch to Tab 2 (Tạo Slide) and simulate selecting only Song 1 from the Word picker
+        app._switch_tab(TAB_SLIDE)
+        word_songs = app.chord_tab.get_songs_snapshot()
+        assert len(word_songs) == 2
+
+        picker = slide_tab_module.WordSongPickerDialog(
+            app.slide_tab, word_songs, on_confirm=app.slide_tab.import_songs
+        )
+        picker._vars[0].set(True)
+        picker._vars[1].set(False)
+        picker._confirm()
+        app.update_idletasks()
+
+        # Importing opens 'Chỉnh Slide' with pre-split script and 16:9 visual stage preview
+        assert app.slide_tab._left_mode == "Chỉnh Slide"
+        assert len(app.slide_tab.songs) == 1
+        assert app.slide_tab.entry_output_name.get() == "Ngợi Khen Cha"
+        assert len(app.slide_tab._current_slides) == 2  # Slide 1 Title + Slide 2 Lyrics
+        assert app.slide_tab._stage_img_ref is not None
+        assert len(app.slide_tab._slide_chips) == 2
+
+        # Custom edit in Chỉnh Slide: Enter x2 (blank line) splits into 2 separate lyric slides
+        app.slide_tab.txt_script.delete("1.0", "end")
+        app.slide_tab.txt_script.insert("1.0", "Ngợi khen Cha nhân từ\n\nNgợi khen danh Ngài")
+        app.slide_tab._on_script_typed()
+        app.slide_tab._update_slide_preview()
+        assert len(app.slide_tab._current_slides) == 3  # Slide 1 Title + 2 custom lyric slides
+        assert len(app.slide_tab._slide_chips) == 3
+
+        # Navigate 16:9 preview slides with ◀ / ▶ and chip selection
+        app.slide_tab._select_preview_slide(0)
+        assert app.slide_tab._preview_slide_idx == 0
+        app.slide_tab._go_next_preview_slide()
+        assert app.slide_tab._preview_slide_idx == 1
+        app.slide_tab._go_prev_preview_slide()
+        assert app.slide_tab._preview_slide_idx == 0
+
+        # Manually edit filename, then edit title -> manual filename must be preserved
+        app.slide_tab.entry_output_name.delete(0, "end")
+        app.slide_tab.entry_output_name.insert(0, "Ngợi Khen Cha (Bản Mới)")
+        app.slide_tab._on_filename_typed()
+        app.slide_tab.entry_title.insert("end", " Yêu")
+        app.slide_tab._on_title_typed()
+        assert app.slide_tab.entry_output_name.get() == "Ngợi Khen Cha (Bản Mới)"
+
+        # Also import Song 2 -> full readable title shown on pill (not truncated at 18 chars)
+        app.slide_tab.import_songs([word_songs[1]])
+        assert len(app.slide_tab.songs) == 2
+        assert "Cùng Đến Dâng Lên Lời Suy Tôn" == app.slide_tab.entry_output_name.get()
+        assert "cùng đến dâng lên lời suy tôn" in app.slide_tab._song_pills[1].cget("text")
+        assert "2 file" in app.slide_tab.btn_create_ppt.cget("text")
+
+        app.slide_tab.output_dir = tmp_path
+        app.slide_tab._start_export()
+        app.update()
+        assert len(calls) == 2
+        assert calls[0][1] == tmp_path / "Ngợi Khen Cha (Bản Mới).pptx"
+        # Song 1 exported exactly 3 slides matching the user's Enter x2 manual split
+        assert len(calls[0][0]) == 3
+        assert calls[0][0][1].lines == ("Ngợi khen Cha nhân từ",)
+        assert calls[0][0][2].lines == ("Ngợi khen danh Ngài",)
+        # Default typography controls show concrete values (never 'Theo mẫu')
+        assert app.slide_tab.opt_font_name.get() == "Segoe UI"
+        assert app.slide_tab.opt_font_size.get() == "36"
+        assert app.slide_tab.opt_text_color.get() == "Trắng"
+        assert "Theo mẫu" not in app.slide_tab.opt_font_name.cget("values")
+
+        # Verify removed buttons and new 'Gọn lời' button (with Ctrl+Z undo) on both tabs
+        assert not hasattr(app.chord_tab, "_btn_paste")
+        assert not hasattr(app.chord_tab, "_btn_clear_txt")
+        assert not hasattr(app.slide_tab, "_btn_resplit")
+        assert not hasattr(app.slide_tab, "_btn_paste")
+        assert not hasattr(app.slide_tab, "_btn_clear_txt")
+        assert hasattr(app.ppt_tab, "btn_clear")
+
+        app._switch_tab(TAB_WORD)
+        app.chord_tab.txt_input._textbox.edit_reset()
+        app.chord_tab.txt_input.delete("1.0", "end")
+        app.chord_tab.txt_input.insert("1.0", "1. Ngợi[C] khen Cha,...\n2) Hát lên nào: ?")
+        app.chord_tab._trim_editor_edges()
+        assert app.chord_tab.txt_input.get("1.0", "end-1c") == "Ngợi[C] khen Cha\nHát lên nào"
+        app.chord_tab._undo_editor()
+        assert "1. Ngợi[C] khen Cha,..." in app.chord_tab.txt_input.get("1.0", "end-1c")
+
+        app._switch_tab(TAB_SLIDE)
+        app.slide_tab.txt_script.delete("1.0", "end")
+        app.slide_tab.txt_script.insert("1.0", "1. Ngợi khen Cha,...\n\n2) Hát lên nào?!")
+        app.slide_tab._on_script_typed()
+        app.slide_tab._trim_editor_edges()
+        assert app.slide_tab.txt_script.get("1.0", "end-1c") == "Ngợi khen Cha\n\nHát lên nào"
+    finally:
+        app.destroy()
+
+
+def test_slide_tab_keeps_selected_template_after_changing_folder_and_real_com_exports(tmp_path: Path, monkeypatch):
+    """End-to-end UI + real PowerPoint COM test (no mock) verifying template is never lost."""
+    import os
+    import ui.slide_tab as slide_tab_module
+    from core.ppt_worker import run_in_ppt_worker
+    from core.slide_builder import _hex_to_bgr_int
+
+    dir_a = tmp_path / "kho_mau"
+    dir_b = tmp_path / "thu_muc_luu_moi"
+    dir_a.mkdir()
+    dir_b.mkdir()
+
+    # Create 4 files in dir_a where Mau_Sang.pptx is the oldest of the 4
+    mau_sang = (dir_a / "Mau_Sang.pptx").resolve()
+    light_bg_bgr = _hex_to_bgr_int("#E2E8F0")
+    black_bgr = _hex_to_bgr_int("#000000")
+
+    def _make_template(ppt) -> None:
+        pres = ppt.Presentations.Add(WithWindow=False)
+        try:
+            pres.PageSetup.SlideWidth = 960
+            pres.PageSetup.SlideHeight = 540
+            for idx, (text, sz) in enumerate([("Tiêu Đề Mẫu", 46), ("Lời mẫu dòng 1\nLời mẫu dòng 2", 34)], start=1):
+                sl = pres.Slides.Add(idx, 12)
+                sl.FollowMasterBackground = 0
+                sl.Background.Fill.Solid()
+                sl.Background.Fill.ForeColor.RGB = light_bg_bgr
+                box = sl.Shapes.AddTextbox(1, 60, 140, 840, 240)
+                box.TextFrame.TextRange.Text = text
+                box.TextFrame.TextRange.Font.Name = "Tahoma"
+                box.TextFrame.TextRange.Font.Size = sz
+                box.TextFrame.TextRange.Font.Color.RGB = black_bgr
+            pres.SaveAs(str(mau_sang))
+        finally:
+            pres.Close()
+
+    run_in_ppt_worker(_make_template)
+    os.utime(mau_sang, (1000, 1000))
+    for i in range(3):
+        other = dir_a / f"Other_{i}.pptx"
+        other.write_bytes(mau_sang.read_bytes())
+        os.utime(other, (2000 + i * 100, 2000 + i * 100))
+
+    class ImmediateThread:
+        def __init__(self, *, target, **_kwargs):
+            self.target = target
+
+        def start(self):
+            self.target()
+
+    monkeypatch.setattr(slide_tab_module, "threading", SimpleNamespace(Thread=ImmediateThread))
+
+    app = ToolSlideApp()
+    try:
+        tab = app.slide_tab
+        tab.set_template_dir(dir_a)
+
+        # Select Mau_Sang.pptx (oldest of the 4 cards in template_dir)
+        target_card = next(c for c in tab._template_cards if c["source"] == mau_sang)
+        tab._toggle_template_selection(target_card["frame"])
+        assert tab._selected_template_source == mau_sang
+        assert tab.opt_text_color.get() == "Đen"
+
+        # Changing output_dir to dir_b is completely decoupled from template_dir & selected template
+        tab.output_dir = dir_b
+        assert tab.template_dir == dir_a
+        assert tab._selected_template_source == mau_sang
+
+        # Populate song and export for real via PowerPoint COM
+        tab.import_songs([("Bởi Thần Ta", "Có núi ngăn trở\nNúi nhọn và cao trước mặt")])
+        tab._start_export()
+        app.update()
+
+        out_file_1 = dir_b / "Bởi Thần Ta.pptx"
+        assert out_file_1.is_file()
+
+        # Verify exported file has template's light background & black Tahoma text (NOT #0F172A dark fallback)
+        def _inspect(ppt, path: Path):
+            pres = ppt.Presentations.Open(str(path), True, False, False)
+            try:
+                s2 = pres.Slides(2)
+                bg_rgb = int(s2.Background.Fill.ForeColor.RGB)
+                for sh_i in range(1, s2.Shapes.Count + 1):
+                    shp = s2.Shapes(sh_i)
+                    if shp.HasTextFrame and shp.TextFrame.HasText:
+                        f = shp.TextFrame.TextRange.Runs(1).Font
+                        return (bg_rgb, str(f.Name), float(f.Size), int(f.Color.RGB))
+                return None
+            finally:
+                pres.Close()
+
+        info_1 = run_in_ppt_worker(lambda ppt: _inspect(ppt, out_file_1))
+        assert info_1 == (light_bg_bgr, "Tahoma", 34.0, black_bgr)
+
+        # Even if user exports into dir_a and rescans template_dir pushing Mau_Sang past top-4 newest files
+        tab.output_dir = dir_a
+        tab.entry_output_name.delete(0, "end")
+        tab.entry_output_name.insert(0, "Bài Mới Đẩy Top 4")
+        tab._on_filename_typed()
+        tab._start_export()
+        app.update()
+        tab._scan_template_dir(trigger_render=False)
+
+        # Selected template must STILL remain Mau_Sang.pptx even after pushing it past top-4 newest files
+        assert tab._selected_template_source == mau_sang
+        out_file_2 = dir_a / "Bài Mới Đẩy Top 4.pptx"
+        info_2 = run_in_ppt_worker(lambda ppt: _inspect(ppt, out_file_2))
+        assert info_2 == (light_bg_bgr, "Tahoma", 34.0, black_bgr)
     finally:
         app.destroy()

@@ -798,6 +798,8 @@ class PowerPointMergeTab(ctk.CTkFrame):
                 f"Đang dùng nền ngoài: {resolved.name} (bấm lại để bỏ)", "accent"
             )
             self._refresh_first_slide_cards()
+            if not self._preview_collapsed:
+                self._toggle_first_slide_preview()
             return
 
         # Render slide 1 of the external PowerPoint file without adding it to file_paths
@@ -832,6 +834,10 @@ class PowerPointMergeTab(ctk.CTkFrame):
                 self._set_preview_status(
                     f"Đang dùng nền ngoài: {resolved.name} (bấm lại để bỏ)", "accent"
                 )
+                self._refresh_first_slide_cards()
+                if not self._preview_collapsed:
+                    self._toggle_first_slide_preview()
+                return
             else:
                 self._set_preview_status(
                     f"Không trích được nền từ {resolved.name}", "warning"
@@ -1049,6 +1055,10 @@ class PowerPointMergeTab(ctk.CTkFrame):
             ext_key = self._external_background_source.resolve() if self._external_background_source else None
             prefix = "Đang dùng nền ngoài" if source == ext_key else "Đang dùng nền từ"
             self._set_preview_status(f"{prefix}: {source.name} (bấm lại để bỏ)", "accent")
+            self._refresh_first_slide_cards()
+            if not self._preview_collapsed:
+                self._toggle_first_slide_preview()
+            return
         self._refresh_first_slide_cards()
 
     def set_default_output_dir(self, folder: Path | None) -> None:
@@ -1684,7 +1694,8 @@ class PowerPointMergeTab(ctk.CTkFrame):
                 )
                 self._safe_after(lambda: self._on_merge_success(result))
             except Exception as exc:
-                self._safe_after(lambda err=str(exc): self._on_merge_error(err))
+                friendly = theme.format_file_save_error(exc, out_path, "PowerPoint")
+                self._safe_after(lambda err=friendly: self._on_merge_error(err))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1711,7 +1722,8 @@ class PowerPointMergeTab(ctk.CTkFrame):
             return
         self._is_busy = False
         self.progress.set(0)
-        self._set_status(f"Lỗi: {error_msg}", "danger")
+        short_err = error_msg.splitlines()[0] if error_msg else "Không xác định"
+        self._set_status(f"Lỗi: {short_err}", "danger")
         self._update_controls_state()
         messagebox.showerror("Không thể ghép PowerPoint", error_msg, parent=self)
 

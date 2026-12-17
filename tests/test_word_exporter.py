@@ -175,3 +175,76 @@ def test_two_column_export_places_column_break_at_start_of_column_two(tmp_path: 
         if any(br.get(qn("w:type")) == "column" for br in p._element.findall(f".//{qn('w:br')}"))
     ]
     assert manual_breaks == ["Dòng 2"]
+
+
+def test_estimate_page_fit_matches_real_microsoft_word_pagination(tmp_path: Path):
+    """Verify estimate_page_fit matches real Microsoft Word page counts across fonts, columns & sizes."""
+    import win32com.client
+    from core.chord_cleaner import estimate_page_fit, parse_song_lyrics
+
+    boi_than_ta = (
+        "1. Có núi[C] ngăn trở hành trình con chăng?\n"
+        "Núi [G7]nhọn và cao trước [C]mặt. [C7]\n"
+        "Nhìn [F]lên chăm xem Chúa Giê-xu [C/E]Christ,\n"
+        "núi [D7]này ắt phải dời [G]đi.\n"
+        "Điệp khúc:\n"
+        "Không bởi [C]quyền, với năng lực,\n"
+        "bởi đại [G7]quyền Thánh Linh muôn [C]đời.\n"
+        "Không bởi [C]quyền, với năng lực,\n"
+        "bởi đại [G7]quyền Chúa ban cho người[C]. [C7]\n"
+        "Đồi cao[F] kia sẽ bị đổi [Em]dời, [Am]\n"
+        "núi đồi[Dm] kia [G]sẽ bị đổi dời[C], [C7]\n"
+        "đồi [F]cao kia sẽ bị đổi [Em]dời, [Am]\n"
+        "bởi đại [Dm]quyền Thánh [G7]Linh muôn [C]đời\n"
+        "2. Sông [C]sâu ngăn trở hành trình con chăng?\n"
+        "Sông [G7]rộng và sâu trước [C]mặt. [C7]\n"
+        "Bước [F]tới sông kia ắt chia đôi [C/E]liền.\n"
+        "Con [D7]được qua đến bờ [G]kia.\n"
+        "3. Khi [C]con đang gặp nguy nan thử thách?\n"
+        "Con [G7]sợ và kinh hãi [C]chăng? [C7]\n"
+        "Nhìn [F]lên chăm xem Chúa Giê-xu [C/E]Christ,\n"
+        "con [D7]được vững chí bình [G]an.\n"
+        "4. Ta [C]tin duy một Giê-xu quyền năng.\n"
+        "Chúa truyền[G7] cuồng phong khiếp [C]phục. [C7]\n"
+        "Lòng [F]ta can đảm quyết không nao [C/E]sờn.\n"
+        "Chính [D7]Ngài sẽ mở đường [G]đi."
+    )
+    parsed = parse_song_lyrics(boi_than_ta, song_title="Bởi Thần Ta")
+
+    cases = [
+        ("Times New Roman", 1, 18),
+        ("Times New Roman", 1, 20),
+        ("Times New Roman", 2, 20),
+        ("Times New Roman", 2, 22),
+        ("Times New Roman", 2, 24),
+        ("Arial", 2, 20),
+        ("Arial", 2, 22),
+        ("Calibri", 2, 22),
+        ("Calibri", 2, 24),
+    ]
+
+    word = win32com.client.DispatchEx("Word.Application")
+    word.Visible = False
+    word.DisplayAlerts = 0
+    try:
+        for font_name, cols, sz in cases:
+            out = tmp_path / f"{font_name}_{cols}_{sz}.docx"
+            export_songs_to_word(
+                [SongInput(title="Bởi Thần Ta", raw_text=boi_than_ta, lyric_font_size=sz, columns=cols)],
+                out,
+                font_name=font_name,
+            )
+            doc = word.Documents.Open(str(out.resolve()), ReadOnly=True)
+            try:
+                doc.Repaginate()
+                real_pages = doc.ComputeStatistics(2)
+            finally:
+                doc.Close(False)
+            _, _, est_overflow = estimate_page_fit(
+                parsed, lyric_font_size=sz, columns=cols, font_name=font_name
+            )
+            assert est_overflow == (real_pages > 1), (
+                f"Mismatch for {font_name} cols={cols} sz={sz}: Word pages={real_pages}, est_overflow={est_overflow}"
+            )
+    finally:
+        word.Quit()

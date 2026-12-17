@@ -205,6 +205,7 @@ def export_songs_to_word(
                 body_lines,
                 column_split_line=song.column_split_line,
                 lyric_font_size=song.lyric_font_size,
+                font_name=font_name,
             )
             _render_lines_into_doc(
                 doc,

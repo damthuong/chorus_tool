@@ -16,6 +16,7 @@ from core.chord_cleaner import (
     estimate_page_fit,
     parse_song_lyrics,
     split_lines_for_two_columns,
+    trim_edge_markers,
 )
 from core.word_exporter import SongInput, export_songs_to_word
 from ui import theme
@@ -258,7 +259,7 @@ class ChordWordTab(ctk.CTkFrame):
         self.var_strip_brackets = ctk.BooleanVar(value=False)
         self.chk_strip_brackets = ctk.CTkCheckBox(
             right_opts,
-            text="Bỏ ngoặc [ ] cấu trúc",
+            text="Bỏ ngoặc [ ]",
             variable=self.var_strip_brackets,
             font=(theme.FONT_UI, 12),
             text_color=theme.TEXT_PRIMARY,
@@ -317,12 +318,12 @@ class ChordWordTab(ctk.CTkFrame):
             "corner_radius": 5,
         }
 
-        self._btn_paste = ctk.CTkButton(left_btns, text="Dán", width=52, command=self._paste_from_clipboard, **mini_btn)
-        self._btn_paste.pack(side="left", padx=(0, 4))
+        self._btn_trim_edges = ctk.CTkButton(
+            left_btns, text="Gọn lời", width=66, command=self._trim_editor_edges, **mini_btn
+        )
+        self._btn_trim_edges.pack(side="left", padx=(0, 4))
         self._btn_load_txt = ctk.CTkButton(left_btns, text="Mở .txt", width=66, command=self._load_txt_file, **mini_btn)
-        self._btn_load_txt.pack(side="left", padx=(0, 4))
-        self._btn_clear_txt = ctk.CTkButton(left_btns, text="Xóa", width=50, command=self._clear_editor, **mini_btn)
-        self._btn_clear_txt.pack(side="left")
+        self._btn_load_txt.pack(side="left")
 
         self.txt_input = ctk.CTkTextbox(
             left,
@@ -373,11 +374,12 @@ class ChordWordTab(ctk.CTkFrame):
 
         self._lbl_right_hdr = ctk.CTkLabel(
             right_hdr,
-            text="Xem trước bản sạch (chuẩn Word)",
+            text="Xem trước (Word)",
             font=(theme.FONT_UI, 13, "bold"),
             text_color=theme.TEXT_PRIMARY,
+            anchor="w",
         )
-        self._lbl_right_hdr.grid(row=0, column=0, sticky="w")
+        self._lbl_right_hdr.grid(row=0, column=0, sticky="w", padx=(0, 8))
 
         right_hdr_controls = ctk.CTkFrame(right_hdr, fg_color="transparent")
         right_hdr_controls.grid(row=0, column=1, sticky="e")
@@ -787,8 +789,8 @@ class ChordWordTab(ctk.CTkFrame):
         for idx, (draft, pill) in enumerate(zip(self.songs, self._song_pills)):
             is_active = idx == self.active_index
             short_title = draft.title.strip()
-            if len(short_title) > 18:
-                short_title = short_title[:16] + "..."
+            if len(short_title) > 34:
+                short_title = short_title[:32] + "..."
             label = f"Bài {idx + 1}: {short_title}" if short_title else f"Bài {idx + 1}"
             if draft.columns == 2:
                 label += " (2c)"
@@ -822,6 +824,7 @@ class ChordWordTab(ctk.CTkFrame):
         pill = ctk.CTkButton(
             self.song_pills_scroll,
             text="",
+            width=28,
             font=(theme.FONT_UI, 12),
             fg_color=theme.BG_SUBTLE,
             hover_color=theme.BG_HOVER,
@@ -1042,6 +1045,24 @@ class ChordWordTab(ctk.CTkFrame):
         tb.edit_separator()
         self._on_field_changed()
 
+    def _trim_editor_edges(self) -> None:
+        tb = self.txt_input._textbox
+        current = tb.get("1.0", "end-1c")
+        if not current:
+            return
+        cleaned = trim_edge_markers(current)
+        if cleaned == current:
+            return
+        tb.configure(autoseparators=False)
+        try:
+            tb.edit_separator()
+            tb.delete("1.0", "end")
+            tb.insert("1.0", cleaned)
+            tb.edit_separator()
+        finally:
+            tb.configure(autoseparators=True)
+        self._on_field_changed()
+
     def _clear_editor(self) -> None:
         tb = self.txt_input._textbox
         if not tb.get("1.0", "end-1c"):
@@ -1104,6 +1125,7 @@ class ChordWordTab(ctk.CTkFrame):
                 body_lines,
                 column_split_line=draft.column_split_line,
                 lyric_font_size=draft.lyric_font_size,
+                font_name=self._get_font_name(),
             )
             self._last_effective_split = effective_split
             self._last_total_lines = total_lines
@@ -1142,12 +1164,21 @@ class ChordWordTab(ctk.CTkFrame):
             lyric_font_size=draft.lyric_font_size,
             columns=draft.columns,
             column_split_line=draft.column_split_line,
+            font_name=self._get_font_name(),
         )
         if est_lines == 0:
             fit_state = ("Chưa có nội dung", theme.TEXT_SECONDARY, theme.BG_SUBTLE)
         elif overflows:
+            if draft.columns >= 2:
+                hint = (
+                    "chỉnh chia cột / giảm cỡ chữ"
+                    if est_lines <= max_cap
+                    else "gợi ý giảm cỡ chữ"
+                )
+            else:
+                hint = "gợi ý giảm cỡ chữ / 2 cột"
             fit_state = (
-                f"~{est_lines}/{max_cap} dòng · Dễ tràn 1 trang (gợi ý giảm cỡ chữ / 2 cột)",
+                f"~{est_lines}/{max_cap} dòng · Dễ tràn 1 trang ({hint})",
                 theme.WARNING,
                 theme.WARNING_BG,
             )
@@ -1245,8 +1276,9 @@ class ChordWordTab(ctk.CTkFrame):
                 font_name=self._get_font_name(),
             )
         except Exception as exc:
-            self._set_word_status(f"Lỗi: {exc}", "danger")
-            messagebox.showerror("Không thể xuất file Word", str(exc), parent=self)
+            friendly = theme.format_file_save_error(exc, out_path, "Microsoft Word")
+            self._set_word_status(f"Lỗi: {friendly.splitlines()[0]}", "danger")
+            messagebox.showerror("Không thể xuất file Word", friendly, parent=self)
             return
 
         self.last_output_path = saved
@@ -1274,9 +1306,8 @@ class ChordWordTab(ctk.CTkFrame):
         for btn in (
             self.btn_song_up,
             self.btn_song_down,
-            self._btn_paste,
+            self._btn_trim_edges,
             self._btn_load_txt,
-            self._btn_clear_txt,
             self.btn_split_prev,
             self.btn_split_auto,
             self.btn_split_next,
@@ -1365,6 +1396,11 @@ class ChordWordTab(ctk.CTkFrame):
         self._last_preview_tag_key = None
         self._last_fit_state = None
         self._update_preview()
+
+    def get_songs_snapshot(self) -> list[tuple[str, str]]:
+        """Save active editor changes and return all (title, raw_text) drafts for Tab 2."""
+        self._save_current_song_fields()
+        return [(song.title, song.raw_text) for song in self.songs]
 
     def _open_last_word(self) -> None:
         if self.last_output_path and self.last_output_path.exists():

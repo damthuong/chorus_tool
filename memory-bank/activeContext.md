@@ -1,6 +1,6 @@
 # Active Context — Trạng Thái Hiện Tại
 
-**Cập nhật lần cuối:** 2026-12-15
+**Cập nhật lần cuối:** 2026-12-17
 
 ## Trạng thái hiện tại
 - **Đã hoàn thành triển khai cả 2 tính năng chính + Preview Slide Master + Preview Slide đích (15/15 testcase `pytest` đạt).**
@@ -81,6 +81,66 @@
   - `ui/chord_tab.py`: Tự ẩn scrollbar ở `song_pills_scroll`, `preview_scroll`, `preview_two_col_scroll`; để trống `lbl_word_status` lúc đầu; đổi `opt_font_size`/`opt_font_name` sang `BG_EDITOR`; cập nhật màu con trỏ gõ `insertbackground`; giữ màu trạng thái khi đổi theme; truyền `parent=self` cho `filedialog`; dọn `export_ui_state`/`restore_ui_state`.
   - `tests/test_ui_smoke.py`: Thêm bài test kiểm toán đệ quy toàn bộ cây widget (từ gốc tới mọi `CTkBaseClass`, `tk.Canvas`, `tk.Text`, `tk.Entry`, kể cả `SlidePreviewDialog`) khi chuyển vòng `Stage Dark` → `Daylight` → `Midnight Studio` → `Stage Dark` → `Daylight`. Full suite: **41/41 pass**.
 - **Gỡ tính năng "Tách theo ---" (2026-12-16):** Đã xóa hoàn toàn nút `Tách theo ---`, `_split_current_by_separator` trong `ui/chord_tab.py`, `_SONG_SEPARATOR_RE` & `split_songs_from_text` trong `core/chord_cleaner.py`, và `test_split_songs_from_text_utility` trong `tests/test_chord_cleaner.py` theo yêu cầu người dùng.
+- **Hoàn thành Giai đoạn 5T — 3 Tab theo quy trình mới (`Lời Nhạc (Word)` · `Tạo Slide` · `Ghép Slide`) & Tính năng tạo PowerPoint bài hát từ lời đã lọc hợp âm (2026-12-16):**
+  - **Thứ tự 3 tab trên Header (`ui/app.py`):**
+    1. **Tab 1:** `Lời Nhạc (Word)` (mở mặc định đầu tiên).
+    2. **Tab 2:** `Tạo Slide` (`ui/slide_tab.py`) — tạo file `.pptx` riêng cho từng bài hát.
+    3. **Tab 3:** `Ghép Slide` (`ui/ppt_tab.py`) — ghép các file `.pptx` thành chương trình chiếu.
+  - **Core mới (`core/slide_builder.py`):**
+    - `format_song_filename()`: lọc ký tự cấm Windows, viết hoa chữ cái đầu mỗi từ, giữ đủ dấu tiếng Việt (`Ngợi Khen Cha.pptx`).
+    - `build_song_slides()`: xóa hợp âm, ẩn nhãn `[Verse]`/`[Chorus]` (vẫn dùng làm ranh giới đoạn), chia 2–3 dòng/slide cân bằng không bao giờ trộn 2 đoạn (4→`2+2`, 5→`3+2`, 7→`3+2+2`), có tùy chọn `2 dòng` / `3 dòng`.
+    - `create_song_presentation()`: chạy trong `run_in_ppt_worker` — nhân bản trực tiếp **Slide 1 mẫu** làm Tiêu đề và **Slide 2 mẫu** làm Lời (kế thừa nền, vị trí, font, cỡ chữ, màu chữ, đổ bóng, xóa chữ thừa bài mẫu cũ), hỗ trợ tùy chỉnh đè sau (Font / Cỡ lời / Màu chữ) và hỗ trợ mẫu ảnh `.png`/`.jpg`.
+    - `discover_templates_in_dir()`: tự động lấy tối đa 12 file PowerPoint mới nhất trong thư mục lưu PowerPoint của Tab 2 (không lưu thừa vào `user_settings.json`).
+  - **Giao diện Tab 2 (`ui/slide_tab.py`):**
+    - Nút **`Lấy từ Tab Word`** (1 bài kéo thẳng; ≥ 2 bài mở `WordSongPickerDialog` có checkbox chọn 1 hoặc nhiều bài).
+    - Ô `Tên file (.pptx)` riêng cho từng bài (gợi ý Title Case đủ dấu, sửa tay thoải mái), Live Preview phân slide từng thẻ, dải thumbnail chọn mẫu nền giống Tab 3 + nút `+ Chọn mẫu khác` & `Bỏ mẫu ngoài`, nút `Xem trước slide` (`SlidePreviewDialog`), `Mở file`, `Mở thư mục`.
+    - Đồng bộ 100% 3 theme (`Daylight` / `Stage Dark` / `Midnight Studio`) và tự ẩn toàn bộ scrollbar khi chưa tràn.
+  - **Kiểm thử hồi quy toàn bộ:** **46/46 pass** (`.\.venv\Scripts\pytest.exe -v`, gồm 5 test mới trong `tests/test_slide_builder.py` và mở rộng test kiểm toán 3 theme toàn cây widget cho cả 3 tab trong `tests/test_ui_smoke.py`).
+- **Hoàn thành Giai đoạn 5U — Tinh chỉnh Tab `Tạo Slide` (đọc rõ tiêu đề ≥ 2 bài & trình soạn kịch bản Slide `Enter×1` / `Enter×2`, 2026-12-16):**
+  - `core/slide_builder.py`: Đã thêm `format_slides_to_script()`, `parse_script_to_slides()` (xuống 1 dòng `\n` = xuống dòng trong cùng slide, xuống 2 dòng `\n\n` = sang slide khác), và `extract_song_display_title()`.
+  - `ui/slide_tab.py` & `ui/chord_tab.py`:
+    - Mở rộng hiển thị tiêu đề trên thanh pill bài hát (tối đa 34 ký tự, tự giãn theo chữ) và `WordSongPickerDialog` (`580×430` có thể co giãn, tự nhận tiêu đề từ `#` / dòng đầu nếu trống, hiện kèm dòng lời mở đầu) để đọc rõ tiêu đề khi chọn từ 2 bài trở lên.
+    - Thêm 2 sub-tab ở khung trái Tab `Tạo Slide`: **`Chỉnh Slide`** (tự mở sau khi lấy từ Tab Word hoặc bấm `Chia lại`, áp dụng quy tắc xuống 1 dòng trong slide & xuống 2 dòng sang slide mới, cập nhật Live Preview bên phải tức thì và xuất PowerPoint khớp 100%) và **`Lời gốc`** (dán lời có hợp âm).
+  - Kiểm thử hồi quy toàn bộ: **47/47 pass** (`.\.venv\Scripts\pytest.exe -v`, bao gồm kiểm toán 3 theme toàn cây widget cho cả 3 tab và `seg_left_mode`/`txt_script`).
+- **Hoàn thành Giai đoạn 5V — Tối ưu 4 mẫu nền, tự thu gọn sau khi chọn mẫu, bỏ nút thừa & thêm nút `Gọn lời` (2026-12-16):**
+  - `core/slide_builder.py` & `ui/slide_tab.py`: Giới hạn tự quét **4 file mẫu** mới nhất trong thư mục lưu để tải preview nhanh.
+  - `ui/slide_tab.py` & `ui/ppt_tab.py`: Tự động thu gọn dải preview mẫu/nền ngay sau khi chọn xong mẫu (cả Tab `Tạo Slide` và Tab `Ghép Slide`).
+  - `core/chord_cleaner.py`: Đã thêm `trim_edge_markers()` xóa số đánh thứ tự (`1.`, `2)`, `3 `,...) và dấu câu thừa (`. , ; : ? ! - ...`) ở 2 đầu dòng mà không phá hợp âm `[Am]`, nhãn `[Verse]/[Chorus]` hay dòng trống ngăn slide.
+  - `ui/chord_tab.py` & `ui/slide_tab.py`: Bỏ các nút thừa (`Dán`, `Xóa` ở Tab Word; `Chia lại`, `Dán`, `Xóa` ở Tab Tạo Slide; giữ nguyên `Xóa hết` ở Tab Ghép Slide); thêm nút **`Gọn lời`** (hỗ trợ `Ctrl+Z` 1 chạm hoàn tác) ở cả 2 tab lời nhạc.
+  - Kiểm thử hồi quy toàn bộ: **48/48 pass** (`.\.venv\Scripts\pytest.exe -v`).
+- **Hoàn thành Giai đoạn 5W — Nâng cấp khung phải Tab `Tạo Slide` thành Live Slide Stage 16:9 trực quan (2026-12-17):**
+  - `core/slide_builder.py`: Đã thêm `read_pptx_template_preview_styles()` (đọc nhanh font/cỡ chữ/màu chữ của Slide 1 & Slide 2 từ XML `.pptx` không cần COM) và `render_slide_preview_image()` (Pillow render ảnh 16:9 sắc nét `720×405` ghép ảnh nền mẫu + chữ tiếng Việt căn giữa + tự xuống dòng + đổ bóng).
+  - `ui/slide_tab.py`: Thay danh sách thẻ text dọc lặp lại bằng **Sân khấu xem trước 16:9 trực quan** co giãn giữ chuẩn tỷ lệ 16:9, kèm điều hướng `◀ Slide X/Y ▶`, dải nút nhảy slide (`1 · Tiêu đề`, `2`, `3`...), và **tự động nhảy đúng slide đang đặt con trỏ** khi chỉnh trong `Chỉnh Slide`; đổi Font/Cỡ/Màu hoặc chọn mẫu nền cập nhật ngay tức thì; đồng bộ 100% 3 theme & autohide scrollbar.
+  - Kiểm thử hồi quy toàn bộ: **48/48 pass** (`.\.venv\Scripts\pytest.exe -v`).
+- **Hoàn thành Giai đoạn 5X — Sửa nhận diện màu/font thực từ mẫu `.pptx` (hỗ trợ `schemeClr`/Theme), bỏ chữ `'Theo mẫu'` & sửa tràn chữ thanh mẫu (2026-12-17):**
+  - `core/slide_builder.py`: Nâng cấp `read_pptx_template_preview_styles()` đọc đầy đủ `srgbClr` + `schemeClr` (`tx1`/`dk1`/`lt1`/`accent*`) qua `theme1.xml` (`clrScheme`, `fontScheme`) + `slideMaster1.xml` (`p:clrMap`, `txStyles`), tự động **bỏ qua các slide đầu không có chữ** (kể cả slide chỉ có số trang/footer/date placeholder) ở cả Live Preview XML lẫn PowerPoint COM export; giữ nguyên 100% định dạng gốc của mẫu khi không chỉnh đè; xóa placeholder trống thừa (`Click to add title`).
+  - `ui/slide_tab.py`: Bỏ hoàn toàn nhãn `'Theo mẫu'`, hiển thị trực tiếp giá trị thật (Font, Cỡ chữ lời, Màu chữ) của mẫu đang chọn; rút gọn nhãn thanh mẫu thành `Mẫu nền Slide` + cắt gọn tên file dài; **không bao giờ tự reset `_selected_template_source`** khi đổi thư mục lưu hoặc sau khi xuất file mới đẩy mẫu ra khỏi top 4 (luôn ghim mẫu đang chọn trong `_template_sources()`).
+  - Kiểm thử hồi quy toàn bộ: **51/51 pass** (`.\.venv\Scripts\pytest.exe -v`, bao gồm test End-to-End thật UI + PowerPoint COM không mock cho kịch bản chọn mẫu → đổi thư mục lưu → xuất lần 1 & lần 2).
+- **Hoàn thành Giai đoạn 5Y — Tách biệt hoàn toàn 4 đường dẫn thư mục trong `Cài đặt` (`SettingsDialog` & `UserSettings`, 2026-12-17):**
+  - `core/user_settings.py`: Mở rộng `UserSettings` (lưu tại `%APPDATA%\ToolSlide\user_settings.json`) với đầy đủ 4 đường dẫn tách biệt:
+    1. `word_output_dir` — Thư mục lưu Word mặc định (Tab 1 `Lời Nhạc (Word)`).
+    2. `slide_template_dir` — Thư mục chứa mẫu nền slide (Tab 2 `Tạo Slide`, tự quét tối đa 4 file mẫu mới nhất).
+    3. `song_slide_output_dir` — Thư mục lưu slide bài hát mới (Tab 2 `Tạo Slide`, mặc định rơi về `ppt_output_dir` hoặc `Documents` nếu để trống).
+    4. `ppt_output_dir` — Thư mục lưu PowerPoint ghép (Tab 3 `Ghép Slide`).
+  - `ui/app.py`: Cập nhật `SettingsDialog` (`640×466`) hiển thị rõ 4 mục đường dẫn riêng biệt theo đúng thứ tự quy trình 3 tab; dùng `dataclasses.replace` khi đổi theme để bảo toàn đủ cả 4 đường dẫn.
+  - `ui/slide_tab.py`: Tách hoàn toàn `self.template_dir` khỏi `self.output_dir` (`set_template_dir`, `_scan_template_dir`); đổi thư mục lưu đầu ra hoặc xuất file mới không còn quét lại hay làm thay đổi dải chọn mẫu preview.
+  - Kiểm thử hồi quy toàn bộ: **51/51 pass trong 55.16 giây** (`.\.venv\Scripts\pytest.exe -v`).
+- **Hoàn thành Giai đoạn 5Z — Hiệu chỉnh Live Preview Tab `Tạo Slide` khớp 1:1 kích cỡ chữ & vị trí xuống dòng với PowerPoint thật (2026-12-17):**
+  - `core/slide_builder.py`:
+    - Bỏ hệ số phóng đại thừa `* 1.12` và trần kích thước giả trong `render_slide_preview_image()`; tính `px_size = round(effective_pt * (height / slide_height_pt))` đúng tỷ lệ thật với PowerPoint.
+    - Đọc chính xác kích thước trang slide (`p:sldSz cx, cy` từ `ppt/presentation.xml`), tọa độ & độ rộng thực của hộp chữ (`a:xfrm` với kế thừa từ `slideLayout`/`slideMaster` cho placeholder), lề trong `a:bodyPr` (`lIns`/`rIns`/`tIns`/`bIns`), căn lề (`algn`, `anchor`), giãn dòng (`lnSpc`), và `normAutofit` (`fontScale`) qua `SlideTextBoxLayout`.
+    - Quét thêm Windows Registry Fonts để nhận mọi font đã cài trên máy; khi mẫu dùng font không có trên Windows (như `BlinkMacSystemFont`), tự rơi về font Theme của mẫu (`Calibri`) giống hệt cơ chế thay thế của PowerPoint Windows thay vì `Segoe UI` (vốn rộng hơn ~9%).
+    - Dùng `draw.textlength()` đo độ rộng advance thực khi xuống dòng và giãn dòng `1.22 × px_size` (đã hiệu chuẩn trực tiếp với PowerPoint COM: sai lệch < 1–2px trên 720px).
+  - `ui/slide_tab.py`: Khung sân khấu xem trước tự bám đúng tỷ lệ thực `slide_width_pt / slide_height_pt` của file mẫu.
+  - Kiểm thử hồi quy toàn bộ: **52/52 pass trong 49.25 giây** (`.\.venv\Scripts\pytest.exe -v`, có test so sánh trực tiếp PNG xuất từ PowerPoint COM thật với Pillow preview lệch `<= 8px`).
+- **Hoàn thành Giai đoạn 5AA — Hiệu chỉnh công thức đo tràn trang Word (`estimate_page_fit`) khớp 40/40 trường hợp với Microsoft Word thật (2026-12-17):**
+  - `core/chord_cleaner.py`: Bỏ ước lượng thô (`chars_per_line = 21`, `capacity = 24 - 3`) vốn đếm dư dòng wrap và thiếu chiều cao A4; thay bằng đo trực tiếp theo đúng hình học trang A4 của `word_exporter.py` (`494.48 × 748.29 pt`, cột 2 rộng `236.74 pt`), đọc chiều cao dòng chuẩn Word từ bảng TrueType `OS/2 + hhea` (`max(usWinAscent + usWinDescent, hhea) / upm`) và đo độ rộng thực từng câu bằng `draw.textlength()` theo đúng `font_name` đang chọn.
+  - `core/word_exporter.py` & `ui/chord_tab.py`: Truyền `font_name` vào cả `split_lines_for_two_columns()` và `estimate_page_fit()`; sửa câu gợi ý khi đã bật 2 cột thành `gợi ý giảm cỡ chữ` (hoặc `chỉnh chia cột / giảm cỡ chữ` nếu chỉ bị lệch 1 cột).
+  - Kiểm thử trực tiếp bằng Microsoft Word COM: khớp **40/40** tổ hợp (`Times New Roman`, `Arial`, `Calibri`, `Tahoma` × 1–2 cột × 16–24pt); thêm `test_estimate_page_fit_matches_real_microsoft_word_pagination` trong `tests/test_word_exporter.py`. Full suite: **53/53 pass trong 61.64 giây**.
+- **Hoàn thành tinh chỉnh nhãn gọn & thông báo lỗi lưu file tiếng Việt (2026-12-17):**
+  - `ui/chord_tab.py`: Đổi tiêu đề khung xem trước thành `Xem trước (Word)` (căn trái, không bị đẩy mất chữ khi bật 2 cột) và rút gọn checkbox `Bỏ ngoặc [ ] cấu trúc` → `Bỏ ngoặc [ ]`.
+  - `ui/theme.py`, `ui/chord_tab.py`, `ui/slide_tab.py`, `ui/ppt_tab.py`: Thêm `format_file_save_error()` dịch lỗi `PermissionError` / file đang mở trong Word hoặc PowerPoint sang tiếng Việt rõ ràng kèm hướng dẫn đóng file hoặc đổi tên trên cả 3 tab.
+  - Kiểm thử hồi quy: toàn bộ **53/53 test** (`tests/test_ui_smoke.py` 12/12 pass + toàn bộ test core/Word/PowerPoint pass).
 - Người dùng có thể chạy thử ứng dụng ngay bằng lệnh:
   ```powershell
   .\.venv\Scripts\python.exe main.py
