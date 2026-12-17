@@ -38,12 +38,18 @@ def main() -> None:
             "--windowed",
             "--name",
             "ToolSlide",
+            "--icon",
+            "assets/app_icon.ico",
             "--collect-all",
             "customtkinter",
             "--collect-data",
             "certifi",
             "--add-data",
             "app_config.json;.",
+            "--add-data",
+            "assets/app_icon.ico;assets",
+            "--add-data",
+            "assets/app_icon.png;assets",
             "main.py",
         ]
     )

@@ -7,6 +7,7 @@ import os
 import sys
 import threading
 import webbrowser
+import tkinter as tk
 from dataclasses import replace
 from pathlib import Path
 from tkinter import filedialog, messagebox
@@ -36,6 +37,19 @@ from ui.slide_tab import SongSlideTab
 TAB_WORD = "Lời Nhạc (Word)"
 TAB_SLIDE = "Tạo Slide"
 TAB_MERGE = "Ghép Slide"
+
+
+def _resolve_asset_path(filename: str) -> Path | None:
+    """Locate bundled asset in PyInstaller _MEIPASS or source project assets/ directory."""
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "assets" / filename)
+    candidates.append(Path(__file__).resolve().parent.parent / "assets" / filename)
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
 
 
 class SettingsDialog(ctk.CTkToplevel):
@@ -266,12 +280,26 @@ class ToolSlideApp(ctk.CTk):
         theme.apply_theme(self._user_settings.theme_id)
         ctk.set_appearance_mode(theme.APPEARANCE_MODE)
 
+        is_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        if sys.platform == "win32" and not is_pytest:
+            try:
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ToolSlide.DesktopApp")
+            except Exception:
+                pass
+
         super().__init__()
+        self._app_icon_photo: tk.PhotoImage | None = None
+        self._apply_app_icon()
         self._settings_dialog: SettingsDialog | None = None
         self._latest_update_result: UpdateCheckResult | None = None
         self._checking_update = False
         self._applying_update = False
         self._current_tab_name = TAB_WORD
+        self._dirty_theme_tabs: set[str] = set()
+        self._lazy_theme_tabs: bool = not is_pytest
+        self._secondary_tabs_built = False
+        self.slide_tab: SongSlideTab | None = None
+        self.ppt_tab: PowerPointMergeTab | None = None
         self.header_frame: ctk.CTkFrame | None = None
 
         self.title(f"{self._app_config.app_name} v{self._app_config.app_version}")
@@ -284,12 +312,32 @@ class ToolSlideApp(ctk.CTk):
         self.grid_rowconfigure(1, weight=1)
 
         self._build_header()
-        self._build_content_area()
+        self._build_content_area(defer_secondary_tabs=not is_pytest)
         self._switch_tab(self._current_tab_name)
         self._apply_windows_titlebar_mode(theme.APPEARANCE_MODE == "dark")
 
-        if self._app_config.auto_check_update and not os.environ.get("PYTEST_CURRENT_TEST"):
+        if not is_pytest:
+            self.after(250, self._ensure_secondary_tabs_built)
+
+        if self._app_config.auto_check_update and not is_pytest:
             self.after(600, lambda: self._start_update_check(silent=True))
+
+    def _apply_app_icon(self) -> None:
+        """Apply unified ToolSlide icon to main window, taskbar, and all child dialogs."""
+        ico_path = _resolve_asset_path("app_icon.ico")
+        png_path = _resolve_asset_path("app_icon.png")
+        if sys.platform == "win32" and ico_path is not None:
+            try:
+                self.iconbitmap(default=str(ico_path))
+                self._iconbitmap_method_called = True
+            except Exception:
+                pass
+        if png_path is not None:
+            try:
+                self._app_icon_photo = tk.PhotoImage(file=str(png_path))
+                self.iconphoto(True, self._app_icon_photo)
+            except Exception:
+                pass
 
     def _build_header(self) -> None:
         header = ctk.CTkFrame(self, fg_color="transparent")
@@ -377,8 +425,8 @@ class ToolSlideApp(ctk.CTk):
         self.tab_switcher.set(self._current_tab_name)
         self.tab_switcher.grid(row=0, column=1, sticky="e")
 
-    def _build_content_area(self) -> None:
-        self.container = ctk.CTkFrame(self, fg_color="transparent")
+    def _build_content_area(self, *, defer_secondary_tabs: bool = False) -> None:
+        self.container = ctk.CTkFrame(self, fg_color=theme.BG_APP, corner_radius=0)
         self.container.grid(
             row=1,
             column=0,
@@ -389,16 +437,22 @@ class ToolSlideApp(ctk.CTk):
         self.container.grid_columnconfigure(0, weight=1)
         self.container.grid_rowconfigure(0, weight=1)
 
-        ppt_default_dir = resolve_existing_dir(self._user_settings.ppt_output_dir)
         word_default_dir = resolve_existing_dir(self._user_settings.word_output_dir)
-        tpl_default_dir = resolve_existing_dir(self._user_settings.slide_template_dir)
-        song_slide_default_dir = (
-            resolve_existing_dir(self._user_settings.song_slide_output_dir) or ppt_default_dir
-        )
-
         self.chord_tab = ChordWordTab(
             self.container,
             default_output_dir=word_default_dir,
+        )
+        if not defer_secondary_tabs:
+            self._ensure_secondary_tabs_built()
+
+    def _ensure_secondary_tabs_built(self) -> None:
+        if self._secondary_tabs_built or not self.winfo_exists():
+            return
+        self._secondary_tabs_built = True
+        ppt_default_dir = resolve_existing_dir(self._user_settings.ppt_output_dir)
+        tpl_default_dir = resolve_existing_dir(self._user_settings.slide_template_dir)
+        song_slide_default_dir = (
+            resolve_existing_dir(self._user_settings.song_slide_output_dir) or ppt_default_dir
         )
         self.slide_tab = SongSlideTab(
             self.container,
@@ -410,6 +464,8 @@ class ToolSlideApp(ctk.CTk):
             self.container,
             default_output_dir=ppt_default_dir,
         )
+        self._dirty_theme_tabs.discard(TAB_SLIDE)
+        self._dirty_theme_tabs.discard(TAB_MERGE)
 
     def _switch_tab(self, name: str) -> None:
         # Accept legacy tab aliases gently for backward compatibility
@@ -422,16 +478,25 @@ class ToolSlideApp(ctk.CTk):
         if hasattr(self, "tab_switcher") and self.tab_switcher.get() != target:
             self.tab_switcher.set(target)
 
+        if target != TAB_WORD:
+            self._ensure_secondary_tabs_built()
+
         tab_map = {
             TAB_WORD: self.chord_tab,
             TAB_SLIDE: self.slide_tab,
             TAB_MERGE: self.ppt_tab,
         }
-        active_widget = tab_map.get(target, self.chord_tab)
+        active_widget = tab_map.get(target) or self.chord_tab
+        if target in self._dirty_theme_tabs and active_widget is not None:
+            active_widget.apply_theme_colors()
+            self._dirty_theme_tabs.discard(target)
         for widget in tab_map.values():
-            if widget is not active_widget:
+            if widget is not None and widget is not active_widget:
                 widget.grid_forget()
         active_widget.grid(row=0, column=0, sticky="nsew")
+
+        if target == TAB_SLIDE and self.slide_tab is not None:
+            self.slide_tab.ensure_templates_scanned()
 
     def _on_theme_selected(self, label: str) -> None:
         chosen_id = theme.LABEL_TO_THEME_ID.get(label, "light_blue")
@@ -473,7 +538,17 @@ class ToolSlideApp(ctk.CTk):
         theme.apply_theme(theme_id)
         self._apply_windows_titlebar_mode(theme.APPEARANCE_MODE == "dark")
 
-        self.configure(fg_color=theme.BG_APP)
+        # Update root & top-level frames without cascading redundant redraws into hidden tabs
+        self._fg_color = self._check_color_type(theme.BG_APP)
+        tk.Tk.configure(self, bg=theme.BG_APP)
+        if self.header_frame is not None:
+            theme.retheme_frame_fast(
+                self.header_frame, fg_color="transparent", bg_color=theme.BG_APP
+            )
+        self.container._bg_color = theme.BG_APP
+        self.container._fg_color = self.container._check_color_type(theme.BG_APP)
+        self.container._draw(no_color_updates=False)
+
         self.lbl_app_title.configure(text_color=theme.TEXT_PRIMARY)
         self.opt_theme.configure(
             fg_color=theme.BG_SUBTLE,
@@ -502,9 +577,19 @@ class ToolSlideApp(ctk.CTk):
                 border_color=theme.BORDER,
             )
 
-        self.chord_tab.apply_theme_colors()
-        self.slide_tab.apply_theme_colors()
-        self.ppt_tab.apply_theme_colors()
+        tab_map = {
+            TAB_WORD: self.chord_tab,
+            TAB_SLIDE: self.slide_tab,
+            TAB_MERGE: self.ppt_tab,
+        }
+        for tab_name, tab_widget in tab_map.items():
+            if tab_widget is None:
+                continue
+            if not self._lazy_theme_tabs or tab_name == self._current_tab_name:
+                tab_widget.apply_theme_colors()
+                self._dirty_theme_tabs.discard(tab_name)
+            else:
+                self._dirty_theme_tabs.add(tab_name)
 
     def _open_settings_dialog(self) -> None:
         if self._settings_dialog is not None and self._settings_dialog.winfo_exists():
@@ -533,9 +618,11 @@ class ToolSlideApp(ctk.CTk):
         tpl_dir = resolve_existing_dir(new_settings.slide_template_dir)
         song_slide_dir = resolve_existing_dir(new_settings.song_slide_output_dir) or ppt_dir
         self.chord_tab.set_default_output_dir(word_dir)
-        self.slide_tab.set_default_output_dir(song_slide_dir)
-        self.slide_tab.set_template_dir(tpl_dir)
-        self.ppt_tab.set_default_output_dir(ppt_dir)
+        if self.slide_tab is not None:
+            self.slide_tab.set_default_output_dir(song_slide_dir)
+            self.slide_tab.set_template_dir(tpl_dir)
+        if self.ppt_tab is not None:
+            self.ppt_tab.set_default_output_dir(ppt_dir)
 
     def _safe_after(self, callback) -> None:
         try:

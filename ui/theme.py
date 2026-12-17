@@ -260,6 +260,44 @@ def sync_segmented_button_theme(seg) -> None:
                 pass
 
 
+def _propagate_bg_no_draw(parent, bg_color: str) -> None:
+    """Update _bg_color and Tk canvas bg on descendants without triggering redundant _draw() calls."""
+    import customtkinter as ctk
+
+    for child in parent.winfo_children():
+        if not isinstance(child, ctk.CTkBaseClass):
+            continue
+        child._bg_color = bg_color
+        canvas = getattr(child, "_canvas", None)
+        if canvas is not None:
+            try:
+                canvas.configure(bg=bg_color)
+            except Exception:
+                pass
+        if isinstance(child, ctk.CTkFrame) and getattr(child, "_fg_color", None) == "transparent":
+            try:
+                child._draw(no_color_updates=False)
+            except Exception:
+                pass
+            _propagate_bg_no_draw(child, bg_color)
+
+
+def retheme_frame_fast(
+    frame, *, fg_color: str, border_color: str | None = None, bg_color: str | None = None
+) -> None:
+    """Retheme a CTkFrame in a single _draw() pass without cascading redundant child redraws."""
+    if bg_color is not None:
+        frame._bg_color = bg_color
+    frame._fg_color = frame._check_color_type(fg_color, transparency=True)
+    if border_color is not None:
+        frame._border_color = frame._check_color_type(border_color)
+    if fg_color != "transparent":
+        _propagate_bg_no_draw(frame, fg_color)
+    elif bg_color is not None:
+        _propagate_bg_no_draw(frame, bg_color)
+    frame._draw(no_color_updates=False)
+
+
 def install_autohide_text_scrollbar(text_widgets, scrollbar):
     """Show a vertical CTkScrollbar only when at least one paired tk.Text overflows."""
     widgets = tuple(text_widgets) if isinstance(text_widgets, (list, tuple)) else (text_widgets,)

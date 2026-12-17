@@ -335,8 +335,9 @@ class SongSlideTab(ctk.CTkFrame):
         self._applied_tpl_style: TemplatePreviewStyle = TemplatePreviewStyle()
         self._color_options_map: dict[str, str] = dict(_BASE_TEXT_COLOR_OPTIONS)
 
-        # Template discovery & preview state (auto-populated from output_dir + optional custom file)
+        # Template discovery & preview state (deferred until Tab 2 is opened)
         self._dir_templates: list[Path] = []
+        self._template_dir_scanned = False
         self._custom_template_source: Path | None = None
         self._selected_template_source: Path | None = None
         self._template_previews: dict[Path, FirstSlidePreview] = {}
@@ -363,7 +364,7 @@ class SongSlideTab(ctk.CTkFrame):
         self._sync_left_hint_visibility()
         self._refresh_song_pills()
         self._update_slide_preview()
-        self._scan_template_dir(trigger_render=not bool(os.environ.get("PYTEST_CURRENT_TEST")))
+        self._refresh_template_cards()
 
     @staticmethod
     def _resolve_default_dir(default_output_dir: Path | None) -> Path:
@@ -375,6 +376,7 @@ class SongSlideTab(ctk.CTkFrame):
     def _build_song_list_bar(self) -> None:
         bar = ctk.CTkFrame(
             self,
+            height=52,
             fg_color=theme.BG_SURFACE,
             border_width=1,
             border_color=theme.BORDER_LIGHT,
@@ -382,7 +384,9 @@ class SongSlideTab(ctk.CTkFrame):
         )
         self._song_bar = bar
         bar.grid(row=0, column=0, sticky="ew", pady=(0, theme.GAP))
+        bar.grid_propagate(False)
         bar.grid_columnconfigure(0, weight=1)
+        bar.grid_rowconfigure(0, weight=1)
 
         self.song_pills_scroll = ctk.CTkScrollableFrame(
             bar,
@@ -1081,11 +1085,19 @@ class SongSlideTab(ctk.CTkFrame):
         self.output_dir = self._resolve_default_dir(folder)
         self._update_folder_label()
 
+    def ensure_templates_scanned(self) -> None:
+        """Scan template_dir lazily on first visit to Tab 2 so startup never launches PowerPoint COM."""
+        if self._template_dir_scanned:
+            return
+        self._template_dir_scanned = True
+        self._scan_template_dir(trigger_render=not bool(os.environ.get("PYTEST_CURRENT_TEST")))
+
     def set_template_dir(self, folder: Path | None) -> None:
         resolved = folder.resolve() if (folder is not None and folder.is_dir()) else None
         if resolved == self.template_dir:
             return
         self.template_dir = resolved
+        self._template_dir_scanned = True
         self._scan_template_dir(trigger_render=not bool(os.environ.get("PYTEST_CURRENT_TEST")))
 
     def _choose_output_dir(self) -> None:
@@ -2318,7 +2330,8 @@ class SongSlideTab(ctk.CTkFrame):
     # ── In-place Theme Synchronization (all 3 themes) ────────────────────────
 
     def apply_theme_colors(self) -> None:
-        """Retheme every widget in Tab 2 in-place without destroying/rebuilding."""
+        """Retheme every widget in Tab 2 in-place without cascading redundant child redraws."""
+        theme.retheme_frame_fast(self, fg_color="transparent", bg_color=theme.BG_APP)
         for card in (
             self._song_bar,
             self._cfg_bar,
@@ -2327,7 +2340,9 @@ class SongSlideTab(ctk.CTkFrame):
             self._tpl_panel,
             self._bottom_bar,
         ):
-            card.configure(fg_color=theme.BG_SURFACE, border_color=theme.BORDER_LIGHT)
+            theme.retheme_frame_fast(
+                card, fg_color=theme.BG_SURFACE, border_color=theme.BORDER_LIGHT, bg_color=theme.BG_APP
+            )
 
         for primary_btn in (self.btn_import_word, self.btn_create_ppt):
             primary_btn.configure(
@@ -2444,7 +2459,9 @@ class SongSlideTab(ctk.CTkFrame):
             )
 
         self.progress.configure(fg_color=theme.BG_SUBTLE, progress_color=theme.ACCENT)
-        self._stage_frame.configure(fg_color=theme.BG_PREVIEW, border_color=theme.BORDER_LIGHT)
+        theme.retheme_frame_fast(
+            self._stage_frame, fg_color=theme.BG_PREVIEW, border_color=theme.BORDER_LIGHT, bg_color=theme.BG_SURFACE
+        )
         self.lbl_slide_stage.configure(text_color=theme.TEXT_MUTED)
         theme.sync_scrollable_frame_theme(self.song_pills_scroll, fg_color=theme.BG_SURFACE)
         theme.sync_scrollable_frame_theme(self.slide_chips_scroll, fg_color=theme.BG_PREVIEW)

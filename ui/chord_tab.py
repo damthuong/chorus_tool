@@ -72,6 +72,7 @@ class ChordWordTab(ctk.CTkFrame):
     def _build_song_list_bar(self) -> None:
         bar = ctk.CTkFrame(
             self,
+            height=52,
             fg_color=theme.BG_SURFACE,
             border_width=1,
             border_color=theme.BORDER_LIGHT,
@@ -79,7 +80,9 @@ class ChordWordTab(ctk.CTkFrame):
         )
         self._song_bar = bar
         bar.grid(row=0, column=0, sticky="ew", pady=(0, theme.GAP))
+        bar.grid_propagate(False)
         bar.grid_columnconfigure(0, weight=1)
+        bar.grid_rowconfigure(0, weight=1)
 
         self.song_pills_scroll = ctk.CTkScrollableFrame(
             bar,
@@ -1264,9 +1267,12 @@ class ChordWordTab(ctk.CTkFrame):
         self.btn_open_word_dir.configure(state="normal")
 
     def apply_theme_colors(self) -> None:
-        """Retheme all existing Tab 2 widgets in-place without destroying/rebuilding."""
+        """Retheme all existing Tab 1 widgets in-place without cascading redundant child redraws."""
+        theme.retheme_frame_fast(self, fg_color="transparent", bg_color=theme.BG_APP)
         for card in (self._song_bar, self._cfg_bar, self._left_card, self._right_card, self._bottom_bar):
-            card.configure(fg_color=theme.BG_SURFACE, border_color=theme.BORDER_LIGHT)
+            theme.retheme_frame_fast(
+                card, fg_color=theme.BG_SURFACE, border_color=theme.BORDER_LIGHT, bg_color=theme.BG_APP
+            )
 
         self.btn_add_song.configure(
             fg_color=theme.ACCENT,
@@ -1351,9 +1357,15 @@ class ChordWordTab(ctk.CTkFrame):
             if hasattr(combo, "_entry"):
                 combo._entry.configure(insertbackground=theme.TEXT_PRIMARY)
 
-        self._preview_wrap.configure(fg_color=theme.BG_PREVIEW, border_color=theme.BORDER_LIGHT)
-        self.preview_two_col_frame.configure(fg_color=theme.BG_PREVIEW)
-        self._cols_container.configure(fg_color=theme.BG_PREVIEW)
+        theme.retheme_frame_fast(
+            self._preview_wrap, fg_color=theme.BG_PREVIEW, border_color=theme.BORDER_LIGHT, bg_color=theme.BG_SURFACE
+        )
+        theme.retheme_frame_fast(
+            self.preview_two_col_frame, fg_color=theme.BG_PREVIEW, bg_color=theme.BG_PREVIEW
+        )
+        theme.retheme_frame_fast(
+            self._cols_container, fg_color=theme.BG_PREVIEW, bg_color=theme.BG_PREVIEW
+        )
         self._col_divider.configure(fg_color=theme.BORDER)
         self.preview_title_label.configure(bg=theme.BG_PREVIEW, fg=theme.TEXT_PRIMARY)
         for widget in (self.preview_text, self.preview_col_left, self.preview_col_right):

@@ -343,46 +343,56 @@ class PowerPointMergeTab(ctk.CTkFrame):
         self._refresh_first_slide_cards()
 
     def _build_top_bar(self) -> None:
-        top = ctk.CTkFrame(self, fg_color="transparent")
+        top = ctk.CTkFrame(
+            self,
+            height=52,
+            fg_color=theme.BG_SURFACE,
+            border_width=1,
+            border_color=theme.BORDER_LIGHT,
+            corner_radius=theme.RADIUS,
+        )
+        self._top_bar = top
         top.grid(row=0, column=0, sticky="ew", pady=(0, theme.GAP))
+        top.grid_propagate(False)
         top.grid_columnconfigure(0, weight=1)
+        top.grid_rowconfigure(0, weight=1)
 
         self._lbl_top_title = ctk.CTkLabel(
             top,
             text="Danh sách file PowerPoint cần ghép",
-            font=(theme.FONT_UI, 14, "bold"),
+            font=(theme.FONT_UI, 13, "bold"),
             text_color=theme.TEXT_PRIMARY,
         )
-        self._lbl_top_title.grid(row=0, column=0, sticky="w")
+        self._lbl_top_title.grid(row=0, column=0, sticky="w", padx=(14, 8), pady=8)
 
         btn_group = ctk.CTkFrame(top, fg_color="transparent")
-        btn_group.grid(row=0, column=1, sticky="e")
+        btn_group.grid(row=0, column=1, sticky="e", padx=(0, 12), pady=8)
 
         self.btn_pick_batch = ctk.CTkButton(
             btn_group,
             text="Chọn các file PowerPoint",
-            font=(theme.FONT_UI, 13, "bold"),
+            font=(theme.FONT_UI, 12, "bold"),
             fg_color=theme.ACCENT,
             hover_color=theme.ACCENT_HOVER,
             text_color=theme.ACCENT_TEXT,
-            height=34,
-            corner_radius=theme.RADIUS,
+            height=32,
+            corner_radius=6,
             command=self._pick_batch_files,
         )
-        self.btn_pick_batch.pack(side="left", padx=(0, 8))
+        self.btn_pick_batch.pack(side="left", padx=(0, 6))
 
         self.btn_add_more = ctk.CTkButton(
             btn_group,
             text="+ Thêm file",
-            font=(theme.FONT_UI, 13),
+            font=(theme.FONT_UI, 12),
             fg_color=theme.BG_SUBTLE,
             hover_color=theme.BG_HOVER,
             text_color=theme.TEXT_PRIMARY,
             border_width=1,
             border_color=theme.BORDER,
-            height=34,
-            width=102,
-            corner_radius=theme.RADIUS,
+            height=32,
+            width=96,
+            corner_radius=6,
             command=self._add_more_files,
         )
         self.btn_add_more.pack(side="left")
@@ -1771,7 +1781,12 @@ class PowerPointMergeTab(ctk.CTkFrame):
         messagebox.showerror("Không thể tạo preview", error_msg, parent=self)
 
     def apply_theme_colors(self) -> None:
-        """Retheme all existing Tab 1 widgets and open preview dialog in-place."""
+        """Retheme all existing Tab 3 widgets and open preview dialog in-place without redundant redraws."""
+        theme.retheme_frame_fast(self, fg_color="transparent", bg_color=theme.BG_APP)
+        for panel in (self._top_bar, self._list_panel, self._preview_panel, self._bottom_bar):
+            theme.retheme_frame_fast(
+                panel, fg_color=theme.BG_SURFACE, border_color=theme.BORDER_LIGHT, bg_color=theme.BG_APP
+            )
         self._lbl_top_title.configure(text_color=theme.TEXT_PRIMARY)
         self.btn_pick_batch.configure(
             fg_color=theme.ACCENT,
@@ -1805,8 +1820,6 @@ class PowerPointMergeTab(ctk.CTkFrame):
             text_color=theme.ACCENT_TEXT,
         )
 
-        for panel in (self._list_panel, self._preview_panel, self._bottom_bar):
-            panel.configure(fg_color=theme.BG_SURFACE, border_color=theme.BORDER_LIGHT)
         for scroll in (self.scroll_list, self.first_slide_scroll):
             theme.sync_scrollable_frame_theme(
                 scroll, fg_color=theme.BG_APP, border_color=theme.BORDER_LIGHT

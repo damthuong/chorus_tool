@@ -915,3 +915,46 @@ def test_slide_tab_keeps_selected_template_after_changing_folder_and_real_com_ex
         assert info_2 == (light_bg_bgr, "Tahoma", 34.0, black_bgr)
     finally:
         app.destroy()
+
+
+def test_lazy_theme_defers_hidden_tabs_and_rethemes_on_tab_switch():
+    from ui.app import TAB_MERGE, TAB_SLIDE, TAB_WORD
+
+    app = ToolSlideApp()
+    try:
+        app._lazy_theme_tabs = True
+        assert app._current_tab_name == TAB_WORD
+        assert app.slide_tab._template_dir_scanned is False
+
+        # Switching theme on Tab 1 marks hidden tabs dirty without retheming them yet
+        app._on_theme_selected("Stage Dark")
+        assert app._dirty_theme_tabs == {TAB_SLIDE, TAB_MERGE}
+        assert _collect_stale_theme_colors(app.chord_tab, "dark_blue") == []
+
+        # Switching to Tab 2 flushes its theme update and triggers lazy template scan
+        app._switch_tab(TAB_SLIDE)
+        app.update()
+        assert TAB_SLIDE not in app._dirty_theme_tabs
+        assert TAB_MERGE in app._dirty_theme_tabs
+        assert app.slide_tab._template_dir_scanned is True
+        assert _collect_stale_theme_colors(app.slide_tab, "dark_blue") == []
+
+        # Switching to Tab 3 flushes its theme update cleanly
+        app._switch_tab(TAB_MERGE)
+        app.update()
+        assert app._dirty_theme_tabs == set()
+        assert _collect_stale_theme_colors(app.ppt_tab, "dark_blue") == []
+
+        # Top bars across all 3 tabs must have identical pixel height
+        heights = []
+        for tab_name, bar in (
+            (TAB_WORD, app.chord_tab._song_bar),
+            (TAB_SLIDE, app.slide_tab._song_bar),
+            (TAB_MERGE, app.ppt_tab._top_bar),
+        ):
+            app._switch_tab(tab_name)
+            app.update()
+            heights.append(bar.winfo_height())
+        assert len(set(heights)) == 1, f"Top bar heights diverged across tabs: {heights}"
+    finally:
+        app.destroy()

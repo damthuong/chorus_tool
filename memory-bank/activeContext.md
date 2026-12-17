@@ -150,6 +150,16 @@
   - **Tab 2 (`core/slide_builder.py`, `ui/slide_tab.py`):** Bỏ hẳn ô `Lời gốc` & thanh chuyển sub-tab, chỉ giữ 1 ô `Chỉnh Slide` duy nhất (`parse_script_to_slides` tự lọc hợp âm & hỗ trợ `hide_structure_labels` trực tiếp); đưa hint vào trong ô `Chỉnh Slide` căn giữa cân đối 1:1 với hint khung xem trước bên phải, đưa thanh chip nhảy slide vào bên trong mép dưới `_stage_frame` (ẩn khi < 2 slide) để mép trên/dưới 2 khung Trái–Phải luôn thẳng hàng tuyệt đối; tick/bỏ tick `Ẩn [Verse]/[Chorus]` hoặc đổi `Dòng/slide` sau khi đã chỉnh tay không còn revert làm mất tinh chỉnh; thêm `<Font mẫu> (Mẫu)` & `<Cỡ chữ mẫu> (Mẫu)` vào đầu dropdown để quay lại định dạng mẫu sau khi đổi font/cỡ; tự mở rộng lại dải preview mẫu khi không còn mẫu nào được chọn.
   - **Tab 3 (`ui/ppt_tab.py`):** Bỏ 6 dấu chấm thừa `⋮⋮` ở đầu mỗi dòng danh sách file (và thẻ kéo nổi), vẫn giữ nguyên kéo thả trên cả dòng; tự mở rộng lại dải preview nền khi bỏ chọn nền / bỏ nền ngoài / xóa file nền.
   - **Kiểm thử hồi quy toàn bộ:** **54/54 pass trong 55.73 giây** (`.\.venv\Scripts\pytest.exe -v`).
+- **Hoàn thành Giai đoạn 5AE — Tối ưu khởi động nhanh & tăng tốc đổi theme không đệ quy thừa (2026-12-17):**
+  - `ui/app.py`:
+    - Khởi động chỉ dựng trước Header + Tab 1 `Lời Nhạc (Word)`, dựng ngầm Tab 2 & Tab 3 sau `250ms` qua `_ensure_secondary_tabs_built()`.
+    - Cắt đứt đệ quy đổi màu từ cửa sổ gốc & `self.container` (`fg_color=theme.BG_APP`) lan xuống 2 tab đang ẩn; chỉ đổi màu ngay Header + Tab đang mở (`_dirty_theme_tabs`), 2 tab ẩn đồng bộ màu khi bấm sang (đã gỡ bỏ `WM_SETREDRAW` vì không tương thích với `tk.Canvas` gây kẹt frame).
+  - `ui/theme.py`, `ui/chord_tab.py`, `ui/slide_tab.py`, `ui/ppt_tab.py`: Thêm `retheme_frame_fast()` cập nhật màu các `CTkFrame` cha mà không kích hoạt vẽ lại đệ quy 2–4 lần trên toàn bộ widget con (giảm thời gian retheme các card khung chính từ `135.3ms` xuống `29.6ms`, nhanh hơn ~4.5 lần).
+  - `ui/slide_tab.py`: Trì hoãn quét thư mục mẫu PowerPoint (`ensure_templates_scanned`) sang lần đầu mở Tab 2 để không khởi động PowerPoint COM ngay lúc mở app.
+  - **Kiểm thử:** `tests/test_ui_smoke.py` **13/13 pass trong 40.42 giây** (đạt toàn bộ kiểm toán 3 theme toàn cây widget + `test_lazy_theme_defers_hidden_tabs_and_rethemes_on_tab_switch`).
+- **Hoàn thành Giai đoạn 5AF — Đồng bộ thanh tiêu đề 3 tab (`52px`) & Bộ icon riêng của `ToolSlide` (2026-12-17):**
+  - `ui/chord_tab.py`, `ui/slide_tab.py`, `ui/ppt_tab.py`: Đồng bộ thanh đầu tiên của cả 3 tab về cùng khung thẻ `BG_SURFACE` + viền `BORDER_LIGHT` và cố định `height=52` (`52px = 52px = 52px`), bổ sung assertion đo `winfo_height()` trong `tests/test_ui_smoke.py`.
+  - `assets/app_icon.ico`, `assets/app_icon.png`, `ui/app.py`, `build_exe.py`: Tạo bộ icon riêng cho `ToolSlide` (multi-size `16–256px`), gắn đồng bộ qua `SetCurrentProcessExplicitAppUserModelID` + `iconbitmap(default=...)` + `iconphoto(True, ...)` ngay lúc khởi tạo (vô hiệu hóa icon chữ `C` trễ 200ms của CustomTkinter), và cấu hình `--icon` + `--add-data` sẵn trong `build_exe.py` để khi đóng gói `.exe` icon file và icon taskbar đồng nhất 100%.
 - Người dùng có thể chạy thử ứng dụng ngay bằng lệnh:
   ```powershell
   .\.venv\Scripts\python.exe main.py
