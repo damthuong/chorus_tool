@@ -11,11 +11,12 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
-# PyInstaller build outputs (for future .exe packaging)
+# PyInstaller build outputs & local internal docs
 build/
 dist/
 *.spec
-BUILD_EXE_GUIDE.md
+docs/
+CODE_REVIEW.md
 
 # Temporary & lock files (PowerPoint / Word / merge staging)
 ~$*.pptx
