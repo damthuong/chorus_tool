@@ -19,6 +19,8 @@ class UserSettings:
     slide_template_dir: str = ""
     song_slide_output_dir: str = ""
     theme_id: str = "light_blue"
+    online_library_url: str = ""
+    online_library_pin: str = ""
 
 
 def normalize_theme_id(raw: str | None) -> str:
@@ -68,6 +70,8 @@ def load_user_settings(settings_path: str | Path | None = None) -> UserSettings:
         slide_template_dir=str(raw.get("slide_template_dir") or "").strip(),
         song_slide_output_dir=str(raw.get("song_slide_output_dir") or "").strip(),
         theme_id=normalize_theme_id(raw.get("theme_id")),
+        online_library_url=str(raw.get("online_library_url") or "").strip(),
+        online_library_pin=str(raw.get("online_library_pin") or "").strip(),
     )
 
 
@@ -84,6 +88,8 @@ def save_user_settings(
         slide_template_dir=settings.slide_template_dir.strip(),
         song_slide_output_dir=settings.song_slide_output_dir.strip(),
         theme_id=normalize_theme_id(settings.theme_id),
+        online_library_url=str(settings.online_library_url or "").strip(),
+        online_library_pin=str(settings.online_library_pin or "").strip(),
     )
     payload = asdict(normalized)
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
