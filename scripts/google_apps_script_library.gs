@@ -67,28 +67,36 @@ function _getKindFolder(kind) {
   return root.createFolder(cfg.folderName);
 }
 
-function _serializeFile(file, serviceUrl) {
+function _serializeFile(file) {
   const id = file.getId();
-  const downloadUrl = serviceUrl
-    ? serviceUrl + "?action=download&id=" + encodeURIComponent(id)
-    : (file.getDownloadUrl() || "");
-  const thumbnailUrl = serviceUrl
-    ? serviceUrl + "?action=thumbnail&id=" + encodeURIComponent(id)
-    : "";
   return {
     id: id,
     name: file.getName(),
     size: file.getSize(),
     modified_time: file.getLastUpdated().toISOString(),
-    download_url: downloadUrl,
-    thumbnail_url: thumbnailUrl
+    download_url: "https://drive.google.com/uc?export=download&id=" + encodeURIComponent(id),
+    thumbnail_url: "https://drive.google.com/thumbnail?id=" + encodeURIComponent(id) + "&sz=w640"
   };
+}
+
+function _countKindFiles(kind) {
+  const cfg = _getKindConfig(kind);
+  const folder = _getKindFolder(cfg.kind);
+  const files = folder.getFiles();
+  let count = 0;
+
+  while (files.hasNext()) {
+    const file = files.next();
+    if (!file.isTrashed() && file.getName().toLowerCase().endsWith(cfg.ext)) {
+      count += 1;
+    }
+  }
+  return count;
 }
 
 function _listKindFiles(kind) {
   const cfg = _getKindConfig(kind);
   const folder = _getKindFolder(cfg.kind);
-  const serviceUrl = _getServiceUrl();
   const files = folder.getFiles();
   const result = [];
 
@@ -101,7 +109,7 @@ function _listKindFiles(kind) {
     if (!name.toLowerCase().endsWith(cfg.ext)) {
       continue;
     }
-    result.push(_serializeFile(file, serviceUrl));
+    result.push(_serializeFile(file));
   }
 
   result.sort(function (a, b) {
@@ -116,8 +124,8 @@ function doGet(e) {
     const action = String(params.action || "").trim();
 
     if (action === "ping") {
-      const wordCount = _listKindFiles("word").length;
-      const pptCount = _listKindFiles("ppt").length;
+      const wordCount = _countKindFiles("word");
+      const pptCount = _countKindFiles("ppt");
       return _jsonResponse({
         ok: true,
         word_count: wordCount,
@@ -215,45 +223,56 @@ function doPost(e) {
     }
 
     const overwrite = Boolean(payload.overwrite);
-    const folder = _getKindFolder(cfg.kind);
-    const targetNorm = _normalizeName(filename);
-    const matches = [];
-    const existingFiles = folder.getFiles();
-
-    while (existingFiles.hasNext()) {
-      const f = existingFiles.next();
-      if (!f.isTrashed() && _normalizeName(f.getName()) === targetNorm) {
-        matches.push(f);
-      }
-    }
-
-    if (matches.length > 0 && !overwrite) {
-      const existing = matches[0];
+    const lock = LockService.getScriptLock();
+    if (!lock.tryLock(15000)) {
       return _jsonResponse({
         ok: false,
-        code: "exists",
-        existing: {
-          id: existing.getId(),
-          name: existing.getName(),
-          size: existing.getSize(),
-          modified_time: existing.getLastUpdated().toISOString()
-        }
+        error: "Hệ thống đang bận xử lý tải lên khác, vui lòng thử lại sau."
       });
     }
 
-    matches.forEach(function (f) {
-      f.setTrashed(true);
-    });
+    try {
+      const folder = _getKindFolder(cfg.kind);
+      const targetNorm = _normalizeName(filename);
+      const matches = [];
+      const existingFiles = folder.getFiles();
 
-    const bytes = Utilities.base64Decode(contentBase64);
-    const blob = Utilities.newBlob(bytes, cfg.mimeType, filename);
-    const created = folder.createFile(blob);
-    const serviceUrl = _getServiceUrl();
+      while (existingFiles.hasNext()) {
+        const f = existingFiles.next();
+        if (!f.isTrashed() && _normalizeName(f.getName()) === targetNorm) {
+          matches.push(f);
+        }
+      }
 
-    return _jsonResponse({
-      ok: true,
-      file: _serializeFile(created, serviceUrl)
-    });
+      if (matches.length > 0 && !overwrite) {
+        const existing = matches[0];
+        return _jsonResponse({
+          ok: false,
+          code: "exists",
+          existing: {
+            id: existing.getId(),
+            name: existing.getName(),
+            size: existing.getSize(),
+            modified_time: existing.getLastUpdated().toISOString()
+          }
+        });
+      }
+
+      matches.forEach(function (f) {
+        f.setTrashed(true);
+      });
+
+      const bytes = Utilities.base64Decode(contentBase64);
+      const blob = Utilities.newBlob(bytes, cfg.mimeType, filename);
+      const created = folder.createFile(blob);
+
+      return _jsonResponse({
+        ok: true,
+        file: _serializeFile(created)
+      });
+    } finally {
+      lock.releaseLock();
+    }
   } catch (err) {
     return _jsonResponse({
       ok: false,

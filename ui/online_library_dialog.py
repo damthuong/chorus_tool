@@ -208,6 +208,43 @@ def confirm_online_overwrite(parent, filename: str, *, remaining_count: int = 0)
     return dlg.result
 
 
+def make_threadsafe_overwrite_prompt(
+    parent,
+    safe_after: Callable[[Callable[[], None]], None],
+    prompt_fn: Callable[[str, int], str] | None = None,
+    *,
+    is_closed: Callable[[], bool] | None = None,
+) -> Callable[[str, int], str]:
+    """Wrap an overwrite prompt so background worker threads marshal UI prompts onto the Tk main thread."""
+
+    def _marshaled_prompt(filename: str, remaining: int) -> str:
+        if is_closed is not None and is_closed():
+            return "cancel"
+        done = threading.Event()
+        holder: list[str] = ["cancel"]
+
+        def _ask_on_main_thread() -> None:
+            try:
+                if prompt_fn is not None:
+                    holder[0] = prompt_fn(filename, remaining)
+                else:
+                    holder[0] = confirm_online_overwrite(
+                        parent, filename, remaining_count=remaining
+                    )
+            except Exception:
+                holder[0] = "cancel"
+            finally:
+                done.set()
+
+        safe_after(_ask_on_main_thread)
+        while not done.wait(timeout=0.1):
+            if is_closed is not None and is_closed():
+                return "cancel"
+        return holder[0]
+
+    return _marshaled_prompt
+
+
 def _format_upload_error(target_filename: str, res: OnlineUploadResult) -> str:
     msg = (res.message or "").strip()
     if res.status == "invalid_pin":
@@ -424,6 +461,8 @@ class OnlineLibraryDialog(ctk.CTkToplevel):
                 self.after_cancel(after_id)
             except Exception:
                 pass
+        self._row_widgets.clear()
+        self._preview_image_ref = None
         try:
             self.grab_release()
         except Exception:
@@ -783,10 +822,19 @@ class OnlineLibraryDialog(ctk.CTkToplevel):
             def _make_click(target_entry: OnlineFileEntry):
                 return lambda _e: self._select_preview_entry(target_entry)
 
+            def _make_double_click(target_id: str, target_var: tk.BooleanVar):
+                def _toggle(_e) -> None:
+                    target_var.set(not target_var.get())
+                    self._on_row_toggle(target_id, target_var)
+                return _toggle
+
             click_handler = _make_click(entry)
+            dbl_handler = _make_double_click(entry.id, var)
             for widget in (row_frame, lbl_name, lbl_meta):
                 widget.bind("<Button-1>", click_handler)
                 tk.Frame.bind(widget, "<Button-1>", click_handler, add="+")
+                widget.bind("<Double-Button-1>", dbl_handler)
+                tk.Frame.bind(widget, "<Double-Button-1>", dbl_handler, add="+")
 
             self._row_widgets.append(
                 {
@@ -901,6 +949,7 @@ class OnlineLibraryDialog(ctk.CTkToplevel):
         entry = self._active_preview_entry
         if entry is None or self._on_preview_ppt is None or self._is_busy:
             return
+        gen = self._preview_gen
         if self.btn_preview_all_slides is not None:
             self.btn_preview_all_slides.configure(state="disabled")
         self.lbl_status.configure(
@@ -913,22 +962,40 @@ class OnlineLibraryDialog(ctk.CTkToplevel):
                 cached_path = self._client.download_file(entry)
             except Exception as exc:
                 err = str(exc) or "Không thể tải file PowerPoint."
-                self._safe_after(lambda: self._on_preview_all_error(err))
+                self._safe_after(lambda: self._on_preview_all_error(gen, err))
                 return
-            self._safe_after(lambda: self._on_preview_all_ready(cached_path))
+            self._safe_after(lambda: self._on_preview_all_ready(gen, cached_path))
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _on_preview_all_ready(self, cached_path: Path) -> None:
-        if self.btn_preview_all_slides is not None and not self._is_busy:
+    def _on_preview_all_ready(self, gen: int, cached_path: Path) -> None:
+        if (
+            self.btn_preview_all_slides is not None
+            and not self._is_busy
+            and self._active_preview_entry is not None
+            and self._on_preview_ppt is not None
+        ):
             self.btn_preview_all_slides.configure(state="normal")
+        if gen != self._preview_gen:
+            return
         self.lbl_status.configure(text=f"Đã tải {cached_path.name}", text_color=theme.TEXT_SECONDARY)
         if self._on_preview_ppt is not None:
+            try:
+                self.grab_release()
+            except Exception:
+                pass
             self._on_preview_ppt(cached_path)
 
-    def _on_preview_all_error(self, err: str) -> None:
-        if self.btn_preview_all_slides is not None and not self._is_busy:
+    def _on_preview_all_error(self, gen: int, err: str) -> None:
+        if (
+            self.btn_preview_all_slides is not None
+            and not self._is_busy
+            and self._active_preview_entry is not None
+            and self._on_preview_ppt is not None
+        ):
             self.btn_preview_all_slides.configure(state="normal")
+        if gen != self._preview_gen:
+            return
         self.lbl_status.configure(text=f"Lỗi tải xem trước: {err}", text_color=theme.DANGER)
 
     def _on_confirm_clicked(self) -> None:

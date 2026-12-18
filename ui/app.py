@@ -204,6 +204,8 @@ class SettingsDialog(ctk.CTkToplevel):
             font=(theme.FONT_UI, 11),
             text_color=theme.TEXT_SECONDARY,
             anchor="w",
+            justify="left",
+            wraplength=568,
         )
         self.lbl_online_status.grid(row=11, column=0, sticky="ew", padx=16, pady=(0, 6))
 
@@ -401,7 +403,13 @@ class SettingsDialog(ctk.CTkToplevel):
         )
 
         def _worker() -> None:
-            result = DriveLibraryClient(url, pin).ping()
+            try:
+                result = DriveLibraryClient(url, pin).ping()
+            except Exception as exc:
+                result = OnlinePingResult(
+                    ok=False,
+                    message=f"Không thể kết nối tới thư viện Online ({exc}).",
+                )
             self._safe_after(lambda: self._on_ping_done(gen, result))
 
         threading.Thread(target=_worker, daemon=True).start()

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import queue
 import re
 import tempfile
+import threading
 import tkinter as tk
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,7 +30,11 @@ from core.word_exporter import (
     import_songs_from_docx,
 )
 from ui import theme
-from ui.online_library_dialog import OnlineLibraryDialog, upload_files_with_confirmation
+from ui.online_library_dialog import (
+    OnlineLibraryDialog,
+    make_threadsafe_overwrite_prompt,
+    upload_files_with_confirmation,
+)
 
 _INVALID_FILENAME_RE = re.compile(r'[\\/:*?"<>|]')
 
@@ -70,6 +76,11 @@ class ChordWordTab(ctk.CTkFrame):
         self._online_pin: str = str(online_pin or "").strip()
         self._online_dialog: OnlineLibraryDialog | None = None
         self._prompt_online_overwrite: Callable[[str, int], str] | None = None
+        self._is_busy = False
+        self._ui_queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
+        self._closed = False
+        self._poll_after_id: str | None = None
+        self._saved_merged_word_name: str = "Loi_bai_hat_sach"
         self._loading_song = False
         self._last_effective_split: int = 1
         self._last_total_lines: int = 0
@@ -93,6 +104,53 @@ class ChordWordTab(ctk.CTkFrame):
         self._load_song_into_fields(0)
         self._refresh_song_pills()
         self._update_preview()
+        self._poll_after_id = self.after(20, self._drain_ui_queue)
+
+    def _safe_after(self, callback: Callable[[], None]) -> None:
+        if self._closed:
+            return
+        self._ui_queue.put(callback)
+
+    def _drain_ui_queue(self) -> None:
+        self._poll_after_id = None
+        if self._closed:
+            return
+        try:
+            if not self.winfo_exists():
+                self._closed = True
+                return
+        except tk.TclError:
+            self._closed = True
+            return
+
+        while not self._closed:
+            try:
+                callback = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                if self.winfo_exists():
+                    callback()
+            except tk.TclError:
+                self._closed = True
+                break
+
+        if not self._closed:
+            try:
+                if self.winfo_exists():
+                    self._poll_after_id = self.after(20, self._drain_ui_queue)
+            except tk.TclError:
+                self._closed = True
+
+    def destroy(self) -> None:
+        self._closed = True
+        if self._poll_after_id is not None:
+            try:
+                self.after_cancel(self._poll_after_id)
+            except Exception:
+                pass
+            self._poll_after_id = None
+        super().destroy()
 
     def _build_song_list_bar(self) -> None:
         bar = ctk.CTkFrame(
@@ -1286,11 +1344,18 @@ class ChordWordTab(ctk.CTkFrame):
     def _on_export_mode_changed(self, value: str) -> None:
         is_individual = value == EXPORT_MODE_INDIVIDUAL
         if is_individual:
-            self._lbl_word_name.configure(text="Tên file Word (theo tiêu đề bài):")
+            if self.entry_word_name.cget("state") != "disabled":
+                current_text = self.entry_word_name.get()
+                if current_text != "(Tự đặt theo tiêu đề từng bài)":
+                    self._saved_merged_word_name = current_text
+            self.entry_word_name.configure(state="normal")
+            self.entry_word_name.delete(0, "end")
+            self.entry_word_name.insert(0, "(Tự đặt theo tiêu đề từng bài)")
             self.entry_word_name.configure(state="disabled")
         else:
-            self._lbl_word_name.configure(text="Tên file Word:")
             self.entry_word_name.configure(state="normal")
+            self.entry_word_name.delete(0, "end")
+            self.entry_word_name.insert(0, self._saved_merged_word_name)
 
     def _on_save_target_changed(self, value: str) -> None:
         is_online_only = value == SAVE_TARGET_ONLINE
@@ -1409,6 +1474,8 @@ class ChordWordTab(ctk.CTkFrame):
         self.lbl_word_folder.configure(text=f"Lưu tại: {text}")
 
     def _export_word(self) -> None:
+        if self._is_busy:
+            return
         self._save_current_song_fields()
         non_empty = [s for s in self.songs if s.title.strip() or s.raw_text.strip()]
         if not non_empty:
@@ -1470,6 +1537,7 @@ class ChordWordTab(ctk.CTkFrame):
         ]
 
         temp_dir_obj: tempfile.TemporaryDirectory[str] | None = None
+        async_upload_started = False
         try:
             if save_local:
                 target_dir = self.output_dir
@@ -1512,35 +1580,47 @@ class ChordWordTab(ctk.CTkFrame):
             if save_online:
                 client = DriveLibraryClient(self._online_url, pin=self._online_pin)
                 upload_items = [(p, p.name) for p in exported_paths]
-                uploaded, skipped, errors = upload_files_with_confirmation(
+                marshaled_prompt = make_threadsafe_overwrite_prompt(
                     self,
-                    client,
-                    "word",
-                    upload_items,
-                    prompt_fn=self._prompt_online_overwrite,
+                    self._safe_after,
+                    self._prompt_online_overwrite,
+                    is_closed=lambda: self._closed,
                 )
-                if errors:
-                    self._set_word_status(
-                        f"Lỗi tải lên Kho Online ({len(errors)} lỗi).", "danger"
-                    )
-                    messagebox.showerror(
-                        "Lỗi tải lên Kho Online",
-                        "\n".join(errors),
-                        parent=self,
-                    )
-                    return
+                self._is_busy = True
+                self.btn_export_word.configure(state="disabled")
+                self._set_word_status("Đang tải lên Kho Online...", "neutral")
+                worker_temp_dir = temp_dir_obj
+                total_exported = len(exported_paths)
 
-                skip_note = f" (bỏ qua {skipped})" if skipped else ""
-                if save_local:
-                    self._set_word_status(
-                        f"Đã lưu Local ({len(exported_paths)} file) & tải lên Online ({uploaded} file){skip_note}.",
-                        "success",
+                def _upload_worker() -> None:
+                    uploaded = 0
+                    skipped = 0
+                    errors: list[str] = []
+                    try:
+                        uploaded, skipped, errors = upload_files_with_confirmation(
+                            self,
+                            client,
+                            "word",
+                            upload_items,
+                            prompt_fn=marshaled_prompt,
+                        )
+                    except Exception as exc:
+                        errors = [str(exc) or "Không thể tải file lên Kho Online."]
+                    finally:
+                        if worker_temp_dir is not None:
+                            worker_temp_dir.cleanup()
+                    self._safe_after(
+                        lambda: self._on_online_upload_done(
+                            uploaded,
+                            skipped,
+                            errors,
+                            total_exported=total_exported,
+                            save_local=save_local,
+                        )
                     )
-                else:
-                    self._set_word_status(
-                        f"Đã tải lên Kho Online {uploaded} file Word{skip_note}.",
-                        "success",
-                    )
+
+                async_upload_started = True
+                threading.Thread(target=_upload_worker, daemon=True).start()
                 return
 
             if export_mode == EXPORT_MODE_INDIVIDUAL:
@@ -1554,8 +1634,62 @@ class ChordWordTab(ctk.CTkFrame):
                     "success",
                 )
         finally:
-            if temp_dir_obj is not None:
+            if temp_dir_obj is not None and not async_upload_started:
                 temp_dir_obj.cleanup()
+
+    def _on_online_upload_done(
+        self,
+        uploaded: int,
+        skipped: int,
+        errors: list[str],
+        *,
+        total_exported: int,
+        save_local: bool,
+    ) -> None:
+        self._is_busy = False
+        if not self.winfo_exists():
+            return
+        self.btn_export_word.configure(state="normal")
+        if errors:
+            self._set_word_status(
+                f"Lỗi tải lên Kho Online ({len(errors)} lỗi).", "danger"
+            )
+            messagebox.showerror(
+                "Lỗi tải lên Kho Online",
+                "\n".join(errors),
+                parent=self,
+            )
+            return
+
+        if uploaded == 0 and skipped > 0:
+            msg = (
+                f"Đã lưu Local ({total_exported} file); đã bỏ qua tải lên Kho Online (không ghi đè)."
+                if save_local
+                else "Đã bỏ qua tải lên Kho Online (không ghi đè)."
+            )
+            self._set_word_status(msg, "neutral")
+            return
+
+        if uploaded == 0:
+            msg = (
+                f"Đã lưu Local ({total_exported} file); đã hủy tải lên Kho Online."
+                if save_local
+                else "Đã hủy tải lên Kho Online."
+            )
+            self._set_word_status(msg, "neutral")
+            return
+
+        skip_note = f" (bỏ qua {skipped})" if skipped else ""
+        if save_local:
+            self._set_word_status(
+                f"Đã lưu Local ({total_exported} file) & tải lên Online ({uploaded} file){skip_note}.",
+                "success",
+            )
+        else:
+            self._set_word_status(
+                f"Đã tải lên Kho Online {uploaded} file Word{skip_note}.",
+                "success",
+            )
 
     def apply_theme_colors(self) -> None:
         """Retheme all existing Tab 1 widgets in-place without cascading redundant child redraws."""

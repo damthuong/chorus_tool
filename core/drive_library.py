@@ -393,6 +393,8 @@ class DriveLibraryClient:
 
         raw_bytes = self._try_direct_download(entry.download_url)
         if raw_bytes is None:
+            if "action=download" in (entry.download_url or ""):
+                raise RuntimeError(f"Không thể tải file {entry.name or entry.id}.")
             raw_bytes = self._download_via_script(entry.id)
 
         safe_id = _safe_fs_segment(entry.id, "file")
@@ -486,7 +488,7 @@ class DriveLibraryClient:
                         return cached
 
         fetched = self._try_direct_thumbnail(entry.thumbnail_url)
-        if fetched is None:
+        if fetched is None and "action=thumbnail" not in (entry.thumbnail_url or ""):
             fetched = self._thumbnail_via_script(entry.id)
         if fetched is None:
             return None

@@ -200,7 +200,17 @@ def test_tab1_export_individual_local_online_and_both_with_overwrite(tmp_path: P
             tab.txt_input.insert("1.0", "Bởi[G] ân điển Chúa ban")
             tab._on_field_changed()
 
-            # Switch export mode to Individual
+            # Switch export mode to Individual -> entry shows friendly placeholder, restores on Merged
+            tab.entry_word_name.delete(0, "end")
+            tab.entry_word_name.insert(0, "Tuyen_tap_CN")
+            tab.seg_export_mode.set("Từng bài riêng")
+            tab._on_export_mode_changed("Từng bài riêng")
+            app.update_idletasks()
+            assert tab.entry_word_name.get() == "(Tự đặt theo tiêu đề từng bài)"
+            tab.seg_export_mode.set("Ghép 1 file")
+            tab._on_export_mode_changed("Ghép 1 file")
+            app.update_idletasks()
+            assert tab.entry_word_name.get() == "Tuyen_tap_CN"
             tab.seg_export_mode.set("Từng bài riêng")
             tab._on_export_mode_changed("Từng bài riêng")
             app.update_idletasks()
@@ -213,19 +223,32 @@ def test_tab1_export_individual_local_online_and_both_with_overwrite(tmp_path: P
             local_files = sorted(p.name for p in local_dir.glob("*.docx"))
             assert local_files == ["Bởi Ân Điển.docx", "Hãy Tôn Vinh Ngài.docx"]
 
-            # 2) Online-only export with Local dir pointed to empty_local_dir
+            # 2) Online-only export with Local dir pointed to empty_local_dir (async background upload)
             tab.set_default_output_dir(empty_local_dir)
             tab.seg_save_target.set("Online")
             tab.btn_export_word.invoke()
-            app.update_idletasks()
+            client = DriveLibraryClient(server.url, pin="123456", cache_root=tmp_path / "verify_cache")
+            _pump(
+                app,
+                lambda: not tab._is_busy and len(client.list_files("word")) == 2,
+            )
 
             assert list(empty_local_dir.iterdir()) == []
-            client = DriveLibraryClient(server.url, pin="123456", cache_root=tmp_path / "verify_cache")
             remote_entries = client.list_files("word")
             assert sorted(e.name for e in remote_entries) == [
                 "Bởi Ân Điển.docx",
                 "Hãy Tôn Vinh Ngài.docx",
             ]
+
+            # 2b) Online-only export with skip_all -> neutral status, NOT green "Đã tải lên Kho Online"
+            tab._prompt_online_overwrite = lambda _name, _rem: "skip_all"
+            tab.btn_export_word.invoke()
+            _pump(
+                app,
+                lambda: not tab._is_busy and "bỏ qua" in tab.lbl_word_status.cget("text").lower(),
+            )
+            assert tab._word_status_kind == "neutral"
+            assert "Đã tải lên Kho Online" not in tab.lbl_word_status.cget("text")
 
             # 3) Edit song 2 lyrics, switch to "Cả hai", automate overwrite prompt -> "overwrite_all"
             tab.txt_input.delete("1.0", "end")
@@ -239,7 +262,12 @@ def test_tab1_export_individual_local_online_and_both_with_overwrite(tmp_path: P
             tab.set_default_output_dir(both_local_dir)
             tab.seg_save_target.set("Cả hai")
             tab.btn_export_word.invoke()
-            app.update_idletasks()
+            _pump(
+                app,
+                lambda: not tab._is_busy
+                and len(prompts_seen) == 1
+                and tab._word_status_kind == "success",
+            )
 
             # Overwrite prompt triggered once for first conflict, then overwrite_all handled the second
             assert len(prompts_seen) == 1

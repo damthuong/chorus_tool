@@ -39,7 +39,10 @@ from core.slide_builder import (
     render_slide_preview_image,
 )
 from ui import theme
-from ui.online_library_dialog import upload_files_with_confirmation
+from ui.online_library_dialog import (
+    make_threadsafe_overwrite_prompt,
+    upload_files_with_confirmation,
+)
 from ui.ppt_tab import SlidePreviewDialog, _configure_preview_card_image, _load_ctk_image
 
 _INVALID_FILENAME_RE = re.compile(r'[\\/:*?"<>|]')
@@ -2331,6 +2334,17 @@ class SongSlideTab(ctk.CTkFrame):
                     return
 
         tpl_path = self._selected_template_source
+        drive_client = self._get_drive_client() if save_online else None
+        marshaled_prompt = (
+            make_threadsafe_overwrite_prompt(
+                self,
+                self._safe_after,
+                self._prompt_online_overwrite,
+                is_closed=lambda: self._closed,
+            )
+            if save_online
+            else None
+        )
         self._is_busy = True
         self.progress.set(0)
         self._set_status(f"Đang tạo {len(export_jobs)} file PowerPoint...", "neutral")
@@ -2356,19 +2370,35 @@ class SongSlideTab(ctk.CTkFrame):
                         progress_callback=_on_progress,
                     )
                     saved_paths.append(saved)
+
+                upload_result: tuple[int, int, list[str]] | None = None
+                if save_online and saved_paths and drive_client is not None:
+                    self._safe_after(
+                        lambda: self._on_progress_ui(1.0, "Đang tải lên Kho Online...")
+                    )
+                    upload_items = [(p, p.name) for p in saved_paths]
+                    upload_result = upload_files_with_confirmation(
+                        self,
+                        drive_client,
+                        "ppt",
+                        upload_items,
+                        prompt_fn=marshaled_prompt,
+                    )
+
                 self._safe_after(
                     lambda: self._on_export_success(
                         saved_paths,
                         save_local=save_local,
                         save_online=save_online,
-                        temp_dir_obj=temp_dir_obj,
+                        upload_result=upload_result,
                     )
                 )
             except Exception as exc:
-                if temp_dir_obj is not None:
-                    temp_dir_obj.cleanup()
                 friendly = theme.format_file_save_error(exc, current_target, "PowerPoint")
                 self._safe_after(lambda err=friendly: self._on_export_error(err))
+            finally:
+                if temp_dir_obj is not None:
+                    temp_dir_obj.cleanup()
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -2384,64 +2414,67 @@ class SongSlideTab(ctk.CTkFrame):
         *,
         save_local: bool = True,
         save_online: bool = False,
-        temp_dir_obj: tempfile.TemporaryDirectory[str] | None = None,
+        upload_result: tuple[int, int, list[str]] | None = None,
     ) -> None:
-        try:
-            if not self.winfo_exists():
+        if not self.winfo_exists():
+            return
+        self.progress.set(1.0)
+        if save_local:
+            self.last_output_path = saved_paths[-1] if saved_paths else None
+        self._is_busy = False
+
+        if save_online and saved_paths:
+            if upload_result is None:
+                self._set_status("Chưa cấu hình Link Kho Online trong Cài đặt.", "warning")
+                self._update_controls_state()
                 return
-            self.progress.set(1.0)
-            if save_local:
-                self.last_output_path = saved_paths[-1] if saved_paths else None
-
-            if save_online and saved_paths:
-                client = self._get_drive_client()
-                if client is None:
-                    self._is_busy = False
-                    self._set_status("Chưa cấu hình Link Kho Online trong Cài đặt.", "warning")
-                    self._update_controls_state()
-                    return
-                self._set_status("Đang tải lên Kho Online...", "neutral")
-                upload_items = [(p, p.name) for p in saved_paths]
-                uploaded, skipped, errors = upload_files_with_confirmation(
-                    self,
-                    client,
-                    "ppt",
-                    upload_items,
-                    prompt_fn=self._prompt_online_overwrite,
+            uploaded, skipped, errors = upload_result
+            if errors:
+                self._set_status(f"Lỗi tải lên Kho Online ({len(errors)} lỗi).", "danger")
+                self._update_controls_state()
+                messagebox.showerror("Lỗi tải lên Kho Online", "\n".join(errors), parent=self)
+                return
+            if uploaded == 0 and skipped > 0:
+                msg = (
+                    f"Đã lưu Local ({len(saved_paths)} file); đã bỏ qua tải lên Kho Online (không ghi đè)."
+                    if save_local
+                    else "Đã bỏ qua tải lên Kho Online (không ghi đè)."
                 )
-                self._is_busy = False
-                if errors:
-                    self._set_status(f"Lỗi tải lên Kho Online ({len(errors)} lỗi).", "danger")
-                    self._update_controls_state()
-                    messagebox.showerror("Lỗi tải lên Kho Online", "\n".join(errors), parent=self)
-                    return
-
-                skip_note = f" (bỏ qua {skipped})" if skipped else ""
-                if save_local:
-                    self._set_status(
-                        f"Đã lưu Local ({len(saved_paths)} file) & tải lên Online ({uploaded} file){skip_note}.",
-                        "success",
-                    )
-                else:
-                    self._set_status(
-                        f"Đã tải lên Kho Online {uploaded} file PowerPoint{skip_note}.",
-                        "success",
-                    )
+                self._set_status(msg, "neutral")
+                self._update_controls_state()
+                return
+            if uploaded == 0:
+                msg = (
+                    f"Đã lưu Local ({len(saved_paths)} file); đã hủy tải lên Kho Online."
+                    if save_local
+                    else "Đã hủy tải lên Kho Online."
+                )
+                self._set_status(msg, "neutral")
                 self._update_controls_state()
                 return
 
-            self._is_busy = False
-            if len(saved_paths) == 1:
-                self._set_status(f"Hoàn tất! Đã tạo: {saved_paths[0].name}", "success")
+            skip_note = f" (bỏ qua {skipped})" if skipped else ""
+            if save_local:
+                self._set_status(
+                    f"Đã lưu Local ({len(saved_paths)} file) & tải lên Online ({uploaded} file){skip_note}.",
+                    "success",
+                )
             else:
                 self._set_status(
-                    f"Hoàn tất! Đã tạo {len(saved_paths)} file PowerPoint vào {self.output_dir.name}.",
+                    f"Đã tải lên Kho Online {uploaded} file PowerPoint{skip_note}.",
                     "success",
                 )
             self._update_controls_state()
-        finally:
-            if temp_dir_obj is not None:
-                temp_dir_obj.cleanup()
+            return
+
+        if len(saved_paths) == 1:
+            self._set_status(f"Hoàn tất! Đã tạo: {saved_paths[0].name}", "success")
+        else:
+            self._set_status(
+                f"Hoàn tất! Đã tạo {len(saved_paths)} file PowerPoint vào {self.output_dir.name}.",
+                "success",
+            )
+        self._update_controls_state()
 
     def _on_export_error(self, error_msg: str) -> None:
         if not self.winfo_exists():

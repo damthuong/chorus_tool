@@ -200,3 +200,33 @@ def test_get_drive_cache_root_respects_env(tmp_path: Path, monkeypatch: pytest.M
     custom = tmp_path / "custom_cache"
     monkeypatch.setenv("TOOL_SLIDE_DRIVE_CACHE_DIR", str(custom))
     assert get_drive_cache_root() == custom
+
+
+def test_no_duplicate_fallback_when_url_is_already_script_endpoint(tmp_path: Path) -> None:
+    with FakeAppsScriptServer() as server:
+        client = DriveLibraryClient(server.url, cache_root=tmp_path / "cache")
+        seen_urls: list[str] = []
+        orig_open = client._open_url
+
+        def _counting_open(req):
+            seen_urls.append(req.full_url)
+            return orig_open(req)
+
+        client._open_url = _counting_open  # type: ignore[method-assign]
+        missing_entry = drive_library.OnlineFileEntry(
+            id="nonexistent_id",
+            name="Missing.pptx",
+            kind="ppt",
+            size=10,
+            modified_time="2026-01-01T00:00:00Z",
+            download_url=f"{server.url}?action=download&id=nonexistent_id",
+            thumbnail_url=f"{server.url}?action=thumbnail&id=nonexistent_id",
+        )
+        with pytest.raises(RuntimeError):
+            client.download_file(missing_entry)
+        assert len(seen_urls) == 1
+
+        seen_urls.clear()
+        thumb = client.get_thumbnail_path(missing_entry)
+        assert thumb is None
+        assert len(seen_urls) == 1

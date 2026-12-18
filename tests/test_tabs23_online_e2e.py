@@ -61,7 +61,7 @@ def test_tab3_pick_online_ppt_adds_to_merge_list_and_reuses_cache(tmp_path: Path
 
         app = ToolSlideApp(
             initial_settings=UserSettings(
-                ppt_output_dir=str(tmp_path),
+                ppt_output_dir="",
                 online_library_url=server.url,
                 online_library_pin="123456",
             )
@@ -72,6 +72,7 @@ def test_tab3_pick_online_ppt_adds_to_merge_list_and_reuses_cache(tmp_path: Path
             app.update_idletasks()
             tab = app.ppt_tab
             assert tab is not None
+            assert tab.output_dir is None
 
             # 1st pick from Online Library
             tab.btn_pick_online.invoke()
@@ -95,6 +96,13 @@ def test_tab3_pick_online_ppt_adds_to_merge_list_and_reuses_cache(tmp_path: Path
             assert "Aba Cha Yêu Ơi" in tab.file_paths[0].name
             assert len(tab._file_row_widgets) == 1
             assert "Aba Cha Yêu Ơi" in tab._file_row_widgets[0]["name"].cget("text")
+
+            # Critical 2: default save dir must NEVER point into drive_cache when only Online files are added
+            resolved_default_dir = tab._resolve_default_save_dir(tab.file_paths[0])
+            cache_root = (tmp_path / "drive_cache").resolve()
+            assert resolved_default_dir.resolve() != cache_root
+            assert cache_root not in resolved_default_dir.resolve().parents
+            assert "drive_cache" not in tab.lbl_folder.cget("text").lower()
 
             hits_after_first = server.download_hits
             assert hits_after_first == 1
@@ -190,13 +198,29 @@ def test_tab3_online_save_target_uploads_and_confirms_overwrite(tmp_path: Path, 
             )
             assert list(local_dir.iterdir()) == []
 
-            # Second Online-only merge with same name -> triggers overwrite confirmation
+            # Second Online-only merge with same name -> skip must NOT report green success
+            skip_prompts: list[tuple[str, int]] = []
+            tab._prompt_online_overwrite = lambda name, rem: (
+                skip_prompts.append((name, rem)) or "skip"
+            )
+            tab.btn_merge.invoke()
+            _pump(app, lambda: not tab._is_busy and len(skip_prompts) == 1)
+            assert tab._status_kind == "neutral"
+            assert "Đã tải lên Kho Online" not in tab.lbl_status.cget("text")
+            assert "bỏ qua" in tab.lbl_status.cget("text").lower()
+
+            # Third Online-only merge with same name -> overwrite succeeds
             prompts_seen: list[tuple[str, int]] = []
             tab._prompt_online_overwrite = lambda name, rem: (
                 prompts_seen.append((name, rem)) or "overwrite"
             )
             tab.btn_merge.invoke()
-            _pump(app, lambda: not tab._is_busy and len(prompts_seen) == 1)
+            _pump(
+                app,
+                lambda: not tab._is_busy
+                and len(prompts_seen) == 1
+                and tab._status_kind == "success",
+            )
             assert prompts_seen[0][0] == "Chuong_trinh_CN.pptx"
             assert list(local_dir.iterdir()) == []
         finally:
@@ -265,6 +289,17 @@ def test_tab2_online_save_target_validates_config_and_uploads(tmp_path: Path, mo
             )
             assert list(local_dir.iterdir()) == []
 
+            # Export with Online-only + cancel -> neutral status, NOT green success
+            cancel_prompts: list[tuple[str, int]] = []
+            tab._prompt_online_overwrite = lambda name, rem: (
+                cancel_prompts.append((name, rem)) or "cancel"
+            )
+            tab.btn_create_ppt.invoke()
+            _pump(app, lambda: not tab._is_busy and len(cancel_prompts) == 1)
+            assert tab._status_kind == "neutral"
+            assert "Đã tải lên Kho Online" not in tab.lbl_status.cget("text")
+            assert "hủy" in tab.lbl_status.cget("text").lower()
+
             # Export with "Cả hai" -> saves Local AND asks overwrite confirmation for Online
             prompts_seen: list[tuple[str, int]] = []
             tab._prompt_online_overwrite = lambda name, rem: (
@@ -277,6 +312,7 @@ def test_tab2_online_save_target_validates_config_and_uploads(tmp_path: Path, mo
                 app,
                 lambda: not tab._is_busy
                 and len(prompts_seen) == 1
+                and tab._status_kind == "success"
                 and (local_dir / "Aba Cha Yêu Ơi.pptx").is_file(),
             )
             assert prompts_seen[0][0] == "Aba Cha Yêu Ơi.pptx"
