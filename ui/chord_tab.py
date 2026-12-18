@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import os
 import re
+import tempfile
 import tkinter as tk
 from dataclasses import dataclass
 from pathlib import Path
 from tkinter import filedialog, messagebox
+from typing import Callable
 
 import customtkinter as ctk
 
@@ -18,10 +20,23 @@ from core.chord_cleaner import (
     split_lines_for_two_columns,
     trim_edge_markers,
 )
-from core.word_exporter import SongInput, export_songs_to_word
+from core.drive_library import DriveLibraryClient
+from core.word_exporter import (
+    SongInput,
+    export_songs_individually,
+    export_songs_to_word,
+    import_songs_from_docx,
+)
 from ui import theme
+from ui.online_library_dialog import OnlineLibraryDialog, upload_files_with_confirmation
 
 _INVALID_FILENAME_RE = re.compile(r'[\\/:*?"<>|]')
+
+EXPORT_MODE_MERGED = "Ghép 1 file"
+EXPORT_MODE_INDIVIDUAL = "Từng bài riêng"
+SAVE_TARGET_LOCAL = "Local"
+SAVE_TARGET_ONLINE = "Online"
+SAVE_TARGET_BOTH = "Cả hai"
 
 
 @dataclass
@@ -39,12 +54,22 @@ class SongDraft:
 class ChordWordTab(ctk.CTkFrame):
     """Multi-song chord removal and per-page Word layout configurator."""
 
-    def __init__(self, master, default_output_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        master,
+        default_output_dir: Path | None = None,
+        online_url: str = "",
+        online_pin: str = "",
+    ) -> None:
         super().__init__(master, fg_color="transparent")
         self.songs: list[SongDraft] = [SongDraft()]
         self.active_index: int = 0
         self.output_dir: Path = self._resolve_word_default_dir(default_output_dir)
         self.last_output_path: Path | None = None
+        self._online_url: str = str(online_url or "").strip()
+        self._online_pin: str = str(online_pin or "").strip()
+        self._online_dialog: OnlineLibraryDialog | None = None
+        self._prompt_online_overwrite: Callable[[str, int], str] | None = None
         self._loading_song = False
         self._last_effective_split: int = 1
         self._last_total_lines: int = 0
@@ -106,11 +131,11 @@ class ChordWordTab(ctk.CTkFrame):
             hover_color=theme.ACCENT_HOVER,
             text_color=theme.ACCENT_TEXT,
             height=32,
-            width=96,
+            width=92,
             corner_radius=6,
             command=self._add_song,
         )
-        self.btn_add_song.pack(side="left", padx=(0, 6))
+        self.btn_add_song.pack(side="left", padx=(0, 4))
 
         btn_cfg = {
             "font": (theme.FONT_UI, 12),
@@ -123,16 +148,26 @@ class ChordWordTab(ctk.CTkFrame):
             "corner_radius": 6,
         }
 
-        self.btn_song_up = ctk.CTkButton(controls, text="Lên", width=48, command=self._move_song_up, **btn_cfg)
+        self.btn_import_docx = ctk.CTkButton(
+            controls, text="Mở .docx", width=78, command=self._import_local_docx_files, **btn_cfg
+        )
+        self.btn_import_docx.pack(side="left", padx=(0, 4))
+
+        self.btn_import_online = ctk.CTkButton(
+            controls, text="Kho Online", width=88, command=self._open_online_library_dialog, **btn_cfg
+        )
+        self.btn_import_online.pack(side="left", padx=(0, 6))
+
+        self.btn_song_up = ctk.CTkButton(controls, text="Lên", width=44, command=self._move_song_up, **btn_cfg)
         self.btn_song_up.pack(side="left", padx=(0, 4))
 
-        self.btn_song_down = ctk.CTkButton(controls, text="Xuống", width=54, command=self._move_song_down, **btn_cfg)
+        self.btn_song_down = ctk.CTkButton(controls, text="Xuống", width=50, command=self._move_song_down, **btn_cfg)
         self.btn_song_down.pack(side="left", padx=(0, 4))
 
         self.btn_delete_song = ctk.CTkButton(
             controls,
             text="Xóa bài",
-            width=68,
+            width=64,
             font=(theme.FONT_UI, 12),
             fg_color="transparent",
             hover_color=theme.DANGER_BG,
@@ -611,13 +646,73 @@ class ChordWordTab(ctk.CTkFrame):
         bottom.grid(row=3, column=0, sticky="ew")
         bottom.grid_columnconfigure(1, weight=1)
 
+        mode_row = ctk.CTkFrame(bottom, fg_color="transparent")
+        mode_row.grid(row=0, column=0, columnspan=3, sticky="ew", padx=16, pady=(10, 4))
+        mode_row.grid_columnconfigure(1, weight=1)
+
+        export_mode_box = ctk.CTkFrame(mode_row, fg_color="transparent")
+        export_mode_box.grid(row=0, column=0, sticky="w")
+
+        self._lbl_export_mode = ctk.CTkLabel(
+            export_mode_box,
+            text="Kiểu xuất:",
+            font=(theme.FONT_UI, 12, "bold"),
+            text_color=theme.TEXT_SECONDARY,
+        )
+        self._lbl_export_mode.pack(side="left", padx=(0, 6))
+
+        self.seg_export_mode = ctk.CTkSegmentedButton(
+            export_mode_box,
+            values=[EXPORT_MODE_MERGED, EXPORT_MODE_INDIVIDUAL],
+            font=(theme.FONT_UI, 12, "bold"),
+            fg_color=theme.BG_SUBTLE,
+            selected_color=theme.BG_SURFACE,
+            selected_hover_color=theme.BG_SURFACE,
+            unselected_color=theme.BG_SUBTLE,
+            unselected_hover_color=theme.BG_HOVER,
+            text_color=theme.TEXT_PRIMARY,
+            border_width=2,
+            height=28,
+            command=self._on_export_mode_changed,
+        )
+        self.seg_export_mode.set(EXPORT_MODE_MERGED)
+        self.seg_export_mode.pack(side="left")
+
+        save_target_box = ctk.CTkFrame(mode_row, fg_color="transparent")
+        save_target_box.grid(row=0, column=2, sticky="e")
+
+        self._lbl_save_target = ctk.CTkLabel(
+            save_target_box,
+            text="Nơi lưu:",
+            font=(theme.FONT_UI, 12, "bold"),
+            text_color=theme.TEXT_SECONDARY,
+        )
+        self._lbl_save_target.pack(side="left", padx=(0, 6))
+
+        self.seg_save_target = ctk.CTkSegmentedButton(
+            save_target_box,
+            values=[SAVE_TARGET_LOCAL, SAVE_TARGET_ONLINE, SAVE_TARGET_BOTH],
+            font=(theme.FONT_UI, 12, "bold"),
+            fg_color=theme.BG_SUBTLE,
+            selected_color=theme.BG_SURFACE,
+            selected_hover_color=theme.BG_SURFACE,
+            unselected_color=theme.BG_SUBTLE,
+            unselected_hover_color=theme.BG_HOVER,
+            text_color=theme.TEXT_PRIMARY,
+            border_width=2,
+            height=28,
+            command=self._on_save_target_changed,
+        )
+        self.seg_save_target.set(SAVE_TARGET_LOCAL)
+        self.seg_save_target.pack(side="left")
+
         self._lbl_word_name = ctk.CTkLabel(
             bottom,
             text="Tên file Word:",
             font=(theme.FONT_UI, 13, "bold"),
             text_color=theme.TEXT_PRIMARY,
         )
-        self._lbl_word_name.grid(row=0, column=0, sticky="w", padx=(16, 10), pady=(12, 8))
+        self._lbl_word_name.grid(row=1, column=0, sticky="w", padx=(16, 10), pady=(4, 6))
 
         self.entry_word_name = ctk.CTkEntry(
             bottom,
@@ -627,14 +722,14 @@ class ChordWordTab(ctk.CTkFrame):
             fg_color=theme.BG_EDITOR,
             border_color=theme.BORDER,
             text_color=theme.TEXT_PRIMARY,
-            height=36,
+            height=34,
             corner_radius=6,
         )
         self.entry_word_name.insert(0, "Loi_bai_hat_sach")
-        self.entry_word_name.grid(row=0, column=1, sticky="ew", padx=(0, 10), pady=(12, 8))
+        self.entry_word_name.grid(row=1, column=1, sticky="ew", padx=(0, 10), pady=(4, 6))
 
         folder_box = ctk.CTkFrame(bottom, fg_color="transparent")
-        folder_box.grid(row=0, column=2, sticky="e", padx=(0, 16), pady=(12, 8))
+        folder_box.grid(row=1, column=2, sticky="e", padx=(0, 16), pady=(4, 6))
 
         self.lbl_word_folder = ctk.CTkLabel(
             folder_box,
@@ -662,7 +757,7 @@ class ChordWordTab(ctk.CTkFrame):
         self._btn_word_folder.pack(side="left")
 
         action_row = ctk.CTkFrame(bottom, fg_color="transparent")
-        action_row.grid(row=1, column=0, columnspan=3, sticky="ew", padx=16, pady=(2, 12))
+        action_row.grid(row=2, column=0, columnspan=3, sticky="ew", padx=16, pady=(2, 10))
         action_row.grid_columnconfigure(0, weight=1)
 
         self.lbl_word_status = ctk.CTkLabel(
@@ -1183,6 +1278,118 @@ class ChordWordTab(ctk.CTkFrame):
         self.output_dir = self._resolve_word_default_dir(folder)
         self._update_folder_label()
 
+    def set_online_config(self, url: str, pin: str) -> None:
+        """Update Google Apps Script Web App URL and PIN for Online Drive operations."""
+        self._online_url = str(url or "").strip()
+        self._online_pin = str(pin or "").strip()
+
+    def _on_export_mode_changed(self, value: str) -> None:
+        is_individual = value == EXPORT_MODE_INDIVIDUAL
+        if is_individual:
+            self._lbl_word_name.configure(text="Tên file Word (theo tiêu đề bài):")
+            self.entry_word_name.configure(state="disabled")
+        else:
+            self._lbl_word_name.configure(text="Tên file Word:")
+            self.entry_word_name.configure(state="normal")
+
+    def _on_save_target_changed(self, value: str) -> None:
+        is_online_only = value == SAVE_TARGET_ONLINE
+        self._btn_word_folder.configure(state="disabled" if is_online_only else "normal")
+
+    def _load_docx_paths(self, paths: list[Path]) -> int:
+        """Load one or more .docx files into self.songs, replacing a single untouched empty draft."""
+        if not paths:
+            return 0
+        self._save_current_song_fields()
+
+        imported_drafts: list[SongDraft] = []
+        for raw_path in paths:
+            song_inputs = import_songs_from_docx(Path(raw_path))
+            for item in song_inputs:
+                imported_drafts.append(
+                    SongDraft(
+                        title=item.title,
+                        raw_text=item.raw_text,
+                        lyric_font_size=item.lyric_font_size,
+                        title_font_size=item.title_font_size,
+                        columns=2 if item.columns >= 2 else 1,
+                        column_split_line=item.column_split_line,
+                    )
+                )
+
+        if not imported_drafts:
+            return 0
+
+        is_single_empty = (
+            len(self.songs) == 1
+            and self.songs[0].title.strip() == ""
+            and self.songs[0].raw_text.strip() == ""
+        )
+        if is_single_empty:
+            self.songs = imported_drafts
+            first_new_index = 0
+        else:
+            first_new_index = len(self.songs)
+            self.songs.extend(imported_drafts)
+
+        self._load_song_into_fields(first_new_index)
+        self._set_word_status(
+            f"Đã nhập {len(imported_drafts)} bài từ file Word (.docx).", "success"
+        )
+        return len(imported_drafts)
+
+    def _import_local_docx_files(self) -> None:
+        selected = filedialog.askopenfilenames(
+            parent=self,
+            title="Chọn một hoặc nhiều file Word (.docx)",
+            filetypes=[("Word files", "*.docx"), ("All files", "*.*")],
+        )
+        if not selected:
+            return
+        try:
+            self._load_docx_paths([Path(p) for p in selected])
+        except Exception as exc:
+            self._set_word_status("Lỗi: Không thể đọc file Word (.docx).", "danger")
+            messagebox.showerror(
+                "Không thể mở file Word",
+                f"Đã xảy ra lỗi khi đọc file Word:\n{exc}",
+                parent=self,
+            )
+
+    def _open_online_library_dialog(self) -> None:
+        if not self._online_url:
+            self._set_word_status("Chưa cấu hình Link Kho Online trong Cài đặt.", "warning")
+            messagebox.showwarning(
+                "Chưa cấu hình Kho Online",
+                "Vui lòng mở Cài đặt và nhập Link Google Apps Script Web App trước khi dùng Kho Online.",
+                parent=self,
+            )
+            return
+        if self._online_dialog is not None and self._online_dialog.winfo_exists():
+            self._online_dialog.lift()
+            self._online_dialog.focus_force()
+            return
+        client = DriveLibraryClient(self._online_url, pin=self._online_pin)
+        self._online_dialog = OnlineLibraryDialog(
+            self,
+            kind="word",
+            client=client,
+            on_confirm=self._on_online_docx_confirmed,
+        )
+
+    def _on_online_docx_confirmed(self, paths: list[Path]) -> None:
+        if not paths:
+            return
+        try:
+            self._load_docx_paths(paths)
+        except Exception as exc:
+            self._set_word_status("Lỗi: Không thể đọc file Word tải từ Kho Online.", "danger")
+            messagebox.showerror(
+                "Không thể mở file Word Online",
+                f"Đã xảy ra lỗi khi đọc file Word từ Kho Online:\n{exc}",
+                parent=self,
+            )
+
     def _choose_output_dir(self) -> None:
         chosen = filedialog.askdirectory(
             parent=self, title="Chọn thư mục lưu file Word", initialdir=str(self.output_dir)
@@ -1208,30 +1415,45 @@ class ChordWordTab(ctk.CTkFrame):
             messagebox.showwarning("Chưa có nội dung", "Vui lòng nhập ít nhất 1 bài hát trước khi xuất Word.", parent=self)
             return
 
-        out_name = self.entry_word_name.get().strip()
-        if not out_name:
-            messagebox.showwarning("Thiếu tên file", "Vui lòng nhập tên file Word đầu ra.", parent=self)
-            return
-        if _INVALID_FILENAME_RE.search(out_name):
-            messagebox.showwarning(
-                "Tên file không hợp lệ",
-                'Tên file không được chứa các ký tự: \\ / : * ? " < > |',
+        export_mode = self.seg_export_mode.get()
+        save_target = self.seg_save_target.get()
+        save_local = save_target in (SAVE_TARGET_LOCAL, SAVE_TARGET_BOTH)
+        save_online = save_target in (SAVE_TARGET_ONLINE, SAVE_TARGET_BOTH)
+
+        if save_online and not self._online_url:
+            self._set_word_status("Chưa cấu hình Link Kho Online trong Cài đặt.", "danger")
+            messagebox.showerror(
+                "Chưa cấu hình Kho Online",
+                "Vui lòng mở Cài đặt và nhập Link Google Apps Script Web App trước khi lưu lên Kho Online.",
                 parent=self,
             )
             return
 
-        out_path = self.output_dir / out_name
-        if out_path.suffix.lower() != ".docx":
-            out_path = out_path.with_suffix(".docx")
-
-        if out_path.exists():
-            overwrite = messagebox.askyesno(
-                "File đã tồn tại",
-                f"File '{out_path.name}' đã tồn tại.\nBạn có muốn ghi đè không?",
-                parent=self,
-            )
-            if not overwrite:
+        merged_filename = ""
+        if export_mode == EXPORT_MODE_MERGED:
+            out_name = self.entry_word_name.get().strip()
+            if not out_name:
+                messagebox.showwarning("Thiếu tên file", "Vui lòng nhập tên file Word đầu ra.", parent=self)
                 return
+            if _INVALID_FILENAME_RE.search(out_name):
+                messagebox.showwarning(
+                    "Tên file không hợp lệ",
+                    'Tên file không được chứa các ký tự: \\ / : * ? " < > |',
+                    parent=self,
+                )
+                return
+            merged_filename = out_name if out_name.lower().endswith(".docx") else f"{out_name}.docx"
+
+            if save_local:
+                local_merged_path = self.output_dir / merged_filename
+                if local_merged_path.exists():
+                    overwrite = messagebox.askyesno(
+                        "File đã tồn tại",
+                        f"File '{local_merged_path.name}' đã tồn tại.\nBạn có muốn ghi đè không?",
+                        parent=self,
+                    )
+                    if not overwrite:
+                        return
 
         song_inputs = [
             SongInput(
@@ -1247,24 +1469,93 @@ class ChordWordTab(ctk.CTkFrame):
             for s in non_empty
         ]
 
+        temp_dir_obj: tempfile.TemporaryDirectory[str] | None = None
         try:
-            saved = export_songs_to_word(
-                song_inputs,
-                out_path,
-                font_name=self._get_font_name(),
-            )
-        except Exception as exc:
-            friendly = theme.format_file_save_error(exc, out_path, "Microsoft Word")
-            self._set_word_status(f"Lỗi: {friendly.splitlines()[0]}", "danger")
-            messagebox.showerror("Không thể xuất file Word", friendly, parent=self)
-            return
+            if save_local:
+                target_dir = self.output_dir
+            else:
+                temp_dir_obj = tempfile.TemporaryDirectory(prefix="tool_slide_word_online_")
+                target_dir = Path(temp_dir_obj.name)
 
-        self.last_output_path = saved
-        self._set_word_status(
-            f"Đã xuất {len(song_inputs)} bài (mỗi bài 1 trang): {saved.name}", "success"
-        )
-        self.btn_open_word.configure(state="normal")
-        self.btn_open_word_dir.configure(state="normal")
+            if export_mode == EXPORT_MODE_INDIVIDUAL:
+                try:
+                    exported_paths = export_songs_individually(
+                        song_inputs,
+                        target_dir,
+                        font_name=self._get_font_name(),
+                    )
+                except Exception as exc:
+                    friendly = theme.format_file_save_error(exc, target_dir, "Microsoft Word")
+                    self._set_word_status(f"Lỗi: {friendly.splitlines()[0]}", "danger")
+                    messagebox.showerror("Không thể xuất file Word", friendly, parent=self)
+                    return
+            else:
+                out_path = target_dir / merged_filename
+                try:
+                    saved = export_songs_to_word(
+                        song_inputs,
+                        out_path,
+                        font_name=self._get_font_name(),
+                    )
+                    exported_paths = [saved]
+                except Exception as exc:
+                    friendly = theme.format_file_save_error(exc, out_path, "Microsoft Word")
+                    self._set_word_status(f"Lỗi: {friendly.splitlines()[0]}", "danger")
+                    messagebox.showerror("Không thể xuất file Word", friendly, parent=self)
+                    return
+
+            if save_local and exported_paths:
+                self.last_output_path = exported_paths[0]
+                self.btn_open_word.configure(state="normal")
+                self.btn_open_word_dir.configure(state="normal")
+
+            if save_online:
+                client = DriveLibraryClient(self._online_url, pin=self._online_pin)
+                upload_items = [(p, p.name) for p in exported_paths]
+                uploaded, skipped, errors = upload_files_with_confirmation(
+                    self,
+                    client,
+                    "word",
+                    upload_items,
+                    prompt_fn=self._prompt_online_overwrite,
+                )
+                if errors:
+                    self._set_word_status(
+                        f"Lỗi tải lên Kho Online ({len(errors)} lỗi).", "danger"
+                    )
+                    messagebox.showerror(
+                        "Lỗi tải lên Kho Online",
+                        "\n".join(errors),
+                        parent=self,
+                    )
+                    return
+
+                skip_note = f" (bỏ qua {skipped})" if skipped else ""
+                if save_local:
+                    self._set_word_status(
+                        f"Đã lưu Local ({len(exported_paths)} file) & tải lên Online ({uploaded} file){skip_note}.",
+                        "success",
+                    )
+                else:
+                    self._set_word_status(
+                        f"Đã tải lên Kho Online {uploaded} file Word{skip_note}.",
+                        "success",
+                    )
+                return
+
+            if export_mode == EXPORT_MODE_INDIVIDUAL:
+                self._set_word_status(
+                    f"Đã xuất {len(exported_paths)} file Word riêng tại: {self.output_dir.name}",
+                    "success",
+                )
+            else:
+                self._set_word_status(
+                    f"Đã xuất {len(song_inputs)} bài (mỗi bài 1 trang): {exported_paths[0].name}",
+                    "success",
+                )
+        finally:
+            if temp_dir_obj is not None:
+                temp_dir_obj.cleanup()
 
     def apply_theme_colors(self) -> None:
         """Retheme all existing Tab 1 widgets in-place without cascading redundant child redraws."""
@@ -1285,6 +1576,8 @@ class ChordWordTab(ctk.CTkFrame):
             text_color=theme.ACCENT_TEXT,
         )
         for btn in (
+            self.btn_import_docx,
+            self.btn_import_online,
             self.btn_song_up,
             self.btn_song_down,
             self._btn_trim_edges,
@@ -1310,7 +1603,13 @@ class ChordWordTab(ctk.CTkFrame):
 
         for lbl in (self._lbl_title, self._lbl_left_hdr, self._lbl_right_hdr, self._lbl_word_name):
             lbl.configure(text_color=theme.TEXT_PRIMARY)
-        for lbl in (self._lbl_font_size, self._lbl_font_name, self.lbl_word_folder):
+        for lbl in (
+            self._lbl_font_size,
+            self._lbl_font_name,
+            self.lbl_word_folder,
+            self._lbl_export_mode,
+            self._lbl_save_target,
+        ):
             lbl.configure(text_color=theme.TEXT_SECONDARY)
         self.lbl_word_status.configure(text_color=theme.status_color(self._word_status_kind))
 
@@ -1342,7 +1641,8 @@ class ChordWordTab(ctk.CTkFrame):
                 button_hover_color=theme.TEXT_MUTED,
             )
 
-        theme.sync_segmented_button_theme(self.seg_columns)
+        for seg in (self.seg_columns, self.seg_export_mode, self.seg_save_target):
+            theme.sync_segmented_button_theme(seg)
         for combo in (self.opt_font_size, self.opt_font_name):
             combo.configure(
                 fg_color=theme.BG_EDITOR,
