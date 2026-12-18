@@ -27,6 +27,8 @@ CODE_REVIEW.md
 # IDE & OS artifacts
 .vscode/
 .idea/
+.worktrees/
+.superpowers/
 Thumbs.db
 Desktop.ini
 *.log
