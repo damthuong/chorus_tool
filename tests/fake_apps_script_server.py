@@ -1,0 +1,399 @@
+"""Local HTTP test server mimicking the ToolSlide Google Apps Script Web App."""
+
+from __future__ import annotations
+
+import base64
+import json
+import threading
+import unicodedata
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+# Valid 1x1 transparent PNG image for default thumbnails.
+DEFAULT_THUMBNAIL_PNG = (
+    b"\x89PNG\r\n\x1a\n"
+    b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
+    b"\x00\x00\x00\x0bIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4"
+    b"\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+_KIND_CONFIG = {
+    "word": {
+        "ext": ".docx",
+        "mime": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    },
+    "ppt": {
+        "ext": ".pptx",
+        "mime": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    },
+}
+
+
+def _normalize_name(name: str) -> str:
+    return unicodedata.normalize("NFC", str(name or "").strip()).lower()
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+@dataclass
+class _StoredFile:
+    id: str
+    kind: str
+    name: str
+    content: bytes
+    modified_time: str
+    thumbnail_bytes: bytes | None
+    trashed: bool = False
+
+
+class FakeAppsScriptServer:
+    """Thread-safe local HTTP server implementing the Apps Script Drive contract."""
+
+    def __init__(self, pin: str = "123456", private_mode: bool = False) -> None:
+        self.pin = str(pin)
+        self.private_mode = bool(private_mode)
+
+        self._lock = threading.RLock()
+        self._id_seq = 0
+        self._files: dict[str, _StoredFile] = {}
+
+        self.download_hits = 0
+        self.download_fallback_hits = 0
+        self.thumbnail_hits = 0
+        self.thumbnail_fallback_hits = 0
+        self.upload_requests = 0
+
+        self._httpd: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def url(self) -> str:
+        if self._httpd is None:
+            raise RuntimeError("FakeAppsScriptServer has not been started.")
+        host, port = self._httpd.server_address[:2]
+        return f"http://{host}:{port}/exec"
+
+    @property
+    def _base_origin(self) -> str:
+        if self._httpd is None:
+            raise RuntimeError("FakeAppsScriptServer has not been started.")
+        host, port = self._httpd.server_address[:2]
+        return f"http://{host}:{port}"
+
+    def start(self) -> "FakeAppsScriptServer":
+        if self._httpd is not None:
+            return self
+        server_ref = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def _send_json(self, payload: dict[str, Any], status: int = 200) -> None:
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _send_bytes(self, body: bytes, content_type: str, status: int = 200) -> None:
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:  # noqa: N802
+                parsed = urlparse(self.path)
+                path = parsed.path
+
+                if path.startswith("/direct-download/"):
+                    file_id = path[len("/direct-download/") :]
+                    server_ref._handle_direct_download(self, file_id)
+                    return
+
+                if path.startswith("/direct-thumb/"):
+                    file_id = path[len("/direct-thumb/") :]
+                    server_ref._handle_direct_thumbnail(self, file_id)
+                    return
+
+                if path == "/exec":
+                    params = {k: v[0] for k, v in parse_qs(parsed.query).items() if v}
+                    payload = server_ref._handle_exec_get(params)
+                    self._send_json(payload)
+                    return
+
+                self._send_bytes(b"Not Found", "text/plain; charset=utf-8", status=404)
+
+            def do_POST(self) -> None:  # noqa: N802
+                parsed = urlparse(self.path)
+                if parsed.path != "/exec":
+                    self._send_bytes(b"Not Found", "text/plain; charset=utf-8", status=404)
+                    return
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    body = json.loads(raw.decode("utf-8"))
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": f"Invalid JSON: {exc}"})
+                    return
+                payload = server_ref._handle_exec_post(body if isinstance(body, dict) else {})
+                self._send_json(payload)
+
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        if self._httpd is not None:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+            self._httpd = None
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+
+    def __enter__(self) -> "FakeAppsScriptServer":
+        return self.start()
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.stop()
+
+    def _next_id(self) -> str:
+        self._id_seq += 1
+        return f"file_{self._id_seq:04d}"
+
+    def add_file(
+        self,
+        kind: str,
+        name: str,
+        content: bytes,
+        *,
+        modified_time: str | None = None,
+        thumbnail_bytes: bytes | None = None,
+    ) -> str:
+        norm_kind = str(kind or "").strip().lower()
+        if norm_kind not in _KIND_CONFIG:
+            raise ValueError(f"Unsupported kind: {kind}")
+        with self._lock:
+            file_id = self._next_id()
+            thumb = DEFAULT_THUMBNAIL_PNG if thumbnail_bytes is None else (thumbnail_bytes or None)
+            self._files[file_id] = _StoredFile(
+                id=file_id,
+                kind=norm_kind,
+                name=str(name),
+                content=bytes(content),
+                modified_time=modified_time or _utc_now_iso(),
+                thumbnail_bytes=thumb,
+            )
+            return file_id
+
+    def update_file(
+        self,
+        file_id: str,
+        content: bytes,
+        *,
+        modified_time: str | None = None,
+        thumbnail_bytes: bytes | None = None,
+    ) -> None:
+        with self._lock:
+            record = self._files[file_id]
+            record.content = bytes(content)
+            record.modified_time = modified_time or _utc_now_iso()
+            if thumbnail_bytes is not None:
+                record.thumbnail_bytes = thumbnail_bytes or None
+
+    def add_raw_other_file(self, kind: str, name: str, content: bytes) -> str:
+        """Add an arbitrary non-matching file (e.g. .pdf) to test strict filtering."""
+        norm_kind = str(kind or "").strip().lower()
+        if norm_kind not in _KIND_CONFIG:
+            raise ValueError(f"Unsupported kind: {kind}")
+        with self._lock:
+            file_id = self._next_id()
+            self._files[file_id] = _StoredFile(
+                id=file_id,
+                kind=norm_kind,
+                name=str(name),
+                content=bytes(content),
+                modified_time=_utc_now_iso(),
+                thumbnail_bytes=None,
+            )
+            return file_id
+
+    def _serialize_file(self, record: _StoredFile) -> dict[str, Any]:
+        origin = self._base_origin
+        return {
+            "id": record.id,
+            "name": record.name,
+            "size": len(record.content),
+            "modified_time": record.modified_time,
+            "download_url": f"{origin}/direct-download/{record.id}",
+            "thumbnail_url": f"{origin}/direct-thumb/{record.id}",
+        }
+
+    def _list_valid_files(self, kind: str) -> list[_StoredFile]:
+        cfg = _KIND_CONFIG.get(kind)
+        if cfg is None:
+            raise ValueError(f"Loại thư viện không hợp lệ: {kind}")
+        ext = cfg["ext"]
+        items = [
+            f
+            for f in self._files.values()
+            if not f.trashed and f.kind == kind and f.name.lower().endswith(ext)
+        ]
+        items.sort(key=lambda f: f.name.lower())
+        return items
+
+    def _handle_direct_download(self, handler: BaseHTTPRequestHandler, file_id: str) -> None:
+        with self._lock:
+            if self.private_mode:
+                handler._send_bytes(b"<html><body>Forbidden</body></html>", "text/html", status=403)
+                return
+            record = self._files.get(file_id)
+            if record is None or record.trashed:
+                handler._send_bytes(b"Not Found", "text/plain", status=404)
+                return
+            self.download_hits += 1
+            content = record.content
+            mime = _KIND_CONFIG[record.kind]["mime"]
+        handler._send_bytes(content, mime, status=200)
+
+    def _handle_direct_thumbnail(self, handler: BaseHTTPRequestHandler, file_id: str) -> None:
+        with self._lock:
+            if self.private_mode:
+                handler._send_bytes(b"<html><body>Forbidden</body></html>", "text/html", status=403)
+                return
+            record = self._files.get(file_id)
+            if record is None or record.trashed or not record.thumbnail_bytes:
+                handler._send_bytes(b"Not Found", "text/plain", status=404)
+                return
+            self.thumbnail_hits += 1
+            thumb = record.thumbnail_bytes
+        handler._send_bytes(thumb, "image/png", status=200)
+
+    def _handle_exec_get(self, params: dict[str, str]) -> dict[str, Any]:
+        action = str(params.get("action") or "").strip()
+        with self._lock:
+            if action == "ping":
+                return {
+                    "ok": True,
+                    "word_count": len(self._list_valid_files("word")),
+                    "ppt_count": len(self._list_valid_files("ppt")),
+                }
+
+            if action == "list":
+                kind = str(params.get("kind") or "word").strip().lower()
+                if kind not in _KIND_CONFIG:
+                    return {"ok": False, "error": f"Loại thư viện không hợp lệ: {kind}"}
+                files = [self._serialize_file(f) for f in self._list_valid_files(kind)]
+                return {"ok": True, "files": files}
+
+            if action == "download":
+                file_id = str(params.get("id") or "").strip()
+                if not file_id:
+                    return {"ok": False, "error": "Thiếu tham số id."}
+                record = self._files.get(file_id)
+                if record is None or record.trashed:
+                    return {"ok": False, "error": "File đã bị xóa."}
+                self.download_hits += 1
+                self.download_fallback_hits += 1
+                return {
+                    "ok": True,
+                    "name": record.name,
+                    "mime_type": _KIND_CONFIG[record.kind]["mime"],
+                    "content_base64": base64.b64encode(record.content).decode("ascii"),
+                }
+
+            if action == "thumbnail":
+                file_id = str(params.get("id") or "").strip()
+                if not file_id:
+                    return {"ok": False, "error": "Thiếu tham số id."}
+                record = self._files.get(file_id)
+                if record is None or record.trashed or not record.thumbnail_bytes:
+                    return {"ok": False, "error": "no_thumbnail"}
+                self.thumbnail_hits += 1
+                self.thumbnail_fallback_hits += 1
+                return {
+                    "ok": True,
+                    "mime_type": "image/png",
+                    "content_base64": base64.b64encode(record.thumbnail_bytes).decode("ascii"),
+                }
+
+            return {"ok": False, "error": f"Action không hợp lệ: {action}"}
+
+    def _handle_exec_post(self, payload: dict[str, Any]) -> dict[str, Any]:
+        action = str(payload.get("action") or "").strip()
+        if action != "upload":
+            return {"ok": False, "error": f"Action không hợp lệ: {action}"}
+
+        with self._lock:
+            self.upload_requests += 1
+
+            pin = str(payload.get("pin") or "")
+            if not self.pin or pin != self.pin:
+                return {
+                    "ok": False,
+                    "code": "invalid_pin",
+                    "error": "Sai mã ghi file (PIN).",
+                }
+
+            kind = str(payload.get("kind") or "").strip().lower()
+            cfg = _KIND_CONFIG.get(kind)
+            if cfg is None:
+                return {"ok": False, "error": f"Loại thư viện không hợp lệ: {kind}"}
+
+            raw_name = str(payload.get("filename") or "").strip()
+            filename = raw_name.replace("\\", "/").split("/")[-1]
+            if not filename or not filename.lower().endswith(cfg["ext"]):
+                return {
+                    "ok": False,
+                    "error": f"Tên file không hợp lệ (cần đuôi {cfg['ext']}).",
+                }
+
+            content_b64 = str(payload.get("content_base64") or "").strip()
+            if not content_b64:
+                return {"ok": False, "error": "Thiếu nội dung file (content_base64)."}
+
+            overwrite = bool(payload.get("overwrite"))
+            target_norm = _normalize_name(filename)
+            matches = [
+                f
+                for f in self._files.values()
+                if not f.trashed and f.kind == kind and _normalize_name(f.name) == target_norm
+            ]
+
+            if matches and not overwrite:
+                existing = matches[0]
+                return {
+                    "ok": False,
+                    "code": "exists",
+                    "existing": {
+                        "id": existing.id,
+                        "name": existing.name,
+                        "size": len(existing.content),
+                        "modified_time": existing.modified_time,
+                    },
+                }
+
+            for old_file in matches:
+                old_file.trashed = True
+
+            data = base64.b64decode(content_b64)
+            new_id = self._next_id()
+            created = _StoredFile(
+                id=new_id,
+                kind=kind,
+                name=filename,
+                content=data,
+                modified_time=_utc_now_iso(),
+                thumbnail_bytes=DEFAULT_THUMBNAIL_PNG,
+            )
+            self._files[new_id] = created
+            return {"ok": True, "file": self._serialize_file(created)}

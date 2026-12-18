@@ -1,0 +1,606 @@
+"""Online Google Drive Library client (via Google Apps Script Web App) and smart disk cache."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import tempfile
+import threading
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from core.updater import _create_ssl_context
+
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+
+_KIND_EXT = {
+    "word": ".docx",
+    "ppt": ".pptx",
+}
+
+_USER_AGENT = "ToolSlideDriveClient/1.0"
+_INVALID_FS_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+
+
+@dataclass(frozen=True)
+class OnlineFileEntry:
+    """Metadata for a single file stored in the Online Drive library."""
+
+    id: str
+    name: str
+    kind: str
+    size: int
+    modified_time: str
+    download_url: str
+    thumbnail_url: str
+
+
+@dataclass(frozen=True)
+class OnlinePingResult:
+    """Result of testing connectivity to the Online Drive Apps Script Web App."""
+
+    ok: bool
+    word_count: int = 0
+    ppt_count: int = 0
+    message: str = ""
+
+
+@dataclass(frozen=True)
+class OnlineUploadResult:
+    """Result of uploading a local file to the Online Drive library."""
+
+    ok: bool
+    status: str  # "uploaded" | "exists" | "invalid_pin" | "too_large" | "error"
+    message: str = ""
+    file_entry: OnlineFileEntry | None = None
+    existing_entry: OnlineFileEntry | None = None
+
+
+def normalize_search_text(text: str) -> str:
+    """Normalize Vietnamese text for accent- and case-insensitive search."""
+    raw = str(text or "").replace("Đ", "D").replace("đ", "d")
+    decomposed = unicodedata.normalize("NFD", raw)
+    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    return " ".join(stripped.lower().split())
+
+
+def get_drive_cache_root() -> Path:
+    """Resolve the local disk cache root directory for Online Drive files."""
+    env_dir = os.environ.get("TOOL_SLIDE_DRIVE_CACHE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata:
+        return Path(appdata) / "ToolSlide" / "drive_cache"
+    return Path.home() / ".tool_slide_drive_cache"
+
+
+def _normalize_nfc_lower(name: str) -> str:
+    return unicodedata.normalize("NFC", str(name or "").strip()).lower()
+
+
+def _safe_fs_segment(value: str, fallback: str = "item") -> str:
+    cleaned = _INVALID_FS_CHARS.sub("_", str(value or "").strip()).strip(". ")
+    return cleaned or fallback
+
+
+def _detect_image_ext(data: bytes) -> str | None:
+    if not data:
+        return None
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    return None
+
+
+def _looks_like_html(data: bytes, content_type: str = "") -> bool:
+    if "text/html" in (content_type or "").lower():
+        return True
+    head = data[:512].lstrip().lower()
+    return head.startswith((b"<!doctype html", b"<html", b"<!--"))
+
+
+def _write_bytes_atomic(dest: Path, data: bytes) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+        os.replace(tmp_name, dest)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _write_json_atomic(dest: Path, payload: dict[str, Any]) -> None:
+    encoded = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    _write_bytes_atomic(dest, encoded)
+
+
+def _format_limit_label(limit_bytes: int) -> str:
+    if limit_bytes >= 1024 * 1024 and limit_bytes % (1024 * 1024) == 0:
+        return f"{limit_bytes // (1024 * 1024)} MB"
+    if limit_bytes >= 1024 * 1024:
+        return f"{limit_bytes / (1024 * 1024):.1f} MB"
+    return f"{limit_bytes} bytes"
+
+
+class DriveLibraryClient:
+    """HTTP client and thread-safe disk cache for the ToolSlide Online Drive library."""
+
+    def __init__(
+        self,
+        base_url: str,
+        pin: str = "",
+        cache_root: Path | None = None,
+        timeout: float = 20.0,
+    ) -> None:
+        self.base_url = str(base_url or "").strip().rstrip("/")
+        self.pin = str(pin or "")
+        self.cache_root = Path(cache_root) if cache_root is not None else get_drive_cache_root()
+        self.timeout = float(timeout)
+
+        self._lock = threading.RLock()
+        self._files_dir = self.cache_root / "files"
+        self._thumbs_dir = self.cache_root / "thumbnails"
+        self._index_path = self.cache_root / "cache_index.json"
+
+    def _open_url(self, req: urllib.request.Request):
+        url = req.full_url.lower()
+        if url.startswith("https://"):
+            return urllib.request.urlopen(req, timeout=self.timeout, context=_create_ssl_context())
+        return urllib.request.urlopen(req, timeout=self.timeout)
+
+    def _build_action_url(self, action: str, **params: str) -> str:
+        if not self.base_url:
+            raise ValueError("Chưa cấu hình đường dẫn Web App (URL) cho thư viện Online.")
+        split = urllib.parse.urlsplit(self.base_url)
+        query_items = urllib.parse.parse_qsl(split.query, keep_blank_values=True)
+        query_dict = dict(query_items)
+        query_dict["action"] = action
+        for key, value in params.items():
+            query_dict[key] = value
+        new_query = urllib.parse.urlencode(query_dict)
+        return urllib.parse.urlunsplit((split.scheme, split.netloc, split.path, new_query, split.fragment))
+
+    def _get_json(self, url: str) -> dict[str, Any]:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": _USER_AGENT, "Accept": "application/json"},
+        )
+        with self._open_url(req) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ValueError("Phản hồi JSON từ máy chủ không hợp lệ.")
+        return parsed
+
+    def _post_json(self, url: str, payload: dict[str, Any]) -> dict[str, Any]:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            method="POST",
+            headers={
+                "User-Agent": _USER_AGENT,
+                "Content-Type": "application/json; charset=utf-8",
+                "Accept": "application/json",
+            },
+        )
+        with self._open_url(req) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ValueError("Phản hồi JSON từ máy chủ không hợp lệ.")
+        return parsed
+
+    def _load_index_locked(self) -> dict[str, dict[str, Any]]:
+        if not self._index_path.is_file():
+            return {"files": {}, "thumbnails": {}}
+        try:
+            raw = json.loads(self._index_path.read_text(encoding="utf-8"))
+        except Exception:
+            return {"files": {}, "thumbnails": {}}
+        if not isinstance(raw, dict):
+            return {"files": {}, "thumbnails": {}}
+        files = raw.get("files") if isinstance(raw.get("files"), dict) else {}
+        thumbs = raw.get("thumbnails") if isinstance(raw.get("thumbnails"), dict) else {}
+        return {"files": dict(files), "thumbnails": dict(thumbs)}
+
+    def _save_index_locked(self, index: dict[str, dict[str, Any]]) -> None:
+        self.cache_root.mkdir(parents=True, exist_ok=True)
+        _write_json_atomic(self._index_path, index)
+
+    def _resolve_cached_path(self, rel_or_abs: str) -> Path:
+        candidate = Path(rel_or_abs)
+        if candidate.is_absolute():
+            return candidate
+        return self.cache_root / candidate
+
+    def _evict_stale_for_name_locked(
+        self,
+        index: dict[str, dict[str, Any]],
+        kind: str,
+        name: str,
+        *,
+        keep_file_id: str | None = None,
+    ) -> bool:
+        norm_target = _normalize_nfc_lower(name)
+        stale_ids = [
+            fid
+            for fid, meta in index["files"].items()
+            if fid != keep_file_id
+            and isinstance(meta, dict)
+            and str(meta.get("kind") or "") == kind
+            and str(meta.get("norm_name") or _normalize_nfc_lower(meta.get("name", ""))) == norm_target
+        ]
+        if not stale_ids:
+            return False
+
+        for fid in stale_ids:
+            meta = index["files"].pop(fid, None)
+            if isinstance(meta, dict) and meta.get("local_path"):
+                try:
+                    self._resolve_cached_path(str(meta["local_path"])).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            thumb_meta = index["thumbnails"].pop(fid, None)
+            if isinstance(thumb_meta, dict) and thumb_meta.get("local_path"):
+                try:
+                    self._resolve_cached_path(str(thumb_meta["local_path"])).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return True
+
+    @staticmethod
+    def _entry_from_dict(kind: str, raw: dict[str, Any]) -> OnlineFileEntry:
+        return OnlineFileEntry(
+            id=str(raw.get("id") or ""),
+            name=str(raw.get("name") or ""),
+            kind=kind,
+            size=int(raw.get("size") or 0),
+            modified_time=str(raw.get("modified_time") or ""),
+            download_url=str(raw.get("download_url") or ""),
+            thumbnail_url=str(raw.get("thumbnail_url") or ""),
+        )
+
+    def ping(self) -> OnlinePingResult:
+        """Test connectivity and return file counts from the Apps Script endpoint."""
+        try:
+            url = self._build_action_url("ping")
+            data = self._get_json(url)
+        except Exception as exc:
+            return OnlinePingResult(
+                ok=False,
+                message=f"Không thể kết nối tới thư viện Online ({exc}).",
+            )
+
+        if not data.get("ok"):
+            return OnlinePingResult(
+                ok=False,
+                message=str(data.get("error") or "Kết nối thất bại."),
+            )
+
+        return OnlinePingResult(
+            ok=True,
+            word_count=int(data.get("word_count") or 0),
+            ppt_count=int(data.get("ppt_count") or 0),
+            message="Kết nối thư viện Online thành công.",
+        )
+
+    def list_files(self, kind: str) -> list[OnlineFileEntry]:
+        """Fetch the list of valid files for ``kind`` ('word' or 'ppt')."""
+        norm_kind = str(kind or "").strip().lower()
+        if norm_kind not in _KIND_EXT:
+            raise ValueError(f"Loại thư viện không hợp lệ: {kind}")
+
+        url = self._build_action_url("list", kind=norm_kind)
+        data = self._get_json(url)
+        if not data.get("ok"):
+            raise RuntimeError(str(data.get("error") or "Không thể tải danh sách file online."))
+
+        ext = _KIND_EXT[norm_kind]
+        entries: list[OnlineFileEntry] = []
+        for item in data.get("files") or []:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "")
+            if not name.lower().endswith(ext):
+                continue
+            entries.append(self._entry_from_dict(norm_kind, item))
+        return entries
+
+    def search_files(self, files: list[OnlineFileEntry], query: str) -> list[OnlineFileEntry]:
+        """Filter ``files`` using Vietnamese accent- and case-insensitive matching."""
+        norm_query = normalize_search_text(query)
+        if not norm_query:
+            return list(files)
+        tokens = norm_query.split()
+        result: list[OnlineFileEntry] = []
+        for entry in files:
+            norm_name = normalize_search_text(entry.name)
+            if all(tok in norm_name for tok in tokens):
+                result.append(entry)
+        return result
+
+    def _try_direct_download(self, url: str) -> bytes | None:
+        if not url:
+            return None
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+            with self._open_url(req) as resp:
+                status = getattr(resp, "status", 200)
+                if status != 200:
+                    return None
+                content_type = resp.headers.get("Content-Type", "")
+                raw = resp.read()
+        except Exception:
+            return None
+
+        if _looks_like_html(raw, content_type):
+            return None
+
+        # Real Apps Script Web Apps may set download_url to ?action=download&id=... returning JSON.
+        if "application/json" in content_type.lower() or "action=download" in url:
+            try:
+                parsed = json.loads(raw.decode("utf-8", errors="replace"))
+            except Exception:
+                return None
+            if isinstance(parsed, dict) and parsed.get("ok") and parsed.get("content_base64"):
+                try:
+                    return base64.b64decode(str(parsed["content_base64"]))
+                except Exception:
+                    return None
+            return None
+
+        return raw
+
+    def _download_via_script(self, file_id: str) -> bytes:
+        url = self._build_action_url("download", id=file_id)
+        data = self._get_json(url)
+        if not data.get("ok") or not data.get("content_base64"):
+            raise RuntimeError(str(data.get("error") or f"Không thể tải file {file_id}."))
+        return base64.b64decode(str(data["content_base64"]))
+
+    def download_file(self, entry: OnlineFileEntry) -> Path:
+        """Download ``entry`` or return its up-to-date cached path on disk."""
+        with self._lock:
+            index = self._load_index_locked()
+            meta = index["files"].get(entry.id)
+            if isinstance(meta, dict) and meta.get("modified_time") == entry.modified_time:
+                local_rel = str(meta.get("local_path") or "")
+                if local_rel:
+                    cached = self._resolve_cached_path(local_rel)
+                    if cached.is_file():
+                        return cached
+
+        raw_bytes = self._try_direct_download(entry.download_url)
+        if raw_bytes is None:
+            raw_bytes = self._download_via_script(entry.id)
+
+        safe_id = _safe_fs_segment(entry.id, "file")
+        safe_name = _safe_fs_segment(entry.name, f"file{_KIND_EXT.get(entry.kind, '')}")
+        rel_path = Path("files") / _safe_fs_segment(entry.kind, "other") / f"{safe_id}_{safe_name}"
+        dest_path = self.cache_root / rel_path
+
+        with self._lock:
+            _write_bytes_atomic(dest_path, raw_bytes)
+            index = self._load_index_locked()
+            self._evict_stale_for_name_locked(index, entry.kind, entry.name, keep_file_id=entry.id)
+            index["files"][entry.id] = {
+                "id": entry.id,
+                "kind": entry.kind,
+                "name": entry.name,
+                "norm_name": _normalize_nfc_lower(entry.name),
+                "modified_time": entry.modified_time,
+                "local_path": rel_path.as_posix(),
+            }
+            self._save_index_locked(index)
+            return dest_path
+
+    def download_files_parallel(self, entries: list[OnlineFileEntry], max_workers: int = 4) -> list[Path]:
+        """Download multiple entries concurrently while preserving input order."""
+        if not entries:
+            return []
+        worker_count = max(1, min(int(max_workers), len(entries)))
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            return list(pool.map(self.download_file, entries))
+
+    def _try_direct_thumbnail(self, url: str) -> tuple[bytes, str] | None:
+        if not url:
+            return None
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+            with self._open_url(req) as resp:
+                status = getattr(resp, "status", 200)
+                if status != 200:
+                    return None
+                content_type = resp.headers.get("Content-Type", "")
+                raw = resp.read()
+        except Exception:
+            return None
+
+        if "application/json" in content_type.lower() or "action=thumbnail" in url:
+            try:
+                parsed = json.loads(raw.decode("utf-8", errors="replace"))
+            except Exception:
+                return None
+            if isinstance(parsed, dict) and parsed.get("ok") and parsed.get("content_base64"):
+                try:
+                    decoded = base64.b64decode(str(parsed["content_base64"]))
+                except Exception:
+                    return None
+                ext = _detect_image_ext(decoded)
+                return (decoded, ext) if ext else None
+            return None
+
+        ext = _detect_image_ext(raw)
+        if ext is None:
+            return None
+        return (raw, ext)
+
+    def _thumbnail_via_script(self, file_id: str) -> tuple[bytes, str] | None:
+        try:
+            url = self._build_action_url("thumbnail", id=file_id)
+            data = self._get_json(url)
+        except Exception:
+            return None
+        if not data.get("ok") or not data.get("content_base64"):
+            return None
+        try:
+            decoded = base64.b64decode(str(data["content_base64"]))
+        except Exception:
+            return None
+        ext = _detect_image_ext(decoded)
+        if ext is None:
+            return None
+        return (decoded, ext)
+
+    def get_thumbnail_path(self, entry: OnlineFileEntry) -> Path | None:
+        """Fetch and cache the thumbnail image for ``entry``, or return None if unavailable."""
+        with self._lock:
+            index = self._load_index_locked()
+            meta = index["thumbnails"].get(entry.id)
+            if isinstance(meta, dict) and meta.get("modified_time") == entry.modified_time:
+                local_rel = str(meta.get("local_path") or "")
+                if local_rel:
+                    cached = self._resolve_cached_path(local_rel)
+                    if cached.is_file():
+                        return cached
+
+        fetched = self._try_direct_thumbnail(entry.thumbnail_url)
+        if fetched is None:
+            fetched = self._thumbnail_via_script(entry.id)
+        if fetched is None:
+            return None
+
+        img_bytes, ext = fetched
+        safe_id = _safe_fs_segment(entry.id, "thumb")
+        rel_path = Path("thumbnails") / f"{safe_id}{ext}"
+        dest_path = self.cache_root / rel_path
+
+        with self._lock:
+            _write_bytes_atomic(dest_path, img_bytes)
+            index = self._load_index_locked()
+            index["thumbnails"][entry.id] = {
+                "id": entry.id,
+                "modified_time": entry.modified_time,
+                "local_path": rel_path.as_posix(),
+            }
+            self._save_index_locked(index)
+            return dest_path
+
+    def upload_file(
+        self,
+        kind: str,
+        local_path: str | Path,
+        *,
+        filename: str | None = None,
+        overwrite: bool = False,
+    ) -> OnlineUploadResult:
+        """Upload a local .docx or .pptx file to the Online Drive library."""
+        norm_kind = str(kind or "").strip().lower()
+        if norm_kind not in _KIND_EXT:
+            return OnlineUploadResult(
+                ok=False,
+                status="error",
+                message=f"Loại thư viện không hợp lệ: {kind}",
+            )
+
+        path = Path(local_path)
+        if not path.is_file():
+            return OnlineUploadResult(
+                ok=False,
+                status="error",
+                message=f"Không tìm thấy file cục bộ: {path}",
+            )
+
+        file_size = path.stat().st_size
+        if file_size > MAX_UPLOAD_BYTES:
+            limit_label = _format_limit_label(MAX_UPLOAD_BYTES)
+            return OnlineUploadResult(
+                ok=False,
+                status="too_large",
+                message=f"File vượt quá giới hạn dung lượng tối đa ({limit_label}).",
+            )
+
+        if not self.base_url:
+            return OnlineUploadResult(
+                ok=False,
+                status="error",
+                message="Chưa cấu hình đường dẫn Web App (URL) cho thư viện Online.",
+            )
+
+        target_name = Path(filename).name.strip() if filename else path.name
+        payload = {
+            "action": "upload",
+            "pin": self.pin,
+            "kind": norm_kind,
+            "filename": target_name,
+            "content_base64": base64.b64encode(path.read_bytes()).decode("ascii"),
+            "overwrite": bool(overwrite),
+        }
+
+        try:
+            data = self._post_json(self.base_url, payload)
+        except Exception as exc:
+            return OnlineUploadResult(
+                ok=False,
+                status="error",
+                message=f"Không thể tải file lên thư viện Online ({exc}).",
+            )
+
+        if data.get("ok"):
+            file_raw = data.get("file") if isinstance(data.get("file"), dict) else {}
+            entry = self._entry_from_dict(norm_kind, file_raw)
+            with self._lock:
+                index = self._load_index_locked()
+                if self._evict_stale_for_name_locked(index, norm_kind, entry.name, keep_file_id=entry.id):
+                    self._save_index_locked(index)
+            return OnlineUploadResult(
+                ok=True,
+                status="uploaded",
+                message="Tải file lên thư viện Online thành công.",
+                file_entry=entry,
+            )
+
+        code = str(data.get("code") or "").strip().lower()
+        if code == "invalid_pin":
+            return OnlineUploadResult(
+                ok=False,
+                status="invalid_pin",
+                message=str(data.get("error") or "Sai mã ghi file (PIN)."),
+            )
+
+        if code == "exists":
+            existing_raw = data.get("existing") if isinstance(data.get("existing"), dict) else None
+            existing_entry = self._entry_from_dict(norm_kind, existing_raw) if existing_raw else None
+            return OnlineUploadResult(
+                ok=False,
+                status="exists",
+                message=str(data.get("error") or "File đã tồn tại trên thư viện Online."),
+                existing_entry=existing_entry,
+            )
+
+        return OnlineUploadResult(
+            ok=False,
+            status="error",
+            message=str(data.get("error") or "Không thể tải file lên thư viện Online."),
+        )

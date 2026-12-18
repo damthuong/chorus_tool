@@ -1,0 +1,202 @@
+"""Tests for core.drive_library using FakeAppsScriptServer over real HTTP."""
+
+from __future__ import annotations
+
+import unicodedata
+from pathlib import Path
+
+import pytest
+
+import core.drive_library as drive_library
+from core.drive_library import (
+    DriveLibraryClient,
+    get_drive_cache_root,
+    normalize_search_text,
+)
+from tests.fake_apps_script_server import DEFAULT_THUMBNAIL_PNG, FakeAppsScriptServer
+
+
+def test_normalize_search_text_vietnamese() -> None:
+    assert normalize_search_text("Aba Cha Yêu Ơi.pptx") == "aba cha yeu oi.pptx"
+    assert normalize_search_text("Bởi Ân Điển") == "boi an dien"
+    assert normalize_search_text("Điệp khúc") == "diep khuc"
+
+
+def test_ping_and_list_filters_strictly(tmp_path: Path) -> None:
+    with FakeAppsScriptServer() as server:
+        server.add_file("ppt", "Aba Cha Yêu Ơi.pptx", b"ppt-1")
+        server.add_file("ppt", "Bởi Ân Điển.pptx", b"ppt-2")
+        server.add_file("word", "Lời Nhạc 1.docx", b"word-1")
+        server.add_raw_other_file("ppt", "ignored_manual.pdf", b"%PDF-1.4")
+        server.add_raw_other_file("word", "notes.pdf", b"%PDF-1.4")
+
+        client = DriveLibraryClient(server.url, cache_root=tmp_path / "cache")
+
+        ping_res = client.ping()
+        assert ping_res.ok is True
+        assert ping_res.ppt_count == 2
+        assert ping_res.word_count == 1
+
+        ppt_files = client.list_files("ppt")
+        assert [f.name for f in ppt_files] == ["Aba Cha Yêu Ơi.pptx", "Bởi Ân Điển.pptx"]
+        assert all(f.kind == "ppt" for f in ppt_files)
+
+        word_files = client.list_files("word")
+        assert [f.name for f in word_files] == ["Lời Nhạc 1.docx"]
+        assert all(f.kind == "word" for f in word_files)
+
+        # Verify accent-insensitive search on real listed entries
+        found = client.search_files(ppt_files, "boi an dien")
+        assert [f.name for f in found] == ["Bởi Ân Điển.pptx"]
+
+
+def test_download_uses_cache_on_same_modified_time_and_refreshes_on_change(tmp_path: Path) -> None:
+    with FakeAppsScriptServer() as server:
+        file_id = server.add_file(
+            "ppt",
+            "Ca Ngợi Chúa.pptx",
+            b"version-1-bytes",
+            modified_time="2026-01-01T10:00:00Z",
+        )
+        client = DriveLibraryClient(server.url, cache_root=tmp_path / "cache")
+
+        entry_v1 = client.list_files("ppt")[0]
+        path1 = client.download_file(entry_v1)
+        assert path1.is_file()
+        assert path1.read_bytes() == b"version-1-bytes"
+        assert server.download_hits == 1
+
+        # Second download with identical modified_time must serve from cache
+        path2 = client.download_file(entry_v1)
+        assert path2 == path1
+        assert path2.read_bytes() == b"version-1-bytes"
+        assert server.download_hits == 1
+
+        # Update file on server with new modified_time -> cache must refresh
+        server.update_file(
+            file_id,
+            b"version-2-updated-bytes",
+            modified_time="2026-01-02T12:00:00Z",
+        )
+        entry_v2 = client.list_files("ppt")[0]
+        path3 = client.download_file(entry_v2)
+        assert path3.is_file()
+        assert path3.read_bytes() == b"version-2-updated-bytes"
+        assert server.download_hits == 2
+
+
+def test_private_mode_falls_back_to_script_download_and_thumbnail(tmp_path: Path) -> None:
+    with FakeAppsScriptServer(private_mode=True) as server:
+        server.add_file(
+            "ppt",
+            "Điệp Khúc Riêng Tư.pptx",
+            b"private-ppt-content",
+            modified_time="2026-02-01T08:00:00Z",
+            thumbnail_bytes=DEFAULT_THUMBNAIL_PNG,
+        )
+        client = DriveLibraryClient(server.url, cache_root=tmp_path / "cache")
+
+        entry = client.list_files("ppt")[0]
+
+        downloaded = client.download_file(entry)
+        assert downloaded.is_file()
+        assert downloaded.read_bytes() == b"private-ppt-content"
+        assert server.download_fallback_hits == 1
+
+        thumb_path = client.get_thumbnail_path(entry)
+        assert thumb_path is not None
+        assert thumb_path.is_file()
+        assert thumb_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+        assert server.thumbnail_fallback_hits == 1
+
+        # Subsequent thumbnail fetch should hit local cache
+        thumb_path_cached = client.get_thumbnail_path(entry)
+        assert thumb_path_cached == thumb_path
+        assert server.thumbnail_fallback_hits == 1
+
+
+def test_upload_checks_pin_duplicate_nfd_and_evicts_old_cache_on_overwrite(tmp_path: Path) -> None:
+    nfc_name = unicodedata.normalize("NFC", "Bởi Ân Điển.pptx")
+    nfd_name = unicodedata.normalize("NFD", "Bởi Ân Điển.pptx")
+    assert nfc_name != nfd_name
+
+    with FakeAppsScriptServer(pin="246810") as server:
+        old_id = server.add_file(
+            "ppt",
+            nfc_name,
+            b"old-server-content",
+            modified_time="2026-03-01T09:00:00Z",
+        )
+        cache_root = tmp_path / "cache"
+
+        # Pre-populate cache with the old file
+        reader_client = DriveLibraryClient(server.url, pin="wrong-pin", cache_root=cache_root)
+        old_entry = reader_client.list_files("ppt")[0]
+        old_cached_path = reader_client.download_file(old_entry)
+        assert old_cached_path.is_file()
+        assert old_cached_path.read_bytes() == b"old-server-content"
+
+        local_upload = tmp_path / "upload_source.pptx"
+        local_upload.write_bytes(b"new-overwritten-content")
+
+        # 1. Invalid PIN
+        res_bad_pin = reader_client.upload_file("ppt", local_upload, filename=nfd_name, overwrite=False)
+        assert res_bad_pin.ok is False
+        assert res_bad_pin.status == "invalid_pin"
+
+        # 2. Valid PIN, NFD filename matching NFC existing file with overwrite=False -> exists
+        writer_client = DriveLibraryClient(server.url, pin="246810", cache_root=cache_root)
+        res_exists = writer_client.upload_file("ppt", local_upload, filename=nfd_name, overwrite=False)
+        assert res_exists.ok is False
+        assert res_exists.status == "exists"
+        assert res_exists.existing_entry is not None
+        assert res_exists.existing_entry.id == old_id
+
+        # 3. Valid PIN with overwrite=True -> uploaded, file_id rotates, old cache evicted
+        res_overwrite = writer_client.upload_file("ppt", local_upload, filename=nfd_name, overwrite=True)
+        assert res_overwrite.ok is True
+        assert res_overwrite.status == "uploaded"
+        assert res_overwrite.file_entry is not None
+        assert res_overwrite.file_entry.id != old_id
+        assert not old_cached_path.exists()
+
+        # Subsequent download returns the new bytes
+        refreshed_entries = writer_client.list_files("ppt")
+        assert len(refreshed_entries) == 1
+        assert refreshed_entries[0].id == res_overwrite.file_entry.id
+        new_cached_path = writer_client.download_file(refreshed_entries[0])
+        assert new_cached_path.is_file()
+        assert new_cached_path.read_bytes() == b"new-overwritten-content"
+
+
+def test_upload_rejects_file_over_25mb(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(drive_library, "MAX_UPLOAD_BYTES", 1024)
+    oversized = tmp_path / "huge.pptx"
+    oversized.write_bytes(b"x" * 2048)
+
+    with FakeAppsScriptServer(pin="123456") as server:
+        client = DriveLibraryClient(server.url, pin="123456", cache_root=tmp_path / "cache")
+        res = client.upload_file("ppt", oversized)
+        assert res.ok is False
+        assert res.status == "too_large"
+        assert "vượt quá" in res.message.lower()
+        assert server.upload_requests == 0
+
+
+def test_download_files_parallel_preserves_order(tmp_path: Path) -> None:
+    with FakeAppsScriptServer() as server:
+        server.add_file("word", "A.docx", b"doc-A")
+        server.add_file("word", "B.docx", b"doc-B")
+        server.add_file("word", "C.docx", b"doc-C")
+
+        client = DriveLibraryClient(server.url, cache_root=tmp_path / "cache")
+        entries = client.list_files("word")
+        paths = client.download_files_parallel(entries, max_workers=3)
+
+        assert [p.read_bytes() for p in paths] == [b"doc-A", b"doc-B", b"doc-C"]
+
+
+def test_get_drive_cache_root_respects_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    custom = tmp_path / "custom_cache"
+    monkeypatch.setenv("TOOL_SLIDE_DRIVE_CACHE_DIR", str(custom))
+    assert get_drive_cache_root() == custom
