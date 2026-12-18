@@ -1,0 +1,340 @@
+"""Real-app E2E tests for Tab 2 (Tạo Slide) & Tab 3 (Ghép Slide) Online Library + 3-Theme Audit."""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+import customtkinter as ctk
+
+from core.drive_library import DriveLibraryClient
+from core.slide_builder import SlideSpec, create_song_presentation
+from core.user_settings import UserSettings
+from tests.fake_apps_script_server import FakeAppsScriptServer
+import ui.ppt_tab as ppt_tab_module
+import ui.slide_tab as slide_tab_module
+from ui import theme
+from ui.app import TAB_MERGE, TAB_SLIDE, TAB_WORD, ToolSlideApp
+from ui.online_library_dialog import OnlineLibraryDialog
+
+
+def _pump(root: ctk.CTk, predicate, timeout: float = 6.0) -> None:
+    """Process real Tk events until predicate() is truthy or timeout expires."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            root.update()
+        except Exception:
+            break
+        if predicate():
+            return
+        time.sleep(0.01)
+    assert predicate(), f"Condition was not met within {timeout:.1f}s"
+
+
+def _make_real_pptx(path: Path, title: str, lines: list[str]) -> Path:
+    slides = [SlideSpec(kind="lyric", lines=lines)]
+    return create_song_presentation(slides, path, template_path=None)
+
+
+def _find_online_dialog(app: ToolSlideApp) -> OnlineLibraryDialog | None:
+    parents = [app, app.chord_tab, app.slide_tab, app.ppt_tab]
+    for parent in parents:
+        if parent is None:
+            continue
+        for child in parent.winfo_children():
+            if isinstance(child, OnlineLibraryDialog) and child.winfo_exists():
+                return child
+    return None
+
+
+def test_tab3_pick_online_ppt_adds_to_merge_list_and_reuses_cache(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("TOOL_SLIDE_DRIVE_CACHE_DIR", str(tmp_path / "drive_cache"))
+    monkeypatch.setattr(ppt_tab_module, "render_first_slide_previews", lambda *_a, **_kw: [])
+
+    p1 = _make_real_pptx(tmp_path / "aba.pptx", "Aba Cha Yêu Ơi", ["Aba Cha yêu ơi", "Lòng con tôn vinh Ngài"])
+    p2 = _make_real_pptx(tmp_path / "an_dien.pptx", "Bởi Ân Điển", ["Bởi ân điển Chúa ban"])
+
+    with FakeAppsScriptServer(pin="123456") as server:
+        server.add_file("ppt", "Aba Cha Yêu Ơi.pptx", p1.read_bytes())
+        server.add_file("ppt", "Bởi Ân Điển.pptx", p2.read_bytes())
+
+        app = ToolSlideApp(
+            initial_settings=UserSettings(
+                ppt_output_dir=str(tmp_path),
+                online_library_url=server.url,
+                online_library_pin="123456",
+            )
+        )
+        app.withdraw()
+        try:
+            app._switch_tab(TAB_MERGE)
+            app.update_idletasks()
+            tab = app.ppt_tab
+            assert tab is not None
+
+            # 1st pick from Online Library
+            tab.btn_pick_online.invoke()
+            _pump(app, lambda: _find_online_dialog(app) is not None)
+            dlg = _find_online_dialog(app)
+            assert dlg is not None
+            _pump(app, lambda: len(dlg._row_widgets) == 2)
+
+            dlg.entry_search._entry.focus_force()
+            dlg.entry_search.delete(0, "end")
+            dlg.entry_search.insert(0, "aba cha")
+            dlg.entry_search._entry.event_generate("<KeyRelease>")
+            _pump(app, lambda: len(dlg._filtered_entries) == 1 and len(dlg._row_widgets) == 1)
+
+            dlg._row_widgets[0]["checkbox"].toggle()
+            _pump(app, lambda: len(dlg._selected_ids) == 1)
+            dlg.btn_confirm.invoke()
+
+            _pump(app, lambda: len(tab.file_paths) == 1 and _find_online_dialog(app) is None)
+            assert tab.file_paths[0].is_file()
+            assert "Aba Cha Yêu Ơi" in tab.file_paths[0].name
+            assert len(tab._file_row_widgets) == 1
+            assert "Aba Cha Yêu Ơi" in tab._file_row_widgets[0]["name"].cget("text")
+
+            hits_after_first = server.download_hits
+            assert hits_after_first == 1
+
+            # 2nd pick of the same file -> must reuse cache without hitting server download again
+            tab.btn_pick_online.invoke()
+            _pump(app, lambda: _find_online_dialog(app) is not None)
+            dlg2 = _find_online_dialog(app)
+            assert dlg2 is not None
+            _pump(app, lambda: len(dlg2._row_widgets) == 2)
+
+            dlg2.entry_search._entry.focus_force()
+            dlg2.entry_search.delete(0, "end")
+            dlg2.entry_search.insert(0, "aba cha")
+            dlg2.entry_search._entry.event_generate("<KeyRelease>")
+            _pump(app, lambda: len(dlg2._filtered_entries) == 1 and len(dlg2._row_widgets) == 1)
+
+            dlg2._row_widgets[0]["checkbox"].toggle()
+            _pump(app, lambda: len(dlg2._selected_ids) == 1)
+            dlg2.btn_confirm.invoke()
+
+            _pump(app, lambda: len(tab.file_paths) == 2 and _find_online_dialog(app) is None)
+            assert server.download_hits == hits_after_first
+        finally:
+            app.destroy()
+
+
+def test_tab3_online_save_target_uploads_and_confirms_overwrite(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("TOOL_SLIDE_DRIVE_CACHE_DIR", str(tmp_path / "drive_cache"))
+    monkeypatch.setattr(ppt_tab_module, "render_first_slide_previews", lambda *_a, **_kw: [])
+
+    local_dir = tmp_path / "local_merge_out"
+    local_dir.mkdir()
+    src_ppt = _make_real_pptx(tmp_path / "source.pptx", "Bài 1", ["Dòng 1", "Dòng 2"])
+
+    def _fake_merge(_files, out_path: Path, **_kw) -> Path:
+        return _make_real_pptx(out_path, "Merged", ["Slide ghép 1", "Slide ghép 2"])
+
+    monkeypatch.setattr(ppt_tab_module, "merge_presentations", _fake_merge)
+
+    captured_alerts: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(
+        ppt_tab_module.messagebox,
+        "showwarning",
+        lambda title, msg, **_kw: captured_alerts.append(("warning", title, msg)),
+    )
+    monkeypatch.setattr(
+        ppt_tab_module.messagebox,
+        "showerror",
+        lambda title, msg, **_kw: captured_alerts.append(("error", title, msg)),
+    )
+
+    with FakeAppsScriptServer(pin="123456") as server:
+        app = ToolSlideApp(
+            initial_settings=UserSettings(
+                ppt_output_dir=str(local_dir),
+                online_library_url=server.url,
+                online_library_pin="123456",
+            )
+        )
+        app.withdraw()
+        try:
+            app._switch_tab(TAB_MERGE)
+            app.update_idletasks()
+            tab = app.ppt_tab
+            assert tab is not None
+
+            assert tab.seg_save_target.cget("values") == ["Local", "Online", "Cả hai"]
+            assert tab.seg_save_target.get() == "Local"
+
+            tab.file_paths = [src_ppt]
+            tab._refresh_list()
+            tab.entry_output_name.delete(0, "end")
+            tab.entry_output_name.insert(0, "Chuong_trinh_CN")
+
+            # Missing URL -> clean warning, no crash
+            tab.set_online_config("", "")
+            tab.seg_save_target.set("Online")
+            tab._on_save_target_changed("Online")
+            tab.btn_merge.invoke()
+            app.update_idletasks()
+            assert len(captured_alerts) == 1
+            assert "Online" in captured_alerts[0][1] or "Online" in captured_alerts[0][2]
+
+            # Valid Online-only merge -> uploads to server, Local dir stays untouched
+            tab.set_online_config(server.url, "123456")
+            tab.btn_merge.invoke()
+            client = DriveLibraryClient(server.url, pin="123456", cache_root=tmp_path / "verify_cache")
+            _pump(
+                app,
+                lambda: not tab._is_busy
+                and any(e.name == "Chuong_trinh_CN.pptx" for e in client.list_files("ppt")),
+            )
+            assert list(local_dir.iterdir()) == []
+
+            # Second Online-only merge with same name -> triggers overwrite confirmation
+            prompts_seen: list[tuple[str, int]] = []
+            tab._prompt_online_overwrite = lambda name, rem: (
+                prompts_seen.append((name, rem)) or "overwrite"
+            )
+            tab.btn_merge.invoke()
+            _pump(app, lambda: not tab._is_busy and len(prompts_seen) == 1)
+            assert prompts_seen[0][0] == "Chuong_trinh_CN.pptx"
+            assert list(local_dir.iterdir()) == []
+        finally:
+            app.destroy()
+
+
+def test_tab2_online_save_target_validates_config_and_uploads(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("TOOL_SLIDE_DRIVE_CACHE_DIR", str(tmp_path / "drive_cache"))
+    local_dir = tmp_path / "local_slide_out"
+    local_dir.mkdir()
+
+    captured_alerts: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(
+        slide_tab_module.messagebox,
+        "showwarning",
+        lambda title, msg, **_kw: captured_alerts.append(("warning", title, msg)),
+    )
+    monkeypatch.setattr(
+        slide_tab_module.messagebox,
+        "showerror",
+        lambda title, msg, **_kw: captured_alerts.append(("error", title, msg)),
+    )
+
+    with FakeAppsScriptServer(pin="123456") as server:
+        app = ToolSlideApp(
+            initial_settings=UserSettings(
+                song_slide_output_dir=str(local_dir),
+                online_library_url=server.url,
+                online_library_pin="123456",
+            )
+        )
+        app.withdraw()
+        try:
+            app._switch_tab(TAB_SLIDE)
+            app.update_idletasks()
+            tab = app.slide_tab
+            assert tab is not None
+
+            assert tab.seg_save_target.cget("values") == ["Local", "Online", "Cả hai"]
+            assert tab.seg_save_target.get() == "Local"
+
+            tab.entry_title.delete(0, "end")
+            tab.entry_title.insert(0, "Aba Cha Yêu Ơi")
+            tab._on_title_typed()
+            tab.txt_script.delete("1.0", "end")
+            tab.txt_script.insert("1.0", "Aba Cha yêu ơi\nLòng con tôn vinh Ngài")
+            tab._on_script_typed()
+
+            # Missing URL -> Vietnamese warning cleanly
+            tab.set_online_config("", "")
+            tab.seg_save_target.set("Online")
+            tab._on_save_target_changed("Online")
+            tab.btn_create_ppt.invoke()
+            app.update_idletasks()
+            assert len(captured_alerts) == 1
+            assert "Online" in captured_alerts[0][1] or "Online" in captured_alerts[0][2]
+
+            # Online-only export -> uploads to powerpoint folder on server, Local dir stays empty
+            tab.set_online_config(server.url, "123456")
+            tab.btn_create_ppt.invoke()
+            client = DriveLibraryClient(server.url, pin="123456", cache_root=tmp_path / "verify_cache")
+            _pump(
+                app,
+                lambda: not tab._is_busy
+                and any(e.name == "Aba Cha Yêu Ơi.pptx" for e in client.list_files("ppt")),
+            )
+            assert list(local_dir.iterdir()) == []
+
+            # Export with "Cả hai" -> saves Local AND asks overwrite confirmation for Online
+            prompts_seen: list[tuple[str, int]] = []
+            tab._prompt_online_overwrite = lambda name, rem: (
+                prompts_seen.append((name, rem)) or "overwrite"
+            )
+            tab.seg_save_target.set("Cả hai")
+            tab._on_save_target_changed("Cả hai")
+            tab.btn_create_ppt.invoke()
+            _pump(
+                app,
+                lambda: not tab._is_busy
+                and len(prompts_seen) == 1
+                and (local_dir / "Aba Cha Yêu Ơi.pptx").is_file(),
+            )
+            assert prompts_seen[0][0] == "Aba Cha Yêu Ơi.pptx"
+        finally:
+            app.destroy()
+
+
+def test_three_theme_audit_on_new_online_widgets(tmp_path: Path):
+    app = ToolSlideApp(
+        initial_settings=UserSettings(
+            theme_id="light_blue",
+            word_output_dir=str(tmp_path),
+            song_slide_output_dir=str(tmp_path),
+            ppt_output_dir=str(tmp_path),
+        )
+    )
+    app.withdraw()
+    try:
+        for theme_id in ("light_blue", "dark_blue", "dark_indigo"):
+            app._on_theme_selected(theme.THEME_LABELS[theme_id])
+            app.update_idletasks()
+            assert theme.CURRENT_THEME_ID == theme_id
+
+            # Tab 1
+            app._switch_tab(TAB_WORD)
+            app.update_idletasks()
+            c_tab = app.chord_tab
+            assert c_tab._song_bar.cget("height") == 52
+            for btn in (c_tab.btn_import_docx, c_tab.btn_import_online):
+                assert btn.cget("fg_color") == theme.BG_SUBTLE
+                assert btn.cget("text_color") == theme.TEXT_PRIMARY
+                assert btn.cget("border_color") == theme.BORDER
+            for seg in (c_tab.seg_export_mode, c_tab.seg_save_target):
+                assert seg.cget("fg_color") == theme.BG_SUBTLE
+                assert seg.cget("selected_color") == theme.BG_SURFACE
+                assert seg.cget("text_color") == theme.TEXT_PRIMARY
+
+            # Tab 2
+            app._switch_tab(TAB_SLIDE)
+            app.update_idletasks()
+            s_tab = app.slide_tab
+            assert s_tab is not None
+            assert s_tab._song_bar.cget("height") == 52
+            assert s_tab.seg_save_target.cget("fg_color") == theme.BG_SUBTLE
+            assert s_tab.seg_save_target.cget("selected_color") == theme.BG_SURFACE
+            assert s_tab.seg_save_target.cget("text_color") == theme.TEXT_PRIMARY
+
+            # Tab 3
+            app._switch_tab(TAB_MERGE)
+            app.update_idletasks()
+            p_tab = app.ppt_tab
+            assert p_tab is not None
+            assert p_tab._top_bar.cget("height") == 52
+            assert p_tab.btn_pick_online.cget("fg_color") == theme.BG_SUBTLE
+            assert p_tab.btn_pick_online.cget("text_color") == theme.TEXT_PRIMARY
+            assert p_tab.btn_pick_online.cget("border_color") == theme.BORDER
+            assert p_tab.seg_save_target.cget("fg_color") == theme.BG_SUBTLE
+            assert p_tab.seg_save_target.cget("selected_color") == theme.BG_SURFACE
+            assert p_tab.seg_save_target.cget("text_color") == theme.TEXT_PRIMARY
+    finally:
+        app.destroy()
