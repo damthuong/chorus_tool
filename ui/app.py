@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import queue
 import sys
 import threading
 import webbrowser
@@ -15,6 +16,7 @@ from typing import Callable
 
 import customtkinter as ctk
 
+from core.drive_library import DriveLibraryClient, OnlinePingResult
 from core.ppt_worker import shutdown_ppt_worker
 from core.updater import (
     UpdateApplyResult,
@@ -66,11 +68,17 @@ class SettingsDialog(ctk.CTkToplevel):
         self.resizable(False, False)
         self.configure(fg_color=theme.BG_APP)
         self.transient(master.winfo_toplevel())
-        theme.center_toplevel_on_parent(self, master, 640, 466)
+        theme.center_toplevel_on_parent(self, master, 640, 590)
         self.grab_set()
 
         self._current = current
         self._on_save = on_save
+        self._closed = False
+        self._ui_queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
+        self._poll_after_id: str | None = None
+        self._ping_gen = 0
+        self._pin_visible = False
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
 
         card = ctk.CTkFrame(
             self,
@@ -128,13 +136,86 @@ class SettingsDialog(ctk.CTkToplevel):
 
         ctk.CTkLabel(
             card,
+            text="5. Kho Online (Google Drive — tùy chọn):",
+            font=(theme.FONT_UI, 12, "bold"),
+            text_color=theme.TEXT_PRIMARY,
+        ).grid(row=8, column=0, sticky="w", padx=16, pady=(2, 4))
+
+        url_row = ctk.CTkFrame(card, fg_color="transparent")
+        url_row.grid(row=9, column=0, sticky="ew", padx=16, pady=(0, 6))
+        url_row.grid_columnconfigure(0, weight=1)
+
+        self.entry_online_url = ctk.CTkEntry(
+            url_row,
+            placeholder_text="Link Google Apps Script Web App (https://script.google.com/...)",
+            placeholder_text_color=theme.TEXT_MUTED,
+            font=(theme.FONT_UI, 12),
+            fg_color=theme.BG_EDITOR,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT_PRIMARY,
+            height=34,
+            corner_radius=6,
+        )
+        if current.online_library_url:
+            self.entry_online_url.insert(0, current.online_library_url)
+        self.entry_online_url.grid(row=0, column=0, sticky="ew")
+
+        pin_row = ctk.CTkFrame(card, fg_color="transparent")
+        pin_row.grid(row=10, column=0, sticky="ew", padx=16, pady=(0, 6))
+        pin_row.grid_columnconfigure(0, weight=1)
+
+        self.entry_online_pin = ctk.CTkEntry(
+            pin_row,
+            show="•",
+            placeholder_text="Mã ghi file (PIN)",
+            placeholder_text_color=theme.TEXT_MUTED,
+            font=(theme.FONT_UI, 12),
+            fg_color=theme.BG_EDITOR,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT_PRIMARY,
+            height=34,
+            corner_radius=6,
+        )
+        if current.online_library_pin:
+            self.entry_online_pin.insert(0, current.online_library_pin)
+        self.entry_online_pin.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+
+        self.btn_toggle_pin = ctk.CTkButton(
+            pin_row,
+            text="Hiện",
+            width=64,
+            command=self._toggle_pin_visibility,
+            **self._btn_cfg,
+        )
+        self.btn_toggle_pin.grid(row=0, column=1, padx=(0, 6))
+
+        self.btn_test_online = ctk.CTkButton(
+            pin_row,
+            text="Kiểm tra kết nối",
+            width=130,
+            command=self._test_online_connection,
+            **self._btn_cfg,
+        )
+        self.btn_test_online.grid(row=0, column=2)
+
+        self.lbl_online_status = ctk.CTkLabel(
+            card,
+            text="",
+            font=(theme.FONT_UI, 11),
+            text_color=theme.TEXT_SECONDARY,
+            anchor="w",
+        )
+        self.lbl_online_status.grid(row=11, column=0, sticky="ew", padx=16, pady=(0, 6))
+
+        ctk.CTkLabel(
+            card,
             text="Cài đặt được lưu trong AppData nên sẽ không bị mất khi bạn cập nhật phiên bản mới.",
             font=(theme.FONT_UI, 11),
             text_color=theme.TEXT_MUTED,
-        ).grid(row=8, column=0, sticky="w", padx=16, pady=(2, 12))
+        ).grid(row=12, column=0, sticky="w", padx=16, pady=(2, 12))
 
         footer = ctk.CTkFrame(card, fg_color="transparent")
-        footer.grid(row=9, column=0, sticky="e", padx=16, pady=(0, 14))
+        footer.grid(row=13, column=0, sticky="e", padx=16, pady=(0, 14))
 
         ctk.CTkButton(footer, text="Hủy", width=80, command=self.destroy, **self._btn_cfg).pack(
             side="left", padx=(0, 8)
@@ -155,6 +236,7 @@ class SettingsDialog(ctk.CTkToplevel):
         self.bind("<Escape>", lambda _e: self.destroy())
         self.bind("<Return>", lambda _e: self._save())
         self.focus_set()
+        self._poll_after_id = self.after(20, self._drain_ui_queue)
 
     def _add_dir_row(
         self,
@@ -241,6 +323,107 @@ class SettingsDialog(ctk.CTkToplevel):
             messagebox.showerror("Không thể tạo thư mục", str(exc), parent=self)
             return None
 
+    def _safe_after(self, callback: Callable[[], None]) -> None:
+        """Enqueue a UI callback from a worker thread for the Tk main-thread poller."""
+        if self._closed:
+            return
+        self._ui_queue.put(callback)
+
+    def _drain_ui_queue(self) -> None:
+        """Drain queued UI callbacks on the Tk main thread."""
+        self._poll_after_id = None
+        if self._closed:
+            return
+        try:
+            if not self.winfo_exists():
+                self._closed = True
+                return
+        except tk.TclError:
+            self._closed = True
+            return
+
+        while not self._closed:
+            try:
+                callback = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                if self.winfo_exists():
+                    callback()
+            except tk.TclError:
+                self._closed = True
+                break
+
+        if not self._closed:
+            try:
+                if self.winfo_exists():
+                    self._poll_after_id = self.after(20, self._drain_ui_queue)
+            except tk.TclError:
+                self._closed = True
+
+    def destroy(self) -> None:
+        """Cancel the UI queue poller and close the settings dialog cleanly."""
+        self._closed = True
+        if self._poll_after_id is not None:
+            after_id = self._poll_after_id
+            self._poll_after_id = None
+            try:
+                self.after_cancel(after_id)
+            except Exception:
+                pass
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        super().destroy()
+
+    def _toggle_pin_visibility(self) -> None:
+        self._pin_visible = not self._pin_visible
+        self.entry_online_pin.configure(show="" if self._pin_visible else "•")
+        self.btn_toggle_pin.configure(text="Ẩn" if self._pin_visible else "Hiện")
+
+    def _test_online_connection(self) -> None:
+        url = self.entry_online_url.get().strip()
+        pin = self.entry_online_pin.get().strip()
+        if not url:
+            self.lbl_online_status.configure(
+                text="Vui lòng nhập đường dẫn Web App (URL).",
+                text_color=theme.WARNING,
+            )
+            return
+
+        self._ping_gen += 1
+        gen = self._ping_gen
+        self.btn_test_online.configure(state="disabled", text="Đang kiểm tra...")
+        self.lbl_online_status.configure(
+            text="Đang kết nối tới thư viện Online...",
+            text_color=theme.TEXT_SECONDARY,
+        )
+
+        def _worker() -> None:
+            result = DriveLibraryClient(url, pin).ping()
+            self._safe_after(lambda: self._on_ping_done(gen, result))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_ping_done(self, gen: int, result: OnlinePingResult) -> None:
+        if gen != self._ping_gen or self._closed:
+            return
+        self.btn_test_online.configure(state="normal", text="Kiểm tra kết nối")
+        if result.ok:
+            self.lbl_online_status.configure(
+                text=(
+                    f"Kết nối thành công! Hiện có {result.word_count} file Word "
+                    f"và {result.ppt_count} file PPT."
+                ),
+                text_color=theme.SUCCESS,
+            )
+        else:
+            self.lbl_online_status.configure(
+                text=result.message or "Kết nối thất bại.",
+                text_color=theme.DANGER,
+            )
+
     def _save(self) -> None:
         word_dir = self._validate_dir_input(self.entry_word_dir.get(), "lưu Word")
         if word_dir is None:
@@ -261,6 +444,8 @@ class SettingsDialog(ctk.CTkToplevel):
                 slide_template_dir=tpl_dir,
                 song_slide_output_dir=song_slide_dir,
                 theme_id=self._current.theme_id,
+                online_library_url=self.entry_online_url.get().strip(),
+                online_library_pin=self.entry_online_pin.get().strip(),
             )
         )
         self.destroy()
@@ -442,6 +627,7 @@ class ToolSlideApp(ctk.CTk):
             self.container,
             default_output_dir=word_default_dir,
         )
+        self._sync_online_config_to_tabs()
         if not defer_secondary_tabs:
             self._ensure_secondary_tabs_built()
 
@@ -464,6 +650,7 @@ class ToolSlideApp(ctk.CTk):
             self.container,
             default_output_dir=ppt_default_dir,
         )
+        self._sync_online_config_to_tabs()
         self._dirty_theme_tabs.discard(TAB_SLIDE)
         self._dirty_theme_tabs.discard(TAB_MERGE)
 
@@ -623,6 +810,15 @@ class ToolSlideApp(ctk.CTk):
             self.slide_tab.set_template_dir(tpl_dir)
         if self.ppt_tab is not None:
             self.ppt_tab.set_default_output_dir(ppt_dir)
+        self._sync_online_config_to_tabs()
+
+    def _sync_online_config_to_tabs(self) -> None:
+        """Propagate Online Drive URL and PIN to tabs that implement set_online_config."""
+        url = self._user_settings.online_library_url
+        pin = self._user_settings.online_library_pin
+        for tab in (getattr(self, "chord_tab", None), self.slide_tab, self.ppt_tab):
+            if tab is not None and hasattr(tab, "set_online_config"):
+                tab.set_online_config(url, pin)
 
     def _safe_after(self, callback) -> None:
         try:

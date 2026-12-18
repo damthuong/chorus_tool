@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import time
 import zipfile
 from pathlib import Path
@@ -11,8 +12,10 @@ import customtkinter as ctk
 from PIL import Image
 
 from core.drive_library import DriveLibraryClient
+from core.user_settings import UserSettings
 from core.word_exporter import SongInput, export_songs_to_word
 from tests.fake_apps_script_server import FakeAppsScriptServer
+from ui.app import ToolSlideApp
 from ui.online_library_dialog import (
     OnlineLibraryDialog,
     OverwriteConfirmDialog,
@@ -269,3 +272,71 @@ def test_confirm_online_overwrite_dialog_real_button_click():
             root.destroy()
         except Exception:
             pass
+
+
+def test_settings_dialog_saves_online_config_and_tests_connection(tmp_path: Path, monkeypatch):
+    settings_path = tmp_path / "settings.json"
+    monkeypatch.setenv("TOOL_SLIDE_SETTINGS_PATH", str(settings_path))
+
+    with FakeAppsScriptServer(pin="123456") as server:
+        server.add_file("word", "Bai_1.docx", b"word-bytes")
+        server.add_file("ppt", "Slide_1.pptx", _make_pptx_bytes("Slide 1"))
+        server.add_file("ppt", "Slide_2.pptx", _make_pptx_bytes("Slide 2"))
+
+        app = ToolSlideApp(initial_settings=UserSettings(word_output_dir=str(tmp_path)))
+        app.withdraw()
+        try:
+            app.update_idletasks()
+            synced_configs: list[tuple[str, str]] = []
+            monkeypatch.setattr(
+                app.chord_tab,
+                "set_online_config",
+                lambda url, pin: synced_configs.append((url, pin)),
+                raising=False,
+            )
+
+            app.btn_settings.invoke()
+            app.update()
+
+            dlg = app._settings_dialog
+            assert dlg is not None
+            assert dlg.entry_word_dir.get() == str(tmp_path)
+
+            dlg.entry_online_url.delete(0, "end")
+            dlg.entry_online_url.insert(0, server.url)
+            dlg.entry_online_pin.delete(0, "end")
+            dlg.entry_online_pin.insert(0, "123456")
+
+            assert dlg.entry_online_pin.cget("show") == "•"
+            dlg.btn_toggle_pin.invoke()
+            app.update_idletasks()
+            assert dlg.entry_online_pin.cget("show") == ""
+            dlg.btn_toggle_pin.invoke()
+            app.update_idletasks()
+            assert dlg.entry_online_pin.cget("show") == "•"
+
+            dlg.btn_test_online.invoke()
+            _pump(
+                app,
+                lambda: "1" in dlg.lbl_online_status.cget("text")
+                and "2" in dlg.lbl_online_status.cget("text"),
+            )
+
+            dlg._save()
+            app.update()
+
+            assert app._user_settings.word_output_dir == str(tmp_path)
+            assert app._user_settings.online_library_url == server.url
+            assert app._user_settings.online_library_pin == "123456"
+            assert synced_configs == [(server.url, "123456")]
+            assert settings_path.is_file()
+            saved = json.loads(settings_path.read_text(encoding="utf-8"))
+            assert saved["word_output_dir"] == str(tmp_path)
+            assert saved["online_library_url"] == server.url
+            assert saved["online_library_pin"] == "123456"
+        finally:
+            try:
+                app.destroy()
+            except Exception:
+                pass
+
