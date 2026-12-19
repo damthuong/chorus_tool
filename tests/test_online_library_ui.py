@@ -19,7 +19,9 @@ from ui.app import ToolSlideApp
 from ui.online_library_dialog import (
     OnlineLibraryDialog,
     OverwriteConfirmDialog,
+    build_drive_client,
     confirm_online_overwrite,
+    format_online_upload_status,
     upload_files_with_confirmation,
 )
 
@@ -283,7 +285,7 @@ def test_settings_dialog_saves_online_config_and_tests_connection(tmp_path: Path
         server.add_file("ppt", "Slide_1.pptx", _make_pptx_bytes("Slide 1"))
         server.add_file("ppt", "Slide_2.pptx", _make_pptx_bytes("Slide 2"))
 
-        app = ToolSlideApp(initial_settings=UserSettings(word_output_dir=str(tmp_path)))
+        app = ToolSlideApp(initial_settings=UserSettings(worship_root_dir=str(tmp_path)))
         app.withdraw()
         try:
             app.update_idletasks()
@@ -300,7 +302,7 @@ def test_settings_dialog_saves_online_config_and_tests_connection(tmp_path: Path
 
             dlg = app._settings_dialog
             assert dlg is not None
-            assert dlg.entry_word_dir.get() == str(tmp_path)
+            assert dlg.entry_worship_dir.get() == str(tmp_path)
 
             dlg.entry_online_url.delete(0, "end")
             dlg.entry_online_url.insert(0, server.url)
@@ -325,13 +327,13 @@ def test_settings_dialog_saves_online_config_and_tests_connection(tmp_path: Path
             dlg._save()
             app.update()
 
-            assert app._user_settings.word_output_dir == str(tmp_path)
+            assert app._user_settings.worship_root_dir == str(tmp_path)
             assert app._user_settings.online_library_url == server.url
             assert app._user_settings.online_library_pin == "123456"
             assert synced_configs == [(server.url, "123456")]
             assert settings_path.is_file()
             saved = json.loads(settings_path.read_text(encoding="utf-8"))
-            assert saved["word_output_dir"] == str(tmp_path)
+            assert saved["worship_root_dir"] == str(tmp_path)
             assert saved["online_library_url"] == server.url
             assert saved["online_library_pin"] == "123456"
         finally:
@@ -446,3 +448,287 @@ def test_app_falls_back_to_app_config_online_url_and_allows_override(tmp_path: P
             except Exception:
                 pass
 
+
+def test_online_dialog_long_error_does_not_crush_search_entry(tmp_path: Path):
+    class _FailingClient(DriveLibraryClient):
+        def list_files(self, kind: str, *, bucket: str = "songs"):
+            raise RuntimeError(
+                "Không thể kết nối tới Google Apps Script Web App do lỗi mạng kéo dài "
+                "và đường dẫn phản hồi HTML xác thực tài khoản Google vượt quá 150 ký tự "
+                "khiến thanh tìm kiếm từng bị ép nhỏ nếu đặt cùng một hàng."
+            )
+
+    client = _FailingClient("https://script.google.com/macros/s/invalid/exec", cache_root=tmp_path / "cache")
+    root = ctk.CTk()
+    root.withdraw()
+    try:
+        dlg = OnlineLibraryDialog(
+            root,
+            kind="word",
+            client=client,
+            on_confirm=lambda _paths: None,
+        )
+        _pump(root, lambda: dlg.lbl_status.cget("text").startswith("Lỗi:"))
+        dlg.update_idletasks()
+        dlg.update()
+
+        assert len(dlg.lbl_status.cget("text")) >= 150
+        assert dlg.entry_search.winfo_width() > 150
+        assert int(dlg.lbl_status.grid_info()["row"]) == 1
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
+def test_settings_dialog_saves_worship_root_and_propagates_all_tabs(tmp_path: Path, monkeypatch):
+    settings_path = tmp_path / "settings.json"
+    monkeypatch.setenv("TOOL_SLIDE_SETTINGS_PATH", str(settings_path))
+
+    worship_dir = tmp_path / "Worship"
+    worship_dir.mkdir()
+    custom_tpl_dir = tmp_path / "CustomTemplates"
+    custom_tpl_dir.mkdir()
+
+    app = ToolSlideApp(initial_settings=UserSettings(worship_root_dir=str(worship_dir)))
+    app.withdraw()
+    try:
+        app.update_idletasks()
+
+        # Default slide_template_dir falls back to <Worship>/Powerpoint/Songs
+        assert app.chord_tab.output_dir == worship_dir / "Word" / "List"
+        assert app.chord_tab.song_output_dir == worship_dir / "Word" / "Songs"
+        assert app.slide_tab is not None
+        assert app.slide_tab.output_dir == worship_dir / "Powerpoint" / "Songs"
+        assert app.slide_tab.template_dir == (worship_dir / "Powerpoint" / "Songs").resolve()
+        assert app.ppt_tab is not None
+        assert app.ppt_tab.output_dir == worship_dir / "Powerpoint" / "List"
+
+        # Open SettingsDialog, change worship_root_dir to a new folder & set custom template dir
+        new_worship = tmp_path / "NewWorship"
+        new_worship.mkdir()
+
+        app.btn_settings.invoke()
+        app.update()
+
+        dlg = app._settings_dialog
+        assert dlg is not None
+        assert dlg.entry_worship_dir.get() == str(worship_dir)
+        assert dlg.entry_tpl_dir.get() == ""
+
+        dlg.entry_worship_dir.delete(0, "end")
+        dlg.entry_worship_dir.insert(0, str(new_worship))
+        dlg.entry_tpl_dir.insert(0, str(custom_tpl_dir))
+        dlg._save()
+        app.update()
+
+        assert app._user_settings.worship_root_dir == str(new_worship)
+        assert app._user_settings.slide_template_dir == str(custom_tpl_dir)
+        assert app.chord_tab.output_dir == new_worship / "Word" / "List"
+        assert app.chord_tab.song_output_dir == new_worship / "Word" / "Songs"
+        assert app.slide_tab.output_dir == new_worship / "Powerpoint" / "Songs"
+        assert app.slide_tab.template_dir == custom_tpl_dir.resolve()
+        assert app.ppt_tab.output_dir == new_worship / "Powerpoint" / "List"
+
+        saved = json.loads(settings_path.read_text(encoding="utf-8"))
+        assert saved["worship_root_dir"] == str(new_worship)
+        assert saved["slide_template_dir"] == str(custom_tpl_dir)
+    finally:
+        try:
+            app.destroy()
+        except Exception:
+            pass
+
+
+def test_build_drive_client_and_format_online_upload_status(tmp_path: Path):
+    assert build_drive_client("", "123456") is None
+    assert build_drive_client("   ", "123456") is None
+    client = build_drive_client(" https://example.com/exec ", " 123456 ", cache_root=tmp_path)
+    assert client is not None
+    assert client.base_url == "https://example.com/exec"
+    assert client.pin == "123456"
+    assert client.cache_root == tmp_path
+
+    # Errors -> danger
+    msg, kind = format_online_upload_status(0, 0, ["Sai PIN", "Lỗi mạng"])
+    assert kind == "danger"
+    assert "2 lỗi" in msg
+
+    # Skipped only (online vs local+online) -> neutral
+    msg, kind = format_online_upload_status(0, 2, [])
+    assert kind == "neutral"
+    assert "bỏ qua" in msg.lower()
+    msg, kind = format_online_upload_status(0, 2, [], local_saved_label="2 file")
+    assert kind == "neutral"
+    assert "Đã lưu Local (2 file)" in msg
+    assert "bỏ qua" in msg.lower()
+
+    # Cancelled (online vs local+online) -> neutral
+    msg, kind = format_online_upload_status(0, 0, [])
+    assert kind == "neutral"
+    assert "hủy" in msg.lower()
+    msg, kind = format_online_upload_status(0, 0, [], local_saved_label="Chuong_trinh.pptx")
+    assert kind == "neutral"
+    assert "Chuong_trinh.pptx" in msg
+    assert "hủy" in msg.lower()
+
+    # Uploaded online-only & uploaded + local (with skipped count) -> success
+    msg, kind = format_online_upload_status(2, 1, [], item_label="file Word")
+    assert kind == "success"
+    assert "2 file Word" in msg
+    assert "bỏ qua 1" in msg
+
+    msg, kind = format_online_upload_status(3, 0, [], local_saved_label="3 file")
+    assert kind == "success"
+    assert "Đã lưu Local (3 file)" in msg
+    assert "tải lên Online (3 file)" in msg
+
+
+
+def test_upload_files_with_confirmation_stops_immediately_on_invalid_pin(tmp_path: Path):
+    with FakeAppsScriptServer(pin="123456") as server:
+        wrong_client = DriveLibraryClient(server.url, pin="wrong-pin", cache_root=tmp_path / "cache")
+        f1 = tmp_path / "Bai_1.docx"
+        f2 = tmp_path / "Bai_2.docx"
+        f1.write_bytes(b"data-1")
+        f2.write_bytes(b"data-2")
+
+        uploaded, skipped, errors = upload_files_with_confirmation(
+            None,
+            wrong_client,
+            "word",
+            [(f1, "Bai_1.docx"), (f2, "Bai_2.docx")],
+        )
+        assert uploaded == 0
+        assert skipped == 0
+        assert len(errors) == 1
+        assert server.upload_requests == 1
+
+
+def test_upload_files_with_confirmation_skip_all_and_cancel(tmp_path: Path):
+    with FakeAppsScriptServer(pin="123456") as server:
+        server.add_file("word", "Bai_1.docx", b"old-1")
+        server.add_file("word", "Bai_2.docx", b"old-2")
+        client = DriveLibraryClient(server.url, pin="123456", cache_root=tmp_path / "cache")
+        f1 = tmp_path / "Bai_1.docx"
+        f2 = tmp_path / "Bai_2.docx"
+        f1.write_bytes(b"new-1")
+        f2.write_bytes(b"new-2")
+
+        prompts: list[str] = []
+        uploaded, skipped, errors = upload_files_with_confirmation(
+            None,
+            client,
+            "word",
+            [(f1, "Bai_1.docx"), (f2, "Bai_2.docx")],
+            prompt_fn=lambda name, _rem: prompts.append(name) or "skip_all",
+        )
+        assert (uploaded, skipped, errors) == (0, 2, [])
+        assert prompts == ["Bai_1.docx"]
+
+        prompts.clear()
+        uploaded2, skipped2, errors2 = upload_files_with_confirmation(
+            None,
+            client,
+            "word",
+            [(f1, "Bai_1.docx"), (f2, "Bai_2.docx")],
+            prompt_fn=lambda name, _rem: prompts.append(name) or "cancel",
+        )
+        assert (uploaded2, skipped2, errors2) == (0, 0, [])
+        assert prompts == ["Bai_1.docx"]
+
+
+def test_online_dialog_handles_unreachable_server_and_close_mid_load(tmp_path: Path):
+    # Closed server port simulates network unreachable / connection refused
+    with FakeAppsScriptServer(pin="123456") as temp_server:
+        dead_url = temp_server.url
+
+    client = DriveLibraryClient(dead_url, pin="123456", cache_root=tmp_path / "cache", timeout=2.0)
+    root = ctk.CTk()
+    root.withdraw()
+    try:
+        dlg = OnlineLibraryDialog(root, kind="word", client=client, on_confirm=lambda _p: None)
+        _pump(root, lambda: "Lỗi" in dlg.lbl_status.cget("text") and dlg.btn_refresh.cget("state") == "normal")
+        assert dlg.entry_search.winfo_exists()
+        dlg.destroy()
+        root.update()
+
+        # Closing dialog immediately while background load is in flight must not raise TclError
+        dlg2 = OnlineLibraryDialog(root, kind="ppt", client=client, on_confirm=lambda _p: None)
+        dlg2.destroy()
+        time.sleep(0.15)
+        root.update()
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
+def test_upload_mid_batch_connection_drop_reports_partial_progress(tmp_path: Path):
+    from ui.online_library_dialog import format_online_upload_status
+
+    server = FakeAppsScriptServer(pin="123456").start()
+    try:
+        client = DriveLibraryClient(server.url, pin="123456", cache_root=tmp_path / "cache", timeout=2.0)
+        f1 = tmp_path / "Bai_1.docx"
+        f2 = tmp_path / "Bai_2.docx"
+        f1.write_bytes(b"song-1")
+        f2.write_bytes(b"song-2")
+
+        orig_upload = client.upload_file
+
+        def _drop_after_first(kind, local_path, **kwargs):
+            res = orig_upload(kind, local_path, **kwargs)
+            if Path(local_path).name == "Bai_1.docx":
+                server.stop()
+            return res
+
+        client.upload_file = _drop_after_first  # type: ignore[method-assign]
+        uploaded, skipped, errors = upload_files_with_confirmation(
+            None,
+            client,
+            "word",
+            [(f1, "Bai_1.docx"), (f2, "Bai_2.docx")],
+        )
+        assert uploaded == 1
+        assert skipped == 0
+        assert len(errors) == 1
+
+        msg, kind = format_online_upload_status(uploaded, skipped, errors, total=2, item_label="bài")
+        assert kind == "danger"
+        assert "1/2 bài" in msg
+    finally:
+        server.stop()
+
+
+def test_online_dialog_deleted_file_on_drive_shows_clean_error(tmp_path: Path):
+    with FakeAppsScriptServer(pin="123456") as server:
+        file_id = server.add_file("ppt", "Bai_Bi_Xoa.pptx", _make_pptx_bytes("Deleted"), bucket="songs")
+        client = DriveLibraryClient(server.url, pin="123456", cache_root=tmp_path / "cache")
+
+        root = ctk.CTk()
+        root.withdraw()
+        try:
+            dlg = OnlineLibraryDialog(root, kind="ppt", client=client, on_confirm=lambda _p: None)
+            _pump(root, lambda: len(dlg._row_widgets) == 1)
+
+            # File is deleted on Drive after the list was already loaded in the dialog
+            server.delete_file(file_id)
+
+            dlg._row_widgets[0]["checkbox"].toggle()
+            _pump(root, lambda: len(dlg._selected_ids) == 1)
+            dlg.btn_confirm.invoke()
+            _pump(
+                root,
+                lambda: "Lỗi tải file" in dlg.lbl_status.cget("text")
+                and dlg.btn_confirm.cget("state") == "normal",
+            )
+            assert dlg.winfo_exists()
+            dlg.destroy()
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass

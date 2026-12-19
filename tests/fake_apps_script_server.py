@@ -156,6 +156,11 @@ class FakeAppsScriptServer:
         self._thread.start()
         return self
 
+    def delete_file(self, file_id: str) -> None:
+        """Simulate deleting/trashing a file on Drive while a client still holds its entry."""
+        with self._lock:
+            self._files.pop(file_id, None)
+
     def stop(self) -> None:
         if self._httpd is not None:
             self._httpd.shutdown()

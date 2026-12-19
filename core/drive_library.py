@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from core.updater import _create_ssl_context
+from core.user_settings import BUCKET_FOLDER_NAMES, KIND_FOLDER_NAMES
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 
@@ -25,6 +26,18 @@ _KIND_EXT = {
     "word": ".docx",
     "ppt": ".pptx",
 }
+
+__all__ = [
+    "BUCKET_FOLDER_NAMES",
+    "KIND_FOLDER_NAMES",
+    "MAX_UPLOAD_BYTES",
+    "OnlineFileEntry",
+    "OnlinePingResult",
+    "OnlineUploadResult",
+    "DriveLibraryClient",
+    "get_drive_cache_root",
+    "normalize_search_text",
+]
 
 _USER_AGENT = "ToolSlideDriveClient/1.0"
 _INVALID_FS_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')

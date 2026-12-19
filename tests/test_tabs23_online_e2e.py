@@ -59,9 +59,11 @@ def test_tab3_pick_online_ppt_adds_to_merge_list_and_reuses_cache(tmp_path: Path
         server.add_file("ppt", "Aba Cha Yêu Ơi.pptx", p1.read_bytes())
         server.add_file("ppt", "Bởi Ân Điển.pptx", p2.read_bytes())
 
+        worship_dir = tmp_path / "Worship"
+        worship_dir.mkdir()
         app = ToolSlideApp(
             initial_settings=UserSettings(
-                ppt_output_dir="",
+                worship_root_dir=str(worship_dir),
                 online_library_url=server.url,
                 online_library_pin="123456",
             )
@@ -72,6 +74,10 @@ def test_tab3_pick_online_ppt_adds_to_merge_list_and_reuses_cache(tmp_path: Path
             app.update_idletasks()
             tab = app.ppt_tab
             assert tab is not None
+            assert tab.output_dir == worship_dir / "Powerpoint" / "List"
+
+            # Clear output_dir explicitly to also verify _resolve_default_save_dir never points into drive_cache
+            tab.set_default_output_dir(None)
             assert tab.output_dir is None
 
             # 1st pick from Online Library
@@ -173,7 +179,8 @@ def test_tab3_online_save_target_uploads_and_confirms_overwrite(tmp_path: Path, 
             assert tab.seg_save_target.cget("values") == ["Local", "Online", "Cả hai"]
             assert tab.seg_save_target.get() == "Local"
 
-            tab.file_paths = [src_ppt]
+            src_ppt_2 = _make_real_pptx(tmp_path / "source_2.pptx", "Bài 2", ["Dòng 3", "Dòng 4"])
+            tab.file_paths = [src_ppt, src_ppt_2]
             tab._refresh_list()
             tab.entry_output_name.delete(0, "end")
             tab.entry_output_name.insert(0, "Chuong_trinh_CN")
@@ -376,3 +383,143 @@ def test_three_theme_audit_on_new_online_widgets(tmp_path: Path):
             assert p_tab.seg_save_target.cget("text_color") == theme.TEXT_PRIMARY
     finally:
         app.destroy()
+
+
+def test_tab3_single_ppt_warns_and_can_route_to_songs(tmp_path: Path, monkeypatch):
+    worship_dir = tmp_path / "Worship"
+    worship_dir.mkdir()
+    src_ppt = _make_real_pptx(tmp_path / "Aba Cha Yêu Ơi.pptx", "Aba Cha Yêu Ơi", ["Aba Cha"])
+
+    def _fake_merge(files, out_path, progress_callback=None, background_image_path=None):
+        out = _make_real_pptx(Path(out_path), "Single", ["Aba Cha"])
+        if progress_callback:
+            progress_callback(1, 1, "done")
+        return out
+
+    monkeypatch.setattr(ppt_tab_module, "merge_presentations", _fake_merge)
+
+    with FakeAppsScriptServer(pin="123456") as server:
+        app = ToolSlideApp(
+            initial_settings=UserSettings(
+                worship_root_dir=str(worship_dir),
+                online_library_url=server.url,
+                online_library_pin="123456",
+            )
+        )
+        app.withdraw()
+        try:
+            app._switch_tab(TAB_MERGE)
+            app.update_idletasks()
+            tab = app.ppt_tab
+            assert tab is not None
+
+            tab.file_paths = [src_ppt]
+            tab._refresh_list()
+            tab.entry_output_name.delete(0, "end")
+            tab.entry_output_name.insert(0, "Aba Cha Yêu Ơi")
+            tab.seg_save_target.set("Cả hai")
+            tab._on_save_target_changed("Cả hai")
+
+            # Choosing Cancel -> aborts without saving
+            monkeypatch.setattr(ppt_tab_module.messagebox, "askyesnocancel", lambda *_a, **_kw: None)
+            tab.btn_merge.invoke()
+            app.update_idletasks()
+            assert not (worship_dir / "Powerpoint" / "Songs").exists()
+            assert not (worship_dir / "Powerpoint" / "List").exists()
+
+            # Choosing Yes -> saves to Powerpoint/Songs (Local & Online ppt/songs)
+            monkeypatch.setattr(ppt_tab_module.messagebox, "askyesnocancel", lambda *_a, **_kw: True)
+            tab.btn_merge.invoke()
+            client = DriveLibraryClient(server.url, pin="123456", cache_root=tmp_path / "verify_cache")
+            _pump(
+                app,
+                lambda: not tab._is_busy
+                and any(e.name == "Aba Cha Yêu Ơi.pptx" for e in client.list_files("ppt", bucket="songs")),
+            )
+            assert (worship_dir / "Powerpoint" / "Songs" / "Aba Cha Yêu Ơi.pptx").is_file()
+            assert not (worship_dir / "Powerpoint" / "List").exists()
+            assert client.list_files("ppt", bucket="list") == []
+        finally:
+            app.destroy()
+
+
+def test_tab2_rescans_template_dir_when_files_added_after_first_visit(tmp_path: Path):
+    worship_dir = tmp_path / "Worship"
+    songs_dir = worship_dir / "Powerpoint" / "Songs"
+    songs_dir.mkdir(parents=True)
+
+    app = ToolSlideApp(initial_settings=UserSettings(worship_root_dir=str(worship_dir)))
+    app.withdraw()
+    try:
+        app._switch_tab(TAB_SLIDE)
+        app.update_idletasks()
+        tab = app.slide_tab
+        assert tab is not None
+        assert tab._dir_templates == []
+
+        # User copies .pptx files into Worship/Powerpoint/Songs while app is open
+        copied = _make_real_pptx(songs_dir / "Aba Cha Yêu Ơi.pptx", "Aba Cha Yêu Ơi", ["Aba Cha"])
+
+        # Switching away and back to Tab 2 discovers the newly copied template automatically
+        app._switch_tab(TAB_WORD)
+        app._switch_tab(TAB_SLIDE)
+        app.update_idletasks()
+        assert tab._dir_templates == [copied.resolve()]
+    finally:
+        app.destroy()
+
+
+def test_tab3_online_preview_all_slides_releases_and_restores_dialog_grab(tmp_path: Path, monkeypatch):
+    from PIL import Image
+
+    slide_png = tmp_path / "slide_1.png"
+    Image.new("RGB", (320, 180), (30, 64, 175)).save(slide_png, format="PNG")
+    monkeypatch.setattr(ppt_tab_module, "render_presentation_previews", lambda *_a, **_kw: [slide_png])
+
+    with FakeAppsScriptServer(pin="123456") as server:
+        ppt_bytes = _make_real_pptx(tmp_path / "seed.pptx", "Aba Cha", ["Aba Cha"]).read_bytes()
+        server.add_file("ppt", "Aba Cha Yêu Ơi.pptx", ppt_bytes, bucket="songs")
+
+        app = ToolSlideApp(
+            initial_settings=UserSettings(
+                worship_root_dir=str(tmp_path / "Worship"),
+                online_library_url=server.url,
+                online_library_pin="123456",
+            )
+        )
+        app.withdraw()
+        try:
+            app._switch_tab(TAB_MERGE)
+            app.update_idletasks()
+            tab = app.ppt_tab
+            assert tab is not None
+
+            tab.btn_pick_online.invoke()
+            dlg = tab._online_dialog
+            assert dlg is not None
+            _pump(app, lambda: len(dlg._row_widgets) == 1)
+
+            dlg._row_widgets[0]["lbl_name"].event_generate("<Button-1>")
+            _pump(
+                app,
+                lambda: dlg.btn_preview_all_slides is not None
+                and dlg.btn_preview_all_slides.cget("state") == "normal",
+            )
+
+            dlg.btn_preview_all_slides.invoke()
+            _pump(
+                app,
+                lambda: tab._dest_preview_dialog is not None
+                and tab._dest_preview_dialog.winfo_exists(),
+            )
+            preview_dlg = tab._dest_preview_dialog
+            assert preview_dlg is not None
+            assert preview_dlg._parent_dialog is dlg
+
+            # Closing SlidePreviewDialog must leave OnlineLibraryDialog open and responsive
+            preview_dlg.destroy()
+            app.update_idletasks()
+            assert dlg.winfo_exists()
+            dlg.destroy()
+        finally:
+            app.destroy()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import re
 from typing import Iterable
 
 from docx import Document
@@ -35,6 +36,7 @@ class SongInput:
     smart_chord_only: bool = True
     strip_structure_brackets: bool = False
     column_split_line: int | None = None
+    custom_filename: str = ""
 
 
 def _apply_font_family(run_or_style, font_name: str) -> None:
@@ -416,7 +418,14 @@ def export_songs_individually(
     seen_stems: set[str] = set()
     exported_paths: list[Path] = []
     for idx, song in enumerate(song_list, start=1):
-        base_stem = format_song_filename(song.title, fallback=f"Bai_{idx}")
+        raw_custom = (song.custom_filename or "").strip()
+        if raw_custom.lower().endswith(".docx"):
+            raw_custom = raw_custom[:-5].strip()
+        if raw_custom:
+            safe_custom = re.sub(r'[\\/:*?"<>|]+', " ", raw_custom).strip().strip(".")
+            base_stem = safe_custom or format_song_filename(song.title, fallback=f"Bai_{idx}")
+        else:
+            base_stem = format_song_filename(song.title, fallback=f"Bai_{idx}")
         candidate = base_stem
         if candidate.casefold() in seen_stems:
             suffix_num = 2

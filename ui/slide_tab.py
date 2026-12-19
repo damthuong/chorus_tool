@@ -40,6 +40,8 @@ from core.slide_builder import (
 )
 from ui import theme
 from ui.online_library_dialog import (
+    build_drive_client,
+    format_online_upload_status,
     make_threadsafe_overwrite_prompt,
     upload_files_with_confirmation,
 )
@@ -319,9 +321,7 @@ class SongSlideTab(ctk.CTkFrame):
         self.songs: list[SlideSongDraft] = [SlideSongDraft()]
         self.active_index: int = 0
         self.output_dir: Path = self._resolve_default_dir(default_output_dir)
-        self.template_dir: Path | None = (
-            template_dir.resolve() if (template_dir is not None and template_dir.is_dir()) else None
-        )
+        self.template_dir: Path | None = template_dir.resolve() if template_dir is not None else None
         self.last_output_path: Path | None = None
         self._is_busy = False
         self._loading_song = False
@@ -386,7 +386,7 @@ class SongSlideTab(ctk.CTkFrame):
 
     @staticmethod
     def _resolve_default_dir(default_output_dir: Path | None) -> Path:
-        if default_output_dir is not None and default_output_dir.is_dir():
+        if default_output_dir is not None:
             return default_output_dir
         docs = Path.home() / "Documents"
         return docs if docs.exists() else Path.cwd()
@@ -1153,11 +1153,9 @@ class SongSlideTab(ctk.CTkFrame):
         self._online_pin = str(pin or "").strip()
 
     def _get_drive_client(self) -> DriveLibraryClient | None:
-        if not self._online_url:
-            return None
-        return DriveLibraryClient(
+        return build_drive_client(
             self._online_url,
-            pin=self._online_pin,
+            self._online_pin,
             cache_root=self._online_cache_root,
         )
 
@@ -1188,25 +1186,34 @@ class SongSlideTab(ctk.CTkFrame):
         self._update_folder_label()
 
     def ensure_templates_scanned(self) -> None:
-        """Scan template_dir lazily on first visit to Tab 2 so startup never launches PowerPoint COM."""
+        """Scan template_dir lazily on first visit and auto-refresh if new files were copied in."""
         if self._template_dir_scanned:
-            return
+            latest = discover_templates_in_dir(self.template_dir, limit=4)
+            if latest == self._dir_templates:
+                return
         self._template_dir_scanned = True
         self._scan_template_dir(trigger_render=not bool(os.environ.get("PYTEST_CURRENT_TEST")))
 
     def set_template_dir(self, folder: Path | None) -> None:
-        resolved = folder.resolve() if (folder is not None and folder.is_dir()) else None
+        resolved = folder.resolve() if folder is not None else None
         if resolved == self.template_dir:
-            return
+            latest = discover_templates_in_dir(self.template_dir, limit=4)
+            if self._template_dir_scanned and latest == self._dir_templates:
+                return
         self.template_dir = resolved
         self._template_dir_scanned = True
         self._scan_template_dir(trigger_render=not bool(os.environ.get("PYTEST_CURRENT_TEST")))
 
     def _choose_output_dir(self) -> None:
+        initial_dir = (
+            self.output_dir
+            if self.output_dir.is_dir()
+            else (self.output_dir.parent if self.output_dir.parent.is_dir() else Path.home())
+        )
         chosen = filedialog.askdirectory(
             parent=self,
             title="Chọn thư mục lưu file PowerPoint bài hát",
-            initialdir=str(self.output_dir),
+            initialdir=str(initial_dir),
         )
         if chosen:
             self.output_dir = Path(chosen).resolve()
@@ -2275,6 +2282,13 @@ class SongSlideTab(ctk.CTkFrame):
         temp_dir_obj: tempfile.TemporaryDirectory[str] | None = None
         if save_local:
             target_dir = self.output_dir
+            try:
+                target_dir.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                friendly = theme.format_file_save_error(exc, target_dir, "PowerPoint")
+                self._set_status(f"Lỗi: {friendly.splitlines()[0]}", "danger")
+                messagebox.showerror("Không thể tạo thư mục lưu", friendly, parent=self)
+                return
         else:
             temp_dir_obj = tempfile.TemporaryDirectory(prefix="tool_slide_ppt_online_")
             target_dir = Path(temp_dir_obj.name)
@@ -2430,42 +2444,17 @@ class SongSlideTab(ctk.CTkFrame):
                 self._update_controls_state()
                 return
             uploaded, skipped, errors = upload_result
-            if errors:
-                self._set_status(f"Lỗi tải lên Kho Online ({len(errors)} lỗi).", "danger")
-                self._update_controls_state()
-                messagebox.showerror("Lỗi tải lên Kho Online", "\n".join(errors), parent=self)
-                return
-            if uploaded == 0 and skipped > 0:
-                msg = (
-                    f"Đã lưu Local ({len(saved_paths)} file); đã bỏ qua tải lên Kho Online (không ghi đè)."
-                    if save_local
-                    else "Đã bỏ qua tải lên Kho Online (không ghi đè)."
-                )
-                self._set_status(msg, "neutral")
-                self._update_controls_state()
-                return
-            if uploaded == 0:
-                msg = (
-                    f"Đã lưu Local ({len(saved_paths)} file); đã hủy tải lên Kho Online."
-                    if save_local
-                    else "Đã hủy tải lên Kho Online."
-                )
-                self._set_status(msg, "neutral")
-                self._update_controls_state()
-                return
-
-            skip_note = f" (bỏ qua {skipped})" if skipped else ""
-            if save_local:
-                self._set_status(
-                    f"Đã lưu Local ({len(saved_paths)} file) & tải lên Online ({uploaded} file){skip_note}.",
-                    "success",
-                )
-            else:
-                self._set_status(
-                    f"Đã tải lên Kho Online {uploaded} file PowerPoint{skip_note}.",
-                    "success",
-                )
+            status_text, status_kind = format_online_upload_status(
+                uploaded,
+                skipped,
+                errors,
+                local_saved_label=f"{len(saved_paths)} file" if save_local else "",
+                item_label="file PowerPoint",
+            )
+            self._set_status(status_text, status_kind)
             self._update_controls_state()
+            if errors:
+                messagebox.showerror("Lỗi tải lên Kho Online", "\n".join(errors), parent=self)
             return
 
         if len(saved_paths) == 1:

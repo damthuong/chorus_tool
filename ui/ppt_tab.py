@@ -21,6 +21,8 @@ from core.ppt_preview import FirstSlidePreview, render_first_slide_previews, ren
 from ui import theme
 from ui.online_library_dialog import (
     OnlineLibraryDialog,
+    build_drive_client,
+    format_online_upload_status,
     make_threadsafe_overwrite_prompt,
     upload_files_with_confirmation,
 )
@@ -332,13 +334,17 @@ class SlidePreviewDialog(ctk.CTkToplevel):
 class PowerPointMergeTab(ctk.CTkFrame):
     """PowerPoint merger with first-slide previews and destination slide preview."""
 
-    def __init__(self, master, default_output_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        master,
+        default_output_dir: Path | None = None,
+        default_song_output_dir: Path | None = None,
+    ) -> None:
         super().__init__(master, fg_color="transparent")
         self.file_paths: list[Path] = []
         self.selected_index: int | None = None
-        self.output_dir: Path | None = (
-            default_output_dir if (default_output_dir is not None and default_output_dir.is_dir()) else None
-        )
+        self.output_dir: Path | None = default_output_dir
+        self.song_output_dir: Path | None = default_song_output_dir
         self.last_output_path: Path | None = None
         self._is_busy = False
         self._first_preview_gen = 0
@@ -908,11 +914,9 @@ class PowerPointMergeTab(ctk.CTkFrame):
         self._online_pin = str(pin or "").strip()
 
     def _get_drive_client(self) -> DriveLibraryClient | None:
-        if not self._online_url:
-            return None
-        return DriveLibraryClient(
+        return build_drive_client(
             self._online_url,
-            pin=self._online_pin,
+            self._online_pin,
             cache_root=self._online_cache_root,
         )
 
@@ -1322,7 +1326,7 @@ class PowerPointMergeTab(ctk.CTkFrame):
             return
 
     def set_default_output_dir(self, folder: Path | None) -> None:
-        if folder is not None and folder.is_dir():
+        if folder is not None:
             self.output_dir = folder
             self._update_folder_label(folder)
         else:
@@ -1333,12 +1337,17 @@ class PowerPointMergeTab(ctk.CTkFrame):
                 self.lbl_folder.configure(text="Lưu tại: (theo file đầu tiên)")
 
     def _choose_output_dir(self) -> None:
-        initial = str(
+        candidate = (
             self.output_dir
             or (self._resolve_default_save_dir(self.file_paths[0]) if self.file_paths else Path.home())
         )
+        initial = (
+            candidate
+            if candidate.is_dir()
+            else (candidate.parent if candidate.parent.is_dir() else Path.home())
+        )
         chosen = filedialog.askdirectory(
-            parent=self, title="Chọn thư mục lưu file PowerPoint", initialdir=initial
+            parent=self, title="Chọn thư mục lưu file PowerPoint", initialdir=str(initial)
         )
         if chosen:
             self.output_dir = Path(chosen)
@@ -1872,10 +1881,29 @@ class PowerPointMergeTab(ctk.CTkFrame):
         self._set_btn_state("open_file", self.btn_open_file, dest_state)
         self._set_btn_state("open_folder", self.btn_open_folder, dest_state)
 
+    def set_default_song_output_dir(self, folder: Path | None) -> None:
+        self.song_output_dir = folder
+
     def _start_merge(self) -> None:
         if not self.file_paths:
             messagebox.showwarning("Thiếu file", "Vui lòng chọn ít nhất 1 file PowerPoint.", parent=self)
             return
+
+        target_bucket = "list"
+        if len(self.file_paths) == 1:
+            choice = messagebox.askyesnocancel(
+                "Chỉ có 1 file PowerPoint",
+                "Hiện chỉ có 1 file PowerPoint. Bạn muốn lưu vào thư mục Songs (bài lẻ) "
+                "thay vì List (file ghép) không?\n\n"
+                "• Yes: Lưu vào Songs (bài lẻ)\n"
+                "• No: Vẫn lưu vào List\n"
+                "• Cancel: Hủy",
+                parent=self,
+            )
+            if choice is None:
+                return
+            if choice is True:
+                target_bucket = "songs"
 
         save_target = self.seg_save_target.get()
         save_local = save_target in (SAVE_TARGET_LOCAL, SAVE_TARGET_BOTH)
@@ -1904,7 +1932,17 @@ class PowerPointMergeTab(ctk.CTkFrame):
 
         temp_dir_obj: tempfile.TemporaryDirectory[str] | None = None
         if save_local:
-            target_dir = self.output_dir or self._resolve_default_save_dir(self.file_paths[0])
+            if target_bucket == "songs" and self.song_output_dir is not None:
+                target_dir = self.song_output_dir
+            else:
+                target_dir = self.output_dir or self._resolve_default_save_dir(self.file_paths[0])
+            try:
+                target_dir.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                friendly = theme.format_file_save_error(exc, target_dir, "PowerPoint")
+                self._set_status(f"Lỗi: {friendly.splitlines()[0]}", "danger")
+                messagebox.showerror("Không thể tạo thư mục lưu", friendly, parent=self)
+                return
         else:
             temp_dir_obj = tempfile.TemporaryDirectory(prefix="tool_slide_merge_online_")
             target_dir = Path(temp_dir_obj.name)
@@ -1984,7 +2022,7 @@ class PowerPointMergeTab(ctk.CTkFrame):
                         "ppt",
                         [(result, result.name)],
                         prompt_fn=marshaled_prompt,
-                        bucket="list",
+                        bucket=target_bucket,
                     )
                 self._safe_after(
                     lambda: self._on_merge_success(
@@ -2030,42 +2068,17 @@ class PowerPointMergeTab(ctk.CTkFrame):
                 self._update_controls_state()
                 return
             uploaded, skipped, errors = upload_result
-            if errors:
-                self._set_status(f"Lỗi tải lên Kho Online ({len(errors)} lỗi).", "danger")
-                self._update_controls_state()
-                messagebox.showerror("Lỗi tải lên Kho Online", "\n".join(errors), parent=self)
-                return
-            if uploaded == 0 and skipped > 0:
-                msg = (
-                    f"Đã lưu Local ({result.name}); đã bỏ qua tải lên Kho Online (không ghi đè)."
-                    if save_local
-                    else "Đã bỏ qua tải lên Kho Online (không ghi đè)."
-                )
-                self._set_status(msg, "neutral")
-                self._update_controls_state()
-                return
-            if uploaded == 0:
-                msg = (
-                    f"Đã lưu Local ({result.name}); đã hủy tải lên Kho Online."
-                    if save_local
-                    else "Đã hủy tải lên Kho Online."
-                )
-                self._set_status(msg, "neutral")
-                self._update_controls_state()
-                return
-
-            skip_note = f" (bỏ qua {skipped})" if skipped else ""
-            if save_local:
-                self._set_status(
-                    f"Đã lưu Local ({result.name}) & tải lên Online ({uploaded} file){skip_note}.",
-                    "success",
-                )
-            else:
-                self._set_status(
-                    f"Đã tải lên Kho Online: {result.name}{skip_note}.",
-                    "success",
-                )
+            status_text, status_kind = format_online_upload_status(
+                uploaded,
+                skipped,
+                errors,
+                local_saved_label=result.name if save_local else "",
+                item_label="file PowerPoint",
+            )
+            self._set_status(status_text, status_kind)
             self._update_controls_state()
+            if errors:
+                messagebox.showerror("Lỗi tải lên Kho Online", "\n".join(errors), parent=self)
             return
 
         self._set_status(

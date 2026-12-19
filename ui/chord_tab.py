@@ -22,7 +22,7 @@ from core.chord_cleaner import (
     split_lines_for_two_columns,
     trim_edge_markers,
 )
-from core.drive_library import DriveLibraryClient
+from core.slide_builder import format_song_filename
 from core.word_exporter import (
     SongInput,
     export_songs_individually,
@@ -32,6 +32,8 @@ from core.word_exporter import (
 from ui import theme
 from ui.online_library_dialog import (
     OnlineLibraryDialog,
+    build_drive_client,
+    format_online_upload_status,
     make_threadsafe_overwrite_prompt,
     upload_files_with_confirmation,
 )
@@ -55,6 +57,7 @@ class SongDraft:
     title_font_size: int = 24
     columns: int = 1
     column_split_line: int | None = None
+    custom_filename: str = ""
 
 
 class ChordWordTab(ctk.CTkFrame):
@@ -64,6 +67,7 @@ class ChordWordTab(ctk.CTkFrame):
         self,
         master,
         default_output_dir: Path | None = None,
+        default_song_output_dir: Path | None = None,
         online_url: str = "",
         online_pin: str = "",
     ) -> None:
@@ -71,6 +75,7 @@ class ChordWordTab(ctk.CTkFrame):
         self.songs: list[SongDraft] = [SongDraft()]
         self.active_index: int = 0
         self.output_dir: Path = self._resolve_word_default_dir(default_output_dir)
+        self.song_output_dir: Path | None = default_song_output_dir
         self.last_output_path: Path | None = None
         self._online_url: str = str(online_url or "").strip()
         self._online_pin: str = str(online_pin or "").strip()
@@ -81,6 +86,8 @@ class ChordWordTab(ctk.CTkFrame):
         self._closed = False
         self._poll_after_id: str | None = None
         self._saved_merged_word_name: str = "Loi_bai_hat_sach"
+        self._last_export_mode: str = EXPORT_MODE_INDIVIDUAL
+        self._updating_word_name = False
         self._loading_song = False
         self._last_effective_split: int = 1
         self._last_total_lines: int = 0
@@ -103,6 +110,7 @@ class ChordWordTab(ctk.CTkFrame):
 
         self._load_song_into_fields(0)
         self._refresh_song_pills()
+        self._sync_word_name_entry()
         self._update_preview()
         self._poll_after_id = self.after(20, self._drain_ui_queue)
 
@@ -721,7 +729,7 @@ class ChordWordTab(ctk.CTkFrame):
 
         self.seg_export_mode = ctk.CTkSegmentedButton(
             export_mode_box,
-            values=[EXPORT_MODE_MERGED, EXPORT_MODE_INDIVIDUAL],
+            values=[EXPORT_MODE_INDIVIDUAL, EXPORT_MODE_MERGED],
             font=(theme.FONT_UI, 12, "bold"),
             fg_color=theme.BG_SUBTLE,
             selected_color=theme.BG_SURFACE,
@@ -733,7 +741,7 @@ class ChordWordTab(ctk.CTkFrame):
             height=28,
             command=self._on_export_mode_changed,
         )
-        self.seg_export_mode.set(EXPORT_MODE_MERGED)
+        self.seg_export_mode.set(EXPORT_MODE_INDIVIDUAL)
         self.seg_export_mode.pack(side="left")
 
         save_target_box = ctk.CTkFrame(mode_row, fg_color="transparent")
@@ -784,6 +792,7 @@ class ChordWordTab(ctk.CTkFrame):
             corner_radius=6,
         )
         self.entry_word_name.insert(0, "Loi_bai_hat_sach")
+        self.entry_word_name.bind("<KeyRelease>", lambda _e: self._on_word_name_typed())
         self.entry_word_name.grid(row=1, column=1, sticky="ew", padx=(0, 10), pady=(4, 6))
 
         folder_box = ctk.CTkFrame(bottom, fg_color="transparent")
@@ -882,12 +891,26 @@ class ChordWordTab(ctk.CTkFrame):
         if self._loading_song or not self.songs:
             return
         draft = self.songs[self.active_index]
+        old_suggested = self._suggested_song_filename(draft, self.active_index)
         draft.title = self.entry_title.get()
         draft.raw_text = self.txt_input.get("1.0", "end-1c")
         draft.columns = 2 if self.seg_columns.get() == "2 cột" else 1
         draft.lyric_font_size = self._parse_font_size(
             self.opt_font_size.get(), fallback=draft.lyric_font_size
         )
+        if (
+            not self._updating_word_name
+            and hasattr(self, "seg_export_mode")
+            and hasattr(self, "entry_word_name")
+            and self.seg_export_mode.get() == EXPORT_MODE_INDIVIDUAL
+            and self._last_export_mode == EXPORT_MODE_INDIVIDUAL
+        ):
+            cleaned = self.entry_word_name.get().strip()
+            new_suggested = self._suggested_song_filename(draft, self.active_index)
+            if not cleaned or cleaned == old_suggested or cleaned == new_suggested:
+                draft.custom_filename = ""
+            else:
+                draft.custom_filename = cleaned
 
     def _load_song_into_fields(self, index: int) -> None:
         if self._preview_after_id is not None:
@@ -916,6 +939,7 @@ class ChordWordTab(ctk.CTkFrame):
             self._loading_song = False
 
         self._refresh_song_pills()
+        self._sync_word_name_entry()
         self._update_preview()
 
     def _refresh_song_pills(self) -> None:
@@ -1039,6 +1063,8 @@ class ChordWordTab(ctk.CTkFrame):
     def _on_title_typed(self) -> None:
         self._save_current_song_fields()
         self._refresh_song_pills()
+        if hasattr(self, "seg_export_mode") and self.seg_export_mode.get() == EXPORT_MODE_INDIVIDUAL:
+            self._sync_word_name_entry()
         self._schedule_preview_update()
 
     def _on_lyric_typed(self) -> None:
@@ -1048,11 +1074,13 @@ class ChordWordTab(ctk.CTkFrame):
     def _on_field_changed(self) -> None:
         self._save_current_song_fields()
         self._refresh_song_pills()
+        self._sync_word_name_entry()
         self._update_preview()
 
     def _on_columns_changed(self, _value: str) -> None:
         self._save_current_song_fields()
         self._refresh_song_pills()
+        self._sync_word_name_entry()
         self._update_preview()
 
     def _on_font_size_typed(self) -> None:
@@ -1327,7 +1355,7 @@ class ChordWordTab(ctk.CTkFrame):
 
     @staticmethod
     def _resolve_word_default_dir(default_output_dir: Path | None) -> Path:
-        if default_output_dir is not None and default_output_dir.is_dir():
+        if default_output_dir is not None:
             return default_output_dir
         docs = Path.home() / "Documents"
         return docs if docs.exists() else Path.cwd()
@@ -1336,26 +1364,69 @@ class ChordWordTab(ctk.CTkFrame):
         self.output_dir = self._resolve_word_default_dir(folder)
         self._update_folder_label()
 
+    def set_default_song_output_dir(self, folder: Path | None) -> None:
+        self.song_output_dir = folder
+        self._update_folder_label()
+
+    def _active_local_output_dir(self) -> Path:
+        if hasattr(self, "seg_export_mode") and self.seg_export_mode.get() == EXPORT_MODE_INDIVIDUAL:
+            return self.song_output_dir or self.output_dir
+        return self.output_dir
+
     def set_online_config(self, url: str, pin: str) -> None:
         """Update Google Apps Script Web App URL and PIN for Online Drive operations."""
         self._online_url = str(url or "").strip()
         self._online_pin = str(pin or "").strip()
 
-    def _on_export_mode_changed(self, value: str) -> None:
-        is_individual = value == EXPORT_MODE_INDIVIDUAL
-        if is_individual:
-            if self.entry_word_name.cget("state") != "disabled":
-                current_text = self.entry_word_name.get()
-                if current_text != "(Tự đặt theo tiêu đề từng bài)":
-                    self._saved_merged_word_name = current_text
+    def _suggested_song_filename(self, draft: SongDraft, index: int) -> str:
+        return format_song_filename(draft.title, fallback=f"Bai_{index + 1}")
+
+    def _sync_word_name_entry(self) -> None:
+        if not hasattr(self, "entry_word_name") or not hasattr(self, "seg_export_mode"):
+            return
+        self._updating_word_name = True
+        try:
             self.entry_word_name.configure(state="normal")
             self.entry_word_name.delete(0, "end")
-            self.entry_word_name.insert(0, "(Tự đặt theo tiêu đề từng bài)")
-            self.entry_word_name.configure(state="disabled")
+            if self.seg_export_mode.get() == EXPORT_MODE_INDIVIDUAL and self.songs:
+                draft = self.songs[self.active_index]
+                display_name = draft.custom_filename.strip() or self._suggested_song_filename(
+                    draft, self.active_index
+                )
+                self.entry_word_name.insert(0, display_name)
+            else:
+                self.entry_word_name.insert(0, self._saved_merged_word_name)
+        finally:
+            self._updating_word_name = False
+
+    def _on_word_name_typed(self) -> None:
+        if self._updating_word_name or self._loading_song:
+            return
+        if not hasattr(self, "seg_export_mode"):
+            return
+        current_text = self.entry_word_name.get()
+        if self.seg_export_mode.get() == EXPORT_MODE_INDIVIDUAL and self.songs:
+            draft = self.songs[self.active_index]
+            cleaned = current_text.strip()
+            suggested = self._suggested_song_filename(draft, self.active_index)
+            draft.custom_filename = "" if (not cleaned or cleaned == suggested) else cleaned
         else:
-            self.entry_word_name.configure(state="normal")
-            self.entry_word_name.delete(0, "end")
-            self.entry_word_name.insert(0, self._saved_merged_word_name)
+            self._saved_merged_word_name = current_text
+
+    def _on_export_mode_changed(self, value: str) -> None:
+        prev_mode = self._last_export_mode
+        if prev_mode != value and hasattr(self, "entry_word_name"):
+            current_text = self.entry_word_name.get()
+            if prev_mode == EXPORT_MODE_MERGED:
+                self._saved_merged_word_name = current_text
+            elif prev_mode == EXPORT_MODE_INDIVIDUAL and self.songs:
+                draft = self.songs[self.active_index]
+                cleaned = current_text.strip()
+                suggested = self._suggested_song_filename(draft, self.active_index)
+                draft.custom_filename = "" if (not cleaned or cleaned == suggested) else cleaned
+        self._last_export_mode = value
+        self._sync_word_name_entry()
+        self._update_folder_label()
 
     def _on_save_target_changed(self, value: str) -> None:
         is_online_only = value == SAVE_TARGET_ONLINE
@@ -1422,7 +1493,8 @@ class ChordWordTab(ctk.CTkFrame):
             )
 
     def _open_online_library_dialog(self) -> None:
-        if not self._online_url:
+        client = build_drive_client(self._online_url, self._online_pin)
+        if client is None:
             self._set_word_status("Chưa cấu hình Link Kho Online trong Cài đặt.", "warning")
             messagebox.showwarning(
                 "Chưa cấu hình Kho Online",
@@ -1434,7 +1506,6 @@ class ChordWordTab(ctk.CTkFrame):
             self._online_dialog.lift()
             self._online_dialog.focus_force()
             return
-        client = DriveLibraryClient(self._online_url, pin=self._online_pin)
         self._online_dialog = OnlineLibraryDialog(
             self,
             kind="word",
@@ -1457,11 +1528,27 @@ class ChordWordTab(ctk.CTkFrame):
             )
 
     def _choose_output_dir(self) -> None:
+        is_individual = (
+            hasattr(self, "seg_export_mode")
+            and self.seg_export_mode.get() == EXPORT_MODE_INDIVIDUAL
+        )
+        title = "Chọn thư mục lưu file Word bài lẻ" if is_individual else "Chọn thư mục lưu file Word"
+        active_dir = self._active_local_output_dir()
+        initial_dir = (
+            active_dir
+            if active_dir.is_dir()
+            else (active_dir.parent if active_dir.parent.is_dir() else Path.home())
+        )
         chosen = filedialog.askdirectory(
-            parent=self, title="Chọn thư mục lưu file Word", initialdir=str(self.output_dir)
+            parent=self,
+            title=title,
+            initialdir=str(initial_dir),
         )
         if chosen:
-            self.output_dir = Path(chosen)
+            if is_individual:
+                self.song_output_dir = Path(chosen)
+            else:
+                self.output_dir = Path(chosen)
             self._update_folder_label()
 
     def _set_word_status(self, text: str, kind: str = "neutral") -> None:
@@ -1469,7 +1556,7 @@ class ChordWordTab(ctk.CTkFrame):
         self.lbl_word_status.configure(text=text, text_color=theme.status_color(kind))
 
     def _update_folder_label(self) -> None:
-        text = str(self.output_dir)
+        text = str(self._active_local_output_dir())
         if len(text) > 34:
             text = "..." + text[-31:]
         self.lbl_word_folder.configure(text=f"Lưu tại: {text}")
@@ -1484,11 +1571,27 @@ class ChordWordTab(ctk.CTkFrame):
             return
 
         export_mode = self.seg_export_mode.get()
+        if export_mode == EXPORT_MODE_MERGED and len(non_empty) == 1:
+            choice = messagebox.askyesnocancel(
+                "Chỉ có 1 bài hát",
+                "Hiện chỉ có 1 bài hát. Bạn muốn chuyển sang lưu vào thư mục Songs (bài lẻ) "
+                "thay vì List (ghép nhiều bài) không?\n\n"
+                "• Yes: Lưu vào Songs (bài lẻ)\n"
+                "• No: Vẫn lưu vào List\n"
+                "• Cancel: Hủy",
+                parent=self,
+            )
+            if choice is None:
+                return
+            if choice is True:
+                export_mode = EXPORT_MODE_INDIVIDUAL
+
         save_target = self.seg_save_target.get()
         save_local = save_target in (SAVE_TARGET_LOCAL, SAVE_TARGET_BOTH)
         save_online = save_target in (SAVE_TARGET_ONLINE, SAVE_TARGET_BOTH)
 
-        if save_online and not self._online_url:
+        drive_client = build_drive_client(self._online_url, self._online_pin) if save_online else None
+        if save_online and drive_client is None:
             self._set_word_status("Chưa cấu hình Link Kho Online trong Cài đặt.", "danger")
             messagebox.showerror(
                 "Chưa cấu hình Kho Online",
@@ -1533,6 +1636,7 @@ class ChordWordTab(ctk.CTkFrame):
                 smart_chord_only=False,
                 strip_structure_brackets=True,
                 column_split_line=s.column_split_line,
+                custom_filename=s.custom_filename,
             )
             for s in non_empty
         ]
@@ -1541,7 +1645,18 @@ class ChordWordTab(ctk.CTkFrame):
         async_upload_started = False
         try:
             if save_local:
-                target_dir = self.output_dir
+                target_dir = (
+                    (self.song_output_dir or self.output_dir)
+                    if export_mode == EXPORT_MODE_INDIVIDUAL
+                    else self.output_dir
+                )
+                try:
+                    target_dir.mkdir(parents=True, exist_ok=True)
+                except OSError as exc:
+                    friendly = theme.format_file_save_error(exc, target_dir, "Microsoft Word")
+                    self._set_word_status(f"Lỗi: {friendly.splitlines()[0]}", "danger")
+                    messagebox.showerror("Không thể tạo thư mục lưu", friendly, parent=self)
+                    return
             else:
                 temp_dir_obj = tempfile.TemporaryDirectory(prefix="tool_slide_word_online_")
                 target_dir = Path(temp_dir_obj.name)
@@ -1578,8 +1693,7 @@ class ChordWordTab(ctk.CTkFrame):
                 self.btn_open_word.configure(state="normal")
                 self.btn_open_word_dir.configure(state="normal")
 
-            if save_online:
-                client = DriveLibraryClient(self._online_url, pin=self._online_pin)
+            if save_online and drive_client is not None:
                 upload_items = [(p, p.name) for p in exported_paths]
                 marshaled_prompt = make_threadsafe_overwrite_prompt(
                     self,
@@ -1602,7 +1716,7 @@ class ChordWordTab(ctk.CTkFrame):
                     try:
                         uploaded, skipped, errors = upload_files_with_confirmation(
                             self,
-                            client,
+                            drive_client,
                             "word",
                             upload_items,
                             prompt_fn=marshaled_prompt,
@@ -1629,7 +1743,7 @@ class ChordWordTab(ctk.CTkFrame):
 
             if export_mode == EXPORT_MODE_INDIVIDUAL:
                 self._set_word_status(
-                    f"Đã xuất {len(exported_paths)} file Word riêng tại: {self.output_dir.name}",
+                    f"Đã xuất {len(exported_paths)} file Word riêng tại: {target_dir.name}",
                     "success",
                 )
             else:
@@ -1654,45 +1768,20 @@ class ChordWordTab(ctk.CTkFrame):
         if not self.winfo_exists():
             return
         self.btn_export_word.configure(state="normal")
+        status_text, status_kind = format_online_upload_status(
+            uploaded,
+            skipped,
+            errors,
+            total=total_exported,
+            local_saved_label=f"{total_exported} file" if save_local else "",
+            item_label="bài Word",
+        )
+        self._set_word_status(status_text, status_kind)
         if errors:
-            self._set_word_status(
-                f"Lỗi tải lên Kho Online ({len(errors)} lỗi).", "danger"
-            )
             messagebox.showerror(
                 "Lỗi tải lên Kho Online",
                 "\n".join(errors),
                 parent=self,
-            )
-            return
-
-        if uploaded == 0 and skipped > 0:
-            msg = (
-                f"Đã lưu Local ({total_exported} file); đã bỏ qua tải lên Kho Online (không ghi đè)."
-                if save_local
-                else "Đã bỏ qua tải lên Kho Online (không ghi đè)."
-            )
-            self._set_word_status(msg, "neutral")
-            return
-
-        if uploaded == 0:
-            msg = (
-                f"Đã lưu Local ({total_exported} file); đã hủy tải lên Kho Online."
-                if save_local
-                else "Đã hủy tải lên Kho Online."
-            )
-            self._set_word_status(msg, "neutral")
-            return
-
-        skip_note = f" (bỏ qua {skipped})" if skipped else ""
-        if save_local:
-            self._set_word_status(
-                f"Đã lưu Local ({total_exported} file) & tải lên Online ({uploaded} file){skip_note}.",
-                "success",
-            )
-        else:
-            self._set_word_status(
-                f"Đã tải lên Kho Online {uploaded} file Word{skip_note}.",
-                "success",
             )
 
     def apply_theme_colors(self) -> None:

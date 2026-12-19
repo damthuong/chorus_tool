@@ -30,6 +30,81 @@ _LABEL_TO_BUCKET = {
 }
 
 
+def build_drive_client(
+    url: str,
+    pin: str = "",
+    cache_root: Path | None = None,
+) -> DriveLibraryClient | None:
+    """Construct a DriveLibraryClient when ``url`` is configured, else return None."""
+    cleaned_url = str(url or "").strip()
+    if not cleaned_url:
+        return None
+    return DriveLibraryClient(
+        cleaned_url,
+        pin=str(pin or "").strip(),
+        cache_root=cache_root,
+    )
+
+
+def format_online_upload_status(
+    uploaded: int,
+    skipped: int,
+    errors: list[str],
+    *,
+    total: int | None = None,
+    local_saved_label: str = "",
+    item_label: str = "file",
+) -> tuple[str, str]:
+    """Format a unified Vietnamese status message and semantic kind ('danger'|'neutral'|'success')."""
+    effective_total = (
+        int(total)
+        if (total is not None and int(total) > 0)
+        else (max(0, uploaded) + max(0, skipped) + len(errors))
+    )
+    progress_str = (
+        f"{uploaded}/{effective_total} {item_label}"
+        if effective_total > 0
+        else f"{uploaded} {item_label}"
+    )
+
+    if errors:
+        if uploaded > 0:
+            return (
+                f"Đã tải lên {progress_str} · Lỗi tải lên Kho Online ({len(errors)} lỗi).",
+                "danger",
+            )
+        if effective_total > 0:
+            return (
+                f"Lỗi tải lên Kho Online ({progress_str}, {len(errors)} lỗi).",
+                "danger",
+            )
+        return f"Lỗi tải lên Kho Online ({len(errors)} lỗi).", "danger"
+
+    if uploaded == 0 and skipped > 0:
+        if local_saved_label:
+            return (
+                f"Đã lưu Local ({local_saved_label}); đã bỏ qua tải lên Kho Online (không ghi đè).",
+                "neutral",
+            )
+        return "Đã bỏ qua tải lên Kho Online (không ghi đè).", "neutral"
+
+    if uploaded == 0:
+        if local_saved_label:
+            return (
+                f"Đã lưu Local ({local_saved_label}); đã hủy tải lên Kho Online.",
+                "neutral",
+            )
+        return "Đã hủy tải lên Kho Online.", "neutral"
+
+    skip_note = f" (bỏ qua {skipped})" if skipped else ""
+    if local_saved_label:
+        return (
+            f"Đã lưu Local ({local_saved_label}) & tải lên Online ({progress_str}){skip_note}.",
+            "success",
+        )
+    return f"Đã tải lên Kho Online {progress_str}{skip_note}.", "success"
+
+
 def _format_file_size(size_bytes: int) -> str:
     """Format byte counts into concise human-readable labels (B, KB, MB)."""
     size = max(0, int(size_bytes or 0))
@@ -512,7 +587,7 @@ class OnlineLibraryDialog(ctk.CTkToplevel):
             command=self._on_bucket_changed,
         )
         self.seg_bucket.set(_BUCKET_TO_LABEL[self._bucket])
-        self.seg_bucket.grid(row=0, column=0, padx=(12, 8), pady=10)
+        self.seg_bucket.grid(row=0, column=0, padx=(12, 8), pady=(10, 6))
 
         self.entry_search = ctk.CTkEntry(
             self._top_bar,
@@ -525,7 +600,7 @@ class OnlineLibraryDialog(ctk.CTkToplevel):
             placeholder_text_color=theme.TEXT_MUTED,
             corner_radius=6,
         )
-        self.entry_search.grid(row=0, column=1, sticky="ew", padx=(0, 8), pady=10)
+        self.entry_search.grid(row=0, column=1, sticky="ew", padx=(0, 8), pady=(10, 6))
         # Bind on both inner tk.Entry (via CTkEntry.bind) and outer frame (for event_generate)
         self.entry_search.bind("<KeyRelease>", self._on_search_key_release)
         tk.Frame.bind(self.entry_search, "<KeyRelease>", self._on_search_key_release, add="+")
@@ -544,16 +619,18 @@ class OnlineLibraryDialog(ctk.CTkToplevel):
             corner_radius=6,
             command=self._load_entries,
         )
-        self.btn_refresh.grid(row=0, column=2, padx=(0, 10), pady=10)
+        self.btn_refresh.grid(row=0, column=2, padx=(0, 12), pady=(10, 6))
 
         self.lbl_status = ctk.CTkLabel(
             self._top_bar,
             text="Đang tải danh sách...",
             font=(theme.FONT_UI, 12),
             text_color=theme.TEXT_SECONDARY,
-            anchor="e",
+            anchor="w",
+            justify="left",
+            wraplength=820,
         )
-        self.lbl_status.grid(row=0, column=3, sticky="e", padx=(0, 12), pady=10)
+        self.lbl_status.grid(row=1, column=0, columnspan=3, sticky="ew", padx=12, pady=(0, 8))
 
     def _build_body(self) -> None:
         self._body = ctk.CTkFrame(self, fg_color="transparent")
