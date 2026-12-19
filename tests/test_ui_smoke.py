@@ -966,3 +966,93 @@ def test_lazy_theme_defers_hidden_tabs_and_rethemes_on_tab_switch():
         assert len(set(heights)) == 1, f"Top bar heights diverged across tabs: {heights}"
     finally:
         app.destroy()
+
+
+def test_switching_theme_preserves_custom_tab_dirs_and_does_not_rescan_templates(
+    tmp_path: Path, monkeypatch
+):
+    from core.user_settings import UserSettings
+    import ui.chord_tab as chord_tab_module
+    import ui.ppt_tab as ppt_tab_module
+    import ui.slide_tab as slide_tab_module
+
+    worship_dir = tmp_path / "Worship"
+    custom_word_songs = tmp_path / "CustomWordSongs"
+    custom_slide_out = tmp_path / "CustomSlideOut"
+    custom_ppt_out = tmp_path / "CustomPptOut"
+    for d in (worship_dir, custom_word_songs, custom_slide_out, custom_ppt_out):
+        d.mkdir(parents=True, exist_ok=True)
+
+    app = ToolSlideApp(initial_settings=UserSettings(worship_root_dir=str(worship_dir)))
+    app.withdraw()
+    try:
+        app.update_idletasks()
+        assert app.slide_tab is not None
+        assert app.ppt_tab is not None
+
+        # User picks custom folders via "Đổi thư mục" on all 3 tabs
+        monkeypatch.setattr(chord_tab_module.filedialog, "askdirectory", lambda **_kw: str(custom_word_songs))
+        app.chord_tab._choose_output_dir()
+
+        monkeypatch.setattr(slide_tab_module.filedialog, "askdirectory", lambda **_kw: str(custom_slide_out))
+        app.slide_tab._choose_output_dir()
+
+        monkeypatch.setattr(ppt_tab_module.filedialog, "askdirectory", lambda **_kw: str(custom_ppt_out))
+        app.ppt_tab._choose_output_dir()
+
+        assert app.chord_tab.song_output_dir == custom_word_songs
+        assert app.slide_tab.output_dir == custom_slide_out
+        assert app.ppt_tab.output_dir == custom_ppt_out
+
+        # Track set_template_dir calls on Tab 2
+        template_set_calls: list[Path | None] = []
+        orig_set_tpl = app.slide_tab.set_template_dir
+
+        def _spy_set_tpl(folder: Path | None) -> None:
+            template_set_calls.append(folder)
+            orig_set_tpl(folder)
+
+        monkeypatch.setattr(app.slide_tab, "set_template_dir", _spy_set_tpl)
+
+        # Switching themes must NOT reset custom dirs or trigger template rescan
+        app._on_theme_selected("Stage Dark")
+        app.update_idletasks()
+        app._on_theme_selected("Midnight Studio")
+        app.update_idletasks()
+
+        assert app.chord_tab.song_output_dir == custom_word_songs
+        assert app.slide_tab.output_dir == custom_slide_out
+        assert app.ppt_tab.output_dir == custom_ppt_out
+        assert template_set_calls == []
+    finally:
+        app.destroy()
+
+
+def test_update_check_exception_resets_flag_and_badge_via_ui_queue(tmp_path: Path, monkeypatch):
+    import time
+    from core.user_settings import UserSettings
+    import ui.app as app_module
+
+    def _boom():
+        raise RuntimeError("simulated network failure")
+
+    monkeypatch.setattr(app_module, "check_for_updates", _boom)
+
+    app = ToolSlideApp(initial_settings=UserSettings(worship_root_dir=str(tmp_path / "Worship")))
+    app.withdraw()
+    try:
+        app.update_idletasks()
+        app._start_update_check(silent=True)
+        assert app._checking_update is True
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and app._checking_update:
+            app.update()
+            time.sleep(0.01)
+
+        assert app._checking_update is False
+        assert app._latest_update_result is not None
+        assert app._latest_update_result.status == "error"
+        assert "Đang kiểm tra" not in app.btn_version_badge.cget("text")
+    finally:
+        app.destroy()

@@ -345,6 +345,7 @@ class PowerPointMergeTab(ctk.CTkFrame):
         self.selected_index: int | None = None
         self.output_dir: Path | None = default_output_dir
         self.song_output_dir: Path | None = default_song_output_dir
+        self._user_chose_output_dir: bool = False
         self.last_output_path: Path | None = None
         self._is_busy = False
         self._first_preview_gen = 0
@@ -922,6 +923,7 @@ class PowerPointMergeTab(ctk.CTkFrame):
 
     def _on_save_target_changed(self, _value: str) -> None:
         self._update_controls_state()
+        self._update_folder_label()
 
     def _open_online_library_dialog(self) -> None:
         client = self._get_drive_client()
@@ -1326,15 +1328,9 @@ class PowerPointMergeTab(ctk.CTkFrame):
             return
 
     def set_default_output_dir(self, folder: Path | None) -> None:
-        if folder is not None:
-            self.output_dir = folder
-            self._update_folder_label(folder)
-        else:
-            self.output_dir = None
-            if self.file_paths:
-                self._update_folder_label(self._resolve_default_save_dir(self.file_paths[0]))
-            else:
-                self.lbl_folder.configure(text="Lưu tại: (theo file đầu tiên)")
+        self._user_chose_output_dir = False
+        self.output_dir = folder
+        self._update_folder_label(folder)
 
     def _choose_output_dir(self) -> None:
         candidate = (
@@ -1351,10 +1347,22 @@ class PowerPointMergeTab(ctk.CTkFrame):
         )
         if chosen:
             self.output_dir = Path(chosen)
+            self._user_chose_output_dir = True
             self._update_folder_label(self.output_dir)
 
-    def _update_folder_label(self, folder: Path) -> None:
-        text = str(folder)
+    def _update_folder_label(self, folder: Path | None = None) -> None:
+        if hasattr(self, "seg_save_target") and self.seg_save_target.get() == SAVE_TARGET_ONLINE:
+            self.lbl_folder.configure(text="Lưu tại: Kho Online (List)")
+            return
+        target = (
+            folder
+            or self.output_dir
+            or (self._resolve_default_save_dir(self.file_paths[0]) if self.file_paths else None)
+        )
+        if target is None:
+            self.lbl_folder.configure(text="Lưu tại: (theo file đầu tiên)")
+            return
+        text = str(target)
         if len(text) > 34:
             text = "..." + text[-31:]
         self.lbl_folder.configure(text=f"Lưu tại: {text}")
@@ -1885,6 +1893,8 @@ class PowerPointMergeTab(ctk.CTkFrame):
         self.song_output_dir = folder
 
     def _start_merge(self) -> None:
+        if self._is_busy:
+            return
         if not self.file_paths:
             messagebox.showwarning("Thiếu file", "Vui lòng chọn ít nhất 1 file PowerPoint.", parent=self)
             return
@@ -1932,8 +1942,13 @@ class PowerPointMergeTab(ctk.CTkFrame):
 
         temp_dir_obj: tempfile.TemporaryDirectory[str] | None = None
         if save_local:
-            if target_bucket == "songs" and self.song_output_dir is not None:
-                target_dir = self.song_output_dir
+            if target_bucket == "songs":
+                if self._user_chose_output_dir and self.output_dir is not None:
+                    target_dir = self.output_dir
+                elif self.song_output_dir is not None:
+                    target_dir = self.song_output_dir
+                else:
+                    target_dir = self.output_dir or self._resolve_default_save_dir(self.file_paths[0])
             else:
                 target_dir = self.output_dir or self._resolve_default_save_dir(self.file_paths[0])
             try:
@@ -2016,14 +2031,17 @@ class PowerPointMergeTab(ctk.CTkFrame):
                     self._safe_after(
                         lambda: self._on_progress_ui(1.0, "Đang tải lên Kho Online...")
                     )
-                    upload_result = upload_files_with_confirmation(
-                        self,
-                        drive_client,
-                        "ppt",
-                        [(result, result.name)],
-                        prompt_fn=marshaled_prompt,
-                        bucket=target_bucket,
-                    )
+                    try:
+                        upload_result = upload_files_with_confirmation(
+                            self,
+                            drive_client,
+                            "ppt",
+                            [(result, result.name)],
+                            prompt_fn=marshaled_prompt,
+                            bucket=target_bucket,
+                        )
+                    except Exception as upload_exc:
+                        upload_result = (0, 0, [f"Lỗi tải lên Kho Online: {upload_exc}"])
                 self._safe_after(
                     lambda: self._on_merge_success(
                         result,

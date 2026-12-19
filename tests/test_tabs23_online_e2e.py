@@ -523,3 +523,194 @@ def test_tab3_online_preview_all_slides_releases_and_restores_dialog_grab(tmp_pa
             dlg.destroy()
         finally:
             app.destroy()
+
+
+def test_tab2_online_upload_cancel_midway_shows_exact_total(tmp_path: Path):
+    with FakeAppsScriptServer(pin="123456") as server:
+        seed_bytes = _make_real_pptx(tmp_path / "seed.pptx", "Seed", ["Seed"]).read_bytes()
+        server.add_file("ppt", "Bài Một.pptx", seed_bytes, bucket="songs")
+        server.add_file("ppt", "Bài Hai.pptx", seed_bytes, bucket="songs")
+
+        app = ToolSlideApp(
+            initial_settings=UserSettings(
+                worship_root_dir=str(tmp_path / "Worship"),
+                online_library_url=server.url,
+                online_library_pin="123456",
+            )
+        )
+        app.withdraw()
+        try:
+            app._switch_tab(TAB_SLIDE)
+            app.update_idletasks()
+            tab = app.slide_tab
+            assert tab is not None
+
+            tab.import_songs([("Bài Một", "Lời 1"), ("Bài Hai", "Lời 2")])
+            tab.seg_save_target.set("Online")
+            tab._on_save_target_changed("Online")
+
+            choices = iter(["overwrite", "cancel"])
+            tab._prompt_online_overwrite = lambda _name, _rem: next(choices)
+
+            tab.btn_create_ppt.invoke()
+            _pump(app, lambda: not tab._is_busy and "1/2" in tab.lbl_status.cget("text"), timeout=25.0)
+            assert "1/2" in tab.lbl_status.cget("text")
+        finally:
+            app.destroy()
+
+
+def test_tab2_upload_exception_preserves_local_export_and_reports_upload_error(
+    tmp_path: Path, monkeypatch
+):
+    worship_dir = tmp_path / "Worship"
+    errors_shown: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        slide_tab_module.messagebox,
+        "showerror",
+        lambda title, msg, **_kw: errors_shown.append((title, msg)),
+    )
+    monkeypatch.setattr(
+        slide_tab_module,
+        "upload_files_with_confirmation",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("drive boom")),
+    )
+
+    app = ToolSlideApp(
+        initial_settings=UserSettings(
+            worship_root_dir=str(worship_dir),
+            online_library_url="http://127.0.0.1:9/fake",
+            online_library_pin="123456",
+        )
+    )
+    app.withdraw()
+    try:
+        app._switch_tab(TAB_SLIDE)
+        app.update_idletasks()
+        tab = app.slide_tab
+        assert tab is not None
+
+        tab.import_songs([("Bài Lỗi Upload", "Dòng 1")])
+        tab.seg_save_target.set("Cả hai")
+        tab._on_save_target_changed("Cả hai")
+        tab.btn_create_ppt.invoke()
+
+        _pump(app, lambda: not tab._is_busy and len(errors_shown) == 1, timeout=25.0)
+        assert (worship_dir / "Powerpoint" / "Songs" / "Bài Lỗi Upload.pptx").is_file()
+        assert tab.last_output_path == worship_dir / "Powerpoint" / "Songs" / "Bài Lỗi Upload.pptx"
+        assert errors_shown[0][0] == "Lỗi tải lên Kho Online"
+        assert "drive boom" in errors_shown[0][1]
+    finally:
+        app.destroy()
+
+
+def test_tab3_busy_guard_custom_dir_on_single_song_yes_and_upload_error_isolation(
+    tmp_path: Path, monkeypatch
+):
+    worship_dir = tmp_path / "Worship"
+    custom_dir = tmp_path / "CustomMergeOut"
+    custom_dir.mkdir()
+    src_ppt = _make_real_pptx(tmp_path / "single.pptx", "Bài Lẻ", ["Dòng 1"])
+
+    app = ToolSlideApp(
+        initial_settings=UserSettings(
+            worship_root_dir=str(worship_dir),
+            online_library_url="http://127.0.0.1:9/fake",
+            online_library_pin="123456",
+        )
+    )
+    app.withdraw()
+    try:
+        app._switch_tab(TAB_MERGE)
+        app.update_idletasks()
+        tab = app.ppt_tab
+        assert tab is not None
+
+        # 1. _is_busy guard blocks double-click immediately
+        warnings: list[str] = []
+        monkeypatch.setattr(
+            ppt_tab_module.messagebox,
+            "showwarning",
+            lambda title, _msg, **_kw: warnings.append(title),
+        )
+        tab._is_busy = True
+        tab._start_merge()
+        assert warnings == []
+        tab._is_busy = False
+
+        # 2. User chooses custom output dir, then answers Yes on 1-file Songs prompt -> respects custom_dir
+        tab.file_paths = [src_ppt]
+        tab._refresh_list()
+        monkeypatch.setattr(ppt_tab_module.filedialog, "askdirectory", lambda **_kw: str(custom_dir))
+        tab._choose_output_dir()
+        assert tab._user_chose_output_dir is True
+        assert tab.output_dir == custom_dir
+
+        tab.entry_output_name.delete(0, "end")
+        tab.entry_output_name.insert(0, "Bai_Le_Custom")
+        tab.seg_save_target.set("Local")
+        tab._on_save_target_changed("Local")
+
+        monkeypatch.setattr(ppt_tab_module.messagebox, "askyesnocancel", lambda *_a, **_kw: True)
+        tab._start_merge()
+        _pump(
+            app,
+            lambda: not tab._is_busy and (custom_dir / "Bai_Le_Custom.pptx").is_file(),
+            timeout=25.0,
+        )
+        assert (custom_dir / "Bai_Le_Custom.pptx").is_file()
+        assert not (worship_dir / "Powerpoint" / "Songs" / "Bai_Le_Custom.pptx").exists()
+
+        # 3. Upload exception is isolated from merge success
+        errors_shown: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            ppt_tab_module.messagebox,
+            "showerror",
+            lambda title, msg, **_kw: errors_shown.append((title, msg)),
+        )
+        monkeypatch.setattr(
+            ppt_tab_module,
+            "upload_files_with_confirmation",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("merge upload boom")),
+        )
+        tab.entry_output_name.delete(0, "end")
+        tab.entry_output_name.insert(0, "Bai_Le_Upload_Err")
+        tab.seg_save_target.set("Cả hai")
+        tab._on_save_target_changed("Cả hai")
+        tab._start_merge()
+
+        _pump(app, lambda: not tab._is_busy and len(errors_shown) == 1, timeout=25.0)
+        assert (custom_dir / "Bai_Le_Upload_Err.pptx").is_file()
+        assert tab.last_output_path == custom_dir / "Bai_Le_Upload_Err.pptx"
+        assert errors_shown[0][0] == "Lỗi tải lên Kho Online"
+        assert "merge upload boom" in errors_shown[0][1]
+    finally:
+        app.destroy()
+
+
+def test_tabs23_online_only_folder_labels(tmp_path: Path):
+    app = ToolSlideApp(initial_settings=UserSettings(worship_root_dir=str(tmp_path / "Worship")))
+    app.withdraw()
+    try:
+        app._switch_tab(TAB_SLIDE)
+        app.update_idletasks()
+        assert app.slide_tab is not None
+        app.slide_tab.seg_save_target.set("Online")
+        app.slide_tab._on_save_target_changed("Online")
+        assert app.slide_tab.lbl_folder.cget("text") == "Lưu tại: Kho Online (Songs)"
+
+        app.slide_tab.seg_save_target.set("Local")
+        app.slide_tab._on_save_target_changed("Local")
+        assert "Kho Online" not in app.slide_tab.lbl_folder.cget("text")
+
+        app._switch_tab(TAB_MERGE)
+        app.update_idletasks()
+        assert app.ppt_tab is not None
+        app.ppt_tab.seg_save_target.set("Online")
+        app.ppt_tab._on_save_target_changed("Online")
+        assert app.ppt_tab.lbl_folder.cget("text") == "Lưu tại: Kho Online (List)"
+
+        app.ppt_tab.seg_save_target.set("Local")
+        app.ppt_tab._on_save_target_changed("Local")
+        assert "Kho Online" not in app.ppt_tab.lbl_folder.cget("text")
+    finally:
+        app.destroy()

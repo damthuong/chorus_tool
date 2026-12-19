@@ -397,7 +397,7 @@ class SettingsDialog(ctk.CTkToplevel):
         gen = self._ping_gen
         self.btn_test_online.configure(state="disabled", text="Đang kiểm tra...")
         self.lbl_online_status.configure(
-            text="Đang kết nối tới thư viện Online...",
+            text="Đang kết nối tới Kho Online...",
             text_color=theme.TEXT_SECONDARY,
         )
 
@@ -407,7 +407,7 @@ class SettingsDialog(ctk.CTkToplevel):
             except Exception as exc:
                 result = OnlinePingResult(
                     ok=False,
-                    message=f"Không thể kết nối tới thư viện Online ({exc}).",
+                    message=f"Không thể kết nối tới Kho Online ({exc}).",
                 )
             self._safe_after(lambda: self._on_ping_done(gen, result))
 
@@ -478,6 +478,9 @@ class ToolSlideApp(ctk.CTk):
         self._latest_update_result: UpdateCheckResult | None = None
         self._checking_update = False
         self._applying_update = False
+        self._closed = False
+        self._ui_queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
+        self._poll_after_id: str | None = None
         self._current_tab_name = TAB_WORD
         self._dirty_theme_tabs: set[str] = set()
         self._lazy_theme_tabs: bool = not is_pytest
@@ -499,6 +502,7 @@ class ToolSlideApp(ctk.CTk):
         self._build_content_area(defer_secondary_tabs=not is_pytest)
         self._switch_tab(self._current_tab_name)
         self._apply_windows_titlebar_mode(theme.APPEARANCE_MODE == "dark")
+        self._poll_after_id = self.after(25, self._drain_ui_queue)
 
         if not is_pytest:
             self.after(250, self._ensure_secondary_tabs_built)
@@ -819,26 +823,39 @@ class ToolSlideApp(ctk.CTk):
         )
 
     def _apply_user_settings(self, new_settings: UserSettings, *, persist: bool = True) -> None:
+        old_settings = self._user_settings
         theme_changed = new_settings.theme_id != theme.CURRENT_THEME_ID
-        self._user_settings = new_settings
         if persist:
             try:
                 save_user_settings(new_settings)
             except OSError as exc:
                 messagebox.showerror("Không thể lưu cài đặt", str(exc))
                 return
+        self._user_settings = new_settings
         if theme_changed:
             self._apply_theme_in_place(new_settings.theme_id)
-        dirs = self._resolve_tab_dirs(new_settings)
-        self.chord_tab.set_default_output_dir(dirs["word_list"])
-        self.chord_tab.set_default_song_output_dir(dirs["word_songs"])
+        old_dirs = self._resolve_tab_dirs(old_settings)
+        new_dirs = self._resolve_tab_dirs(new_settings)
+        if new_dirs["word_list"] != old_dirs["word_list"]:
+            self.chord_tab.set_default_output_dir(new_dirs["word_list"])
+        if new_dirs["word_songs"] != old_dirs["word_songs"]:
+            self.chord_tab.set_default_song_output_dir(new_dirs["word_songs"])
         if self.slide_tab is not None:
-            self.slide_tab.set_default_output_dir(dirs["song_slide"])
-            self.slide_tab.set_template_dir(dirs["slide_template"])
+            if new_dirs["song_slide"] != old_dirs["song_slide"]:
+                self.slide_tab.set_default_output_dir(new_dirs["song_slide"])
+            if new_dirs["slide_template"] != old_dirs["slide_template"]:
+                self.slide_tab.set_template_dir(new_dirs["slide_template"])
         if self.ppt_tab is not None:
-            self.ppt_tab.set_default_output_dir(dirs["ppt_list"])
-            self.ppt_tab.set_default_song_output_dir(dirs["song_slide"])
-        self._sync_online_config_to_tabs()
+            if new_dirs["ppt_list"] != old_dirs["ppt_list"]:
+                self.ppt_tab.set_default_output_dir(new_dirs["ppt_list"])
+            if new_dirs["song_slide"] != old_dirs["song_slide"]:
+                self.ppt_tab.set_default_song_output_dir(new_dirs["song_slide"])
+        online_changed = (
+            new_settings.online_library_url != old_settings.online_library_url
+            or new_settings.online_library_pin != old_settings.online_library_pin
+        )
+        if online_changed:
+            self._sync_online_config_to_tabs()
 
     def _effective_online_url(self) -> str:
         """Return user-configured Online Library URL, falling back to shared app_config.json URL."""
@@ -855,12 +872,41 @@ class ToolSlideApp(ctk.CTk):
             if tab is not None and hasattr(tab, "set_online_config"):
                 tab.set_online_config(url, pin)
 
-    def _safe_after(self, callback) -> None:
+    def _safe_after(self, callback: Callable[[], None]) -> None:
+        if self._closed:
+            return
+        self._ui_queue.put(callback)
+
+    def _drain_ui_queue(self) -> None:
+        self._poll_after_id = None
+        if self._closed:
+            return
         try:
-            if self.winfo_exists():
-                self.after(0, callback)
-        except Exception:
-            pass
+            if not self.winfo_exists():
+                self._closed = True
+                return
+        except tk.TclError:
+            self._closed = True
+            return
+
+        while not self._closed:
+            try:
+                callback = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                if self.winfo_exists():
+                    callback()
+            except tk.TclError:
+                self._closed = True
+                break
+
+        if not self._closed:
+            try:
+                if self.winfo_exists():
+                    self._poll_after_id = self.after(25, self._drain_ui_queue)
+            except tk.TclError:
+                self._closed = True
 
     def _on_version_badge_click(self) -> None:
         if self._checking_update or self._applying_update:
@@ -882,7 +928,16 @@ class ToolSlideApp(ctk.CTk):
         )
 
         def _worker() -> None:
-            result = check_for_updates()
+            try:
+                result = check_for_updates()
+            except Exception as exc:
+                result = UpdateCheckResult(
+                    current_version=self._app_config.app_version,
+                    latest_version=None,
+                    has_update=False,
+                    status="error",
+                    message=f"Không thể kiểm tra cập nhật: {exc}",
+                )
             self._safe_after(lambda: self._on_update_check_done(result, silent=silent))
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -950,7 +1005,14 @@ class ToolSlideApp(ctk.CTk):
         )
 
         def _worker() -> None:
-            apply_res = update_to_latest()
+            try:
+                apply_res = update_to_latest()
+            except Exception as exc:
+                apply_res = UpdateApplyResult(
+                    ok=False,
+                    method="error",
+                    message=f"Không thể cập nhật: {exc}",
+                )
             self._safe_after(lambda: self._on_update_applied(apply_res))
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -995,11 +1057,26 @@ class ToolSlideApp(ctk.CTk):
             )
             messagebox.showerror("Không thể cập nhật", apply_res.message, parent=self)
 
+    def _stop_ui_queue_poller(self) -> None:
+        self._closed = True
+        if self._poll_after_id is not None:
+            after_id = self._poll_after_id
+            self._poll_after_id = None
+            try:
+                self.after_cancel(after_id)
+            except Exception:
+                pass
+
     def _close_app(self) -> None:
+        self._stop_ui_queue_poller()
         self.withdraw()
         self.update_idletasks()
         shutdown_ppt_worker()
         self.destroy()
+
+    def destroy(self) -> None:
+        self._stop_ui_queue_poller()
+        super().destroy()
 
 
 def run_app() -> None:

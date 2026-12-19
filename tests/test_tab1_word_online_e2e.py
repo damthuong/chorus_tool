@@ -604,3 +604,147 @@ def test_tab1_clearing_custom_filename_reverts_to_auto_title_tracking(tmp_path: 
         assert tab.entry_word_name.get() == "Bởi Ân Điển"
     finally:
         app.destroy()
+
+
+def test_tab1_individual_local_export_prompts_and_cancels_on_duplicate_files(
+    tmp_path: Path, monkeypatch
+):
+    from docx import Document
+
+    worship_dir = tmp_path / "Worship"
+    songs_dir = worship_dir / "Word" / "Songs"
+    songs_dir.mkdir(parents=True)
+
+    existing_file = songs_dir / "Ngợi Khen Cha.docx"
+    old_doc = Document()
+    old_doc.add_paragraph("OLD_SENTINEL_CONTENT")
+    old_doc.save(str(existing_file))
+
+    app = ToolSlideApp(initial_settings=UserSettings(worship_root_dir=str(worship_dir)))
+    app.withdraw()
+    try:
+        app.update_idletasks()
+        tab = app.chord_tab
+        assert tab.seg_export_mode.get() == "Từng bài riêng"
+
+        tab.entry_title.delete(0, "end")
+        tab.entry_title.insert(0, "Ngợi Khen Cha")
+        tab.txt_input.delete("1.0", "end")
+        tab.txt_input.insert("1.0", "NEW_REPLACED_CONTENT")
+        tab._on_field_changed()
+
+        prompts: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            chord_tab_module.messagebox,
+            "askyesno",
+            lambda title, msg, **_kw: prompts.append((title, msg)) or False,
+        )
+
+        tab.seg_save_target.set("Local")
+        tab.btn_export_word.invoke()
+        app.update_idletasks()
+
+        assert len(prompts) == 1
+        assert "Ngợi Khen Cha.docx" in prompts[0][1]
+        # Choosing No must NOT overwrite existing file
+        still_old = "\n".join(p.text for p in Document(str(existing_file)).paragraphs)
+        assert "OLD_SENTINEL_CONTENT" in still_old
+
+        # Choosing Yes overwrites the file
+        monkeypatch.setattr(chord_tab_module.messagebox, "askyesno", lambda *_a, **_kw: True)
+        tab.btn_export_word.invoke()
+        app.update_idletasks()
+        updated = "\n".join(p.text for p in Document(str(existing_file)).paragraphs)
+        assert "NEW_REPLACED_CONTENT" in updated
+    finally:
+        app.destroy()
+
+
+def test_tab1_single_song_warning_yes_syncs_mode_preserves_typed_name_and_checks_c4(
+    tmp_path: Path, monkeypatch
+):
+    worship_dir = tmp_path / "Worship"
+    songs_dir = worship_dir / "Word" / "Songs"
+
+    app = ToolSlideApp(initial_settings=UserSettings(worship_root_dir=str(worship_dir)))
+    app.withdraw()
+    try:
+        app.update_idletasks()
+        tab = app.chord_tab
+
+        tab.entry_title.delete(0, "end")
+        tab.entry_title.insert(0, "Aba Cha")
+        tab.txt_input.delete("1.0", "end")
+        tab.txt_input.insert("1.0", "Aba Cha yêu ơi")
+        tab._on_field_changed()
+
+        # Switch to "Ghép 1 file" and type a custom name
+        tab.seg_export_mode.set("Ghép 1 file")
+        tab._on_export_mode_changed("Ghép 1 file")
+        tab.entry_word_name.delete(0, "end")
+        tab.entry_word_name.insert(0, "Ten_Tuy_Chinh")
+
+        monkeypatch.setattr(chord_tab_module.messagebox, "askyesnocancel", lambda *_a, **_kw: True)
+        tab.btn_export_word.invoke()
+        app.update_idletasks()
+
+        # Mode synced to Từng bài riêng, custom name used for this export, NOT persisted on self.songs[0]
+        assert tab.seg_export_mode.get() == "Từng bài riêng"
+        assert (songs_dir / "Ten_Tuy_Chinh.docx").is_file()
+        assert tab.songs[0].custom_filename == ""
+
+        # Invalid filename is rejected before switching mode
+        warnings: list[str] = []
+        monkeypatch.setattr(
+            chord_tab_module.messagebox,
+            "showwarning",
+            lambda title, _msg, **_kw: warnings.append(title),
+        )
+        tab.seg_export_mode.set("Ghép 1 file")
+        tab._on_export_mode_changed("Ghép 1 file")
+        tab.entry_word_name.delete(0, "end")
+        tab.entry_word_name.insert(0, "Ten:Khong*HopLe")
+        tab.btn_export_word.invoke()
+        app.update_idletasks()
+
+        assert len(warnings) == 1
+        assert tab.seg_export_mode.get() == "Ghép 1 file"
+
+        # Typing the already-existing name triggers C4 duplicate check after choosing Yes
+        c4_prompts: list[str] = []
+        monkeypatch.setattr(
+            chord_tab_module.messagebox,
+            "askyesno",
+            lambda _title, msg, **_kw: c4_prompts.append(msg) or False,
+        )
+        tab.entry_word_name.delete(0, "end")
+        tab.entry_word_name.insert(0, "Ten_Tuy_Chinh")
+        tab.btn_export_word.invoke()
+        app.update_idletasks()
+
+        assert len(c4_prompts) == 1
+        assert "Ten_Tuy_Chinh.docx" in c4_prompts[0]
+    finally:
+        app.destroy()
+
+
+def test_tab1_online_only_folder_label_reflects_songs_and_list(tmp_path: Path):
+    app = ToolSlideApp(initial_settings=UserSettings(worship_root_dir=str(tmp_path / "Worship")))
+    app.withdraw()
+    try:
+        app.update_idletasks()
+        tab = app.chord_tab
+
+        tab.seg_save_target.set("Online")
+        tab._on_save_target_changed("Online")
+        assert tab.lbl_word_folder.cget("text") == "Lưu tại: Kho Online (Songs)"
+
+        tab.seg_export_mode.set("Ghép 1 file")
+        tab._on_export_mode_changed("Ghép 1 file")
+        assert tab.lbl_word_folder.cget("text") == "Lưu tại: Kho Online (List)"
+
+        tab.seg_save_target.set("Local")
+        tab._on_save_target_changed("Local")
+        assert "Kho Online" not in tab.lbl_word_folder.cget("text")
+    finally:
+        app.destroy()

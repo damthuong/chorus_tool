@@ -5,6 +5,7 @@ from __future__ import annotations
 import queue
 import threading
 import tkinter as tk
+import unicodedata
 from pathlib import Path
 from typing import Any, Callable
 
@@ -164,7 +165,7 @@ class OverwriteConfirmDialog(ctk.CTkToplevel):
         self.result: str = "cancel"
         self._remaining_count = max(0, int(remaining_count))
 
-        self.title("File đã tồn tại trên Thư viện Online")
+        self.title("File đã tồn tại trên Kho Online")
         self.resizable(False, False)
         self.configure(fg_color=theme.BG_APP)
         if master is not None:
@@ -190,14 +191,14 @@ class OverwriteConfirmDialog(ctk.CTkToplevel):
 
         ctk.CTkLabel(
             card,
-            text="File đã tồn tại trên Thư viện Online",
+            text="File đã tồn tại trên Kho Online",
             font=(theme.FONT_UI, 14, "bold"),
             text_color=theme.TEXT_PRIMARY,
             anchor="w",
         ).grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 6))
 
         msg = (
-            f"File \"{filename}\" đã có sẵn trên Thư viện Online.\n"
+            f"File \"{filename}\" đã có sẵn trên Kho Online.\n"
             f"Bạn muốn ghi đè bản mới lên bản cũ hay bỏ qua file này?"
         )
         if self._remaining_count > 0:
@@ -337,7 +338,11 @@ def _format_upload_error(target_filename: str, res: OnlineUploadResult) -> str:
         return msg or "Sai mã ghi file (PIN)."
     if res.status == "too_large":
         return f"{target_filename}: {msg or 'File vượt quá giới hạn dung lượng tối đa.'}"
-    return f"{target_filename}: {msg or 'Không thể tải file lên thư viện Online.'}"
+    return f"{target_filename}: {msg or 'Không thể tải file lên Kho Online.'}"
+
+
+def _normalize_filename_key(name: str) -> str:
+    return unicodedata.normalize("NFC", str(name or "").strip()).casefold()
 
 
 def upload_files_with_confirmation(
@@ -363,22 +368,60 @@ def upload_files_with_confirmation(
     overwrite_all = False
     skip_all = False
 
+    existing_names: set[str] = set()
+    try:
+        existing_entries = client.list_files(kind, bucket=bucket)
+        existing_names = {
+            _normalize_filename_key(entry.name)
+            for entry in existing_entries
+            if getattr(entry, "name", None)
+        }
+    except Exception:
+        existing_names = set()
+
     total = len(items)
     for idx, (local_path, target_filename) in enumerate(items):
         remaining = total - idx - 1
+        norm_target = _normalize_filename_key(target_filename)
+        should_overwrite = overwrite_all
+
+        if norm_target in existing_names:
+            if skip_all:
+                skipped_count += 1
+                continue
+            if not overwrite_all:
+                choice = prompt(target_filename, remaining)
+                if choice == "overwrite":
+                    should_overwrite = True
+                elif choice == "overwrite_all":
+                    overwrite_all = True
+                    should_overwrite = True
+                elif choice == "skip":
+                    skipped_count += 1
+                    continue
+                elif choice == "skip_all":
+                    skip_all = True
+                    skipped_count += 1
+                    continue
+                else:
+                    # "cancel" or any unrecognized choice stops remaining uploads.
+                    break
+
         res = client.upload_file(
             kind,
             local_path,
             filename=target_filename,
-            overwrite=overwrite_all,
+            overwrite=should_overwrite,
             bucket=bucket,
         )
 
         if res.ok or res.status == "uploaded":
             uploaded_count += 1
+            existing_names.add(norm_target)
             continue
 
         if res.status == "exists":
+            existing_names.add(norm_target)
             if skip_all:
                 skipped_count += 1
                 continue
@@ -394,7 +437,7 @@ def upload_files_with_confirmation(
                 )
                 if retry_res.ok or retry_res.status == "uploaded":
                     uploaded_count += 1
-                elif retry_res.status == "invalid_pin":
+                elif retry_res.status in ("invalid_pin", "rate_limited"):
                     errors.append(_format_upload_error(target_filename, retry_res))
                     break
                 else:
@@ -412,7 +455,7 @@ def upload_files_with_confirmation(
                 )
                 if retry_res.ok or retry_res.status == "uploaded":
                     uploaded_count += 1
-                elif retry_res.status == "invalid_pin":
+                elif retry_res.status in ("invalid_pin", "rate_limited"):
                     errors.append(_format_upload_error(target_filename, retry_res))
                     break
                 else:
@@ -431,7 +474,7 @@ def upload_files_with_confirmation(
             # "cancel" or any unrecognized choice stops remaining uploads.
             break
 
-        if res.status == "invalid_pin":
+        if res.status in ("invalid_pin", "rate_limited"):
             errors.append(_format_upload_error(target_filename, res))
             break
 
@@ -473,9 +516,10 @@ class OnlineLibraryDialog(ctk.CTkToplevel):
         self._ui_queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
         self._closed = False
         self._poll_after_id: str | None = None
+        self._search_after_id: str | None = None
 
         kind_title = "PowerPoint (.pptx)" if self._kind == "ppt" else "Lời Nhạc Word (.docx)"
-        self.title(f"Thư viện Online — {kind_title}")
+        self.title(f"Kho Online — {kind_title}")
         self.minsize(820, 540)
         self.configure(fg_color=theme.BG_APP)
         if master is not None:
@@ -551,6 +595,13 @@ class OnlineLibraryDialog(ctk.CTkToplevel):
             self._poll_after_id = None
             try:
                 self.after_cancel(after_id)
+            except Exception:
+                pass
+        if self._search_after_id is not None:
+            search_after_id = self._search_after_id
+            self._search_after_id = None
+            try:
+                self.after_cancel(search_after_id)
             except Exception:
                 pass
         self._row_widgets.clear()
@@ -867,6 +918,19 @@ class OnlineLibraryDialog(ctk.CTkToplevel):
         self.lbl_status.configure(text=f"Lỗi: {err_msg}", text_color=theme.DANGER)
 
     def _on_search_key_release(self, _event=None) -> None:
+        if self._search_after_id is not None:
+            try:
+                self.after_cancel(self._search_after_id)
+            except Exception:
+                pass
+            self._search_after_id = None
+        if not self._closed:
+            self._search_after_id = self.after(200, self._run_debounced_filter)
+
+    def _run_debounced_filter(self) -> None:
+        self._search_after_id = None
+        if self._closed or not self.winfo_exists():
+            return
         self._apply_filter()
 
     def _apply_filter(self) -> None:
@@ -882,7 +946,7 @@ class OnlineLibraryDialog(ctk.CTkToplevel):
             )
         else:
             self.lbl_status.configure(
-                text=f"Có {total} bài trên thư viện",
+                text=f"Có {total} bài trên Kho Online",
                 text_color=theme.TEXT_SECONDARY,
             )
 
@@ -1152,7 +1216,7 @@ class OnlineLibraryDialog(ctk.CTkToplevel):
             try:
                 paths = self._client.download_files_parallel(selected_entries)
             except Exception as exc:
-                err = str(exc) or "Không thể tải file từ thư viện Online."
+                err = str(exc) or "Không thể tải file từ Kho Online."
                 self._safe_after(lambda: self._on_confirm_error(err))
                 return
             self._safe_after(lambda: self._on_confirm_success(paths))

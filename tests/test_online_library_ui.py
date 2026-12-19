@@ -732,3 +732,108 @@ def test_online_dialog_deleted_file_on_drive_shows_clean_error(tmp_path: Path):
                 root.destroy()
             except Exception:
                 pass
+
+
+def test_upload_files_with_confirmation_prechecks_list_and_skips_all_without_post(tmp_path: Path):
+    with FakeAppsScriptServer(pin="123456") as server:
+        server.add_file("word", "Bai_1.docx", b"old1", bucket="songs")
+        server.add_file("word", "Bai_2.docx", b"old2", bucket="songs")
+        server.add_file("word", "Bai_3.docx", b"old3", bucket="songs")
+
+        f1 = tmp_path / "Bai_1.docx"
+        f2 = tmp_path / "Bai_2.docx"
+        f3 = tmp_path / "Bai_3.docx"
+        for f in (f1, f2, f3):
+            f.write_bytes(b"new-bytes")
+
+        client = DriveLibraryClient(server.url, pin="123456", cache_root=tmp_path / "cache")
+        upload_calls: list[tuple[str, bool]] = []
+        orig_upload = client.upload_file
+
+        def _spy_upload(kind, local_path, *, filename=None, overwrite=False, bucket="songs"):
+            upload_calls.append((filename or Path(local_path).name, overwrite))
+            return orig_upload(kind, local_path, filename=filename, overwrite=overwrite, bucket=bucket)
+
+        client.upload_file = _spy_upload  # type: ignore[method-assign]
+
+        prompts: list[tuple[str, int]] = []
+
+        def _skip_all_prompt(name: str, rem: int) -> str:
+            prompts.append((name, rem))
+            return "skip_all"
+
+        uploaded, skipped, errors = upload_files_with_confirmation(
+            None,
+            client,
+            "word",
+            [(f1, "Bai_1.docx"), (f2, "Bai_2.docx"), (f3, "Bai_3.docx")],
+            prompt_fn=_skip_all_prompt,
+            bucket="songs",
+        )
+        assert (uploaded, skipped, errors) == (0, 3, [])
+        assert prompts == [("Bai_1.docx", 2)]
+        assert upload_calls == []
+
+        # Overwrite on duplicate sends exactly 1 POST directly with overwrite=True
+        upload_calls.clear()
+        uploaded2, skipped2, errors2 = upload_files_with_confirmation(
+            None,
+            client,
+            "word",
+            [(f1, "Bai_1.docx")],
+            prompt_fn=lambda _n, _r: "overwrite",
+            bucket="songs",
+        )
+        assert (uploaded2, skipped2, errors2) == (1, 0, [])
+        assert upload_calls == [("Bai_1.docx", True)]
+
+
+def test_online_dialog_debounces_search_filter_200ms(tmp_path: Path):
+    with FakeAppsScriptServer(pin="123456") as server:
+        server.add_file("word", "Aba Cha.docx", b"docx1", bucket="songs")
+        server.add_file("word", "Bởi Ân Điển.docx", b"docx2", bucket="songs")
+        client = DriveLibraryClient(server.url, pin="123456", cache_root=tmp_path / "cache")
+
+        root = ctk.CTk()
+        root.withdraw()
+        try:
+            dlg = OnlineLibraryDialog(
+                root,
+                kind="word",
+                bucket="songs",
+                client=client,
+                on_confirm=lambda _p: None,
+            )
+            _pump(root, lambda: len(dlg._row_widgets) == 2)
+
+            filter_calls = 0
+            orig_apply = dlg._apply_filter
+
+            def _spy_apply() -> None:
+                nonlocal filter_calls
+                filter_calls += 1
+                orig_apply()
+
+            dlg._apply_filter = _spy_apply  # type: ignore[method-assign]
+
+            dlg.entry_search.delete(0, "end")
+            dlg.entry_search.insert(0, "a")
+            dlg._on_search_key_release()
+            dlg.entry_search.insert("end", "b")
+            dlg._on_search_key_release()
+            dlg.entry_search.insert("end", "a")
+            dlg._on_search_key_release()
+
+            # Not executed synchronously; timer is armed
+            assert filter_calls == 0
+            assert dlg._search_after_id is not None
+
+            _pump(root, lambda: filter_calls == 1 and len(dlg._row_widgets) == 1, timeout=2.0)
+            assert dlg._filtered_entries[0].name == "Aba Cha.docx"
+            assert dlg._search_after_id is None
+            dlg.destroy()
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass

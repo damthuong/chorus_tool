@@ -28,6 +28,7 @@ from core.word_exporter import (
     export_songs_individually,
     export_songs_to_word,
     import_songs_from_docx,
+    plan_individual_docx_stems,
 )
 from ui import theme
 from ui.online_library_dialog import (
@@ -1431,6 +1432,7 @@ class ChordWordTab(ctk.CTkFrame):
     def _on_save_target_changed(self, value: str) -> None:
         is_online_only = value == SAVE_TARGET_ONLINE
         self._btn_word_folder.configure(state="disabled" if is_online_only else "normal")
+        self._update_folder_label()
 
     def _load_docx_paths(self, paths: list[Path]) -> int:
         """Load one or more .docx files into self.songs, replacing a single untouched empty draft."""
@@ -1556,6 +1558,14 @@ class ChordWordTab(ctk.CTkFrame):
         self.lbl_word_status.configure(text=text, text_color=theme.status_color(kind))
 
     def _update_folder_label(self) -> None:
+        if hasattr(self, "seg_save_target") and self.seg_save_target.get() == SAVE_TARGET_ONLINE:
+            is_individual = (
+                hasattr(self, "seg_export_mode")
+                and self.seg_export_mode.get() == EXPORT_MODE_INDIVIDUAL
+            )
+            bucket_label = "Songs" if is_individual else "List"
+            self.lbl_word_folder.configure(text=f"Lưu tại: Kho Online ({bucket_label})")
+            return
         text = str(self._active_local_output_dir())
         if len(text) > 34:
             text = "..." + text[-31:]
@@ -1571,6 +1581,7 @@ class ChordWordTab(ctk.CTkFrame):
             return
 
         export_mode = self.seg_export_mode.get()
+        override_single_name = ""
         if export_mode == EXPORT_MODE_MERGED and len(non_empty) == 1:
             choice = messagebox.askyesnocancel(
                 "Chỉ có 1 bài hát",
@@ -1584,7 +1595,29 @@ class ChordWordTab(ctk.CTkFrame):
             if choice is None:
                 return
             if choice is True:
+                typed_merged_name = self.entry_word_name.get().strip()
+                if typed_merged_name and _INVALID_FILENAME_RE.search(typed_merged_name):
+                    messagebox.showwarning(
+                        "Tên file không hợp lệ",
+                        'Tên file không được chứa các ký tự: \\ / : * ? " < > |',
+                        parent=self,
+                    )
+                    return
+                stem_check = (
+                    typed_merged_name[:-5].strip()
+                    if typed_merged_name.lower().endswith(".docx")
+                    else typed_merged_name
+                )
+                is_default_merged = (
+                    not stem_check
+                    or stem_check.casefold() == "loi_bai_hat_sach"
+                    or stem_check.casefold().startswith("loi_nhac_")
+                )
+                if not is_default_merged:
+                    override_single_name = typed_merged_name
                 export_mode = EXPORT_MODE_INDIVIDUAL
+                self.seg_export_mode.set(EXPORT_MODE_INDIVIDUAL)
+                self._on_export_mode_changed(EXPORT_MODE_INDIVIDUAL)
 
         save_target = self.seg_save_target.get()
         save_local = save_target in (SAVE_TARGET_LOCAL, SAVE_TARGET_BOTH)
@@ -1636,10 +1669,33 @@ class ChordWordTab(ctk.CTkFrame):
                 smart_chord_only=False,
                 strip_structure_brackets=True,
                 column_split_line=s.column_split_line,
-                custom_filename=s.custom_filename,
+                custom_filename=(
+                    s.custom_filename.strip()
+                    or (override_single_name if len(non_empty) == 1 else "")
+                ),
             )
             for s in non_empty
         ]
+
+        if export_mode == EXPORT_MODE_INDIVIDUAL and save_local:
+            local_song_dir = self.song_output_dir or self.output_dir
+            planned_stems = plan_individual_docx_stems(song_inputs)
+            existing = [
+                f"{stem}.docx"
+                for stem in planned_stems
+                if (local_song_dir / f"{stem}.docx").exists()
+            ]
+            if existing:
+                preview_names = "\n".join(f"• {name}" for name in existing[:5])
+                if len(existing) > 5:
+                    preview_names += f"\n... và {len(existing) - 5} file khác"
+                overwrite = messagebox.askyesno(
+                    "File đã tồn tại",
+                    f"File sau đã tồn tại trong thư mục đích:\n{preview_names}\n\nBạn có muốn ghi đè không?",
+                    parent=self,
+                )
+                if not overwrite:
+                    return
 
         temp_dir_obj: tempfile.TemporaryDirectory[str] | None = None
         async_upload_started = False

@@ -11,6 +11,7 @@ from core.word_exporter import (
     export_songs_individually,
     export_songs_to_word,
     import_songs_from_docx,
+    plan_individual_docx_stems,
 )
 
 
@@ -115,3 +116,25 @@ def test_import_detects_bold_larger_left_aligned_title_and_skips_empty_trailing_
     assert len(imported) == 1
     assert imported[0].title == "Chúa Là Đấng Chăn Giữ"
     assert imported[0].raw_text == "Tôi chẳng thiếu thốn gì"
+
+
+def test_plan_individual_docx_stems_handles_custom_sanitization_and_dedup(tmp_path: Path):
+    songs = [
+        SongInput(title="ngợi khen cha", raw_text="Lời 1"),
+        SongInput(title="NGỢI KHEN CHA", raw_text="Lời 2"),
+        SongInput(title="Bài 3", raw_text="Lời 3", custom_filename="Custom:Name*.docx"),
+        SongInput(title="Bài 4", raw_text="Lời 4", custom_filename="custom name"),
+        SongInput(title="", raw_text="Lời 5", custom_filename="..."),
+    ]
+
+    stems = plan_individual_docx_stems(songs)
+    assert stems == [
+        "Ngợi Khen Cha",
+        "Ngợi Khen Cha (2)",
+        "Custom Name",
+        "custom name (2)",
+        "Bai_5",
+    ]
+
+    exported = export_songs_individually(songs, tmp_path)
+    assert [p.stem for p in exported] == stems

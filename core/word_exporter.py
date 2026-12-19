@@ -400,23 +400,11 @@ def import_songs_from_docx(docx_path: str | Path) -> list[SongInput]:
     return songs
 
 
-def export_songs_individually(
-    songs: Iterable[SongInput],
-    output_dir: str | Path,
-    *,
-    font_name: str = "Times New Roman",
-    line_spacing: float = 1.15,
-) -> list[Path]:
-    """Export each song as an individual Title-Cased .docx file inside output_dir."""
+def plan_individual_docx_stems(songs: Iterable[SongInput]) -> list[str]:
+    """Compute deduplicated .docx filename stems for individual song exports."""
     song_list = list(songs)
-    if not song_list:
-        raise ValueError("Danh sách bài hát trống, không thể xuất file Word.")
-
-    out_dir = Path(output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-
     seen_stems: set[str] = set()
-    exported_paths: list[Path] = []
+    stems: list[str] = []
     for idx, song in enumerate(song_list, start=1):
         raw_custom = (song.custom_filename or "").strip()
         if raw_custom.lower().endswith(".docx"):
@@ -433,7 +421,28 @@ def export_songs_individually(
                 suffix_num += 1
             candidate = f"{base_stem} ({suffix_num})"
         seen_stems.add(candidate.casefold())
+        stems.append(candidate)
+    return stems
 
+
+def export_songs_individually(
+    songs: Iterable[SongInput],
+    output_dir: str | Path,
+    *,
+    font_name: str = "Times New Roman",
+    line_spacing: float = 1.15,
+) -> list[Path]:
+    """Export each song as an individual Title-Cased .docx file inside output_dir."""
+    song_list = list(songs)
+    if not song_list:
+        raise ValueError("Danh sách bài hát trống, không thể xuất file Word.")
+
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    stems = plan_individual_docx_stems(song_list)
+    exported_paths: list[Path] = []
+    for song, candidate in zip(song_list, stems):
         out_path = out_dir / f"{candidate}.docx"
         saved = export_songs_to_word(
             [song],

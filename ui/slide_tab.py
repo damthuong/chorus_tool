@@ -1161,6 +1161,7 @@ class SongSlideTab(ctk.CTkFrame):
 
     def _on_save_target_changed(self, _value: str) -> None:
         self._update_controls_state()
+        self._update_folder_label()
 
     def _set_status(self, text: str, kind: str = "neutral") -> None:
         self._status_kind = kind
@@ -1176,6 +1177,9 @@ class SongSlideTab(ctk.CTkFrame):
             self._btn_states[key] = state
 
     def _update_folder_label(self) -> None:
+        if hasattr(self, "seg_save_target") and self.seg_save_target.get() == SAVE_TARGET_ONLINE:
+            self.lbl_folder.configure(text="Lưu tại: Kho Online (Songs)")
+            return
         text = str(self.output_dir)
         if len(text) > 32:
             text = "..." + text[-29:]
@@ -2391,14 +2395,17 @@ class SongSlideTab(ctk.CTkFrame):
                         lambda: self._on_progress_ui(1.0, "Đang tải lên Kho Online...")
                     )
                     upload_items = [(p, p.name) for p in saved_paths]
-                    upload_result = upload_files_with_confirmation(
-                        self,
-                        drive_client,
-                        "ppt",
-                        upload_items,
-                        prompt_fn=marshaled_prompt,
-                        bucket="songs",
-                    )
+                    try:
+                        upload_result = upload_files_with_confirmation(
+                            self,
+                            drive_client,
+                            "ppt",
+                            upload_items,
+                            prompt_fn=marshaled_prompt,
+                            bucket="songs",
+                        )
+                    except Exception as upload_exc:
+                        upload_result = (0, 0, [f"Lỗi tải lên Kho Online: {upload_exc}"])
 
                 self._safe_after(
                     lambda: self._on_export_success(
@@ -2448,6 +2455,7 @@ class SongSlideTab(ctk.CTkFrame):
                 uploaded,
                 skipped,
                 errors,
+                total=len(saved_paths),
                 local_saved_label=f"{len(saved_paths)} file" if save_local else "",
                 item_label="file PowerPoint",
             )
