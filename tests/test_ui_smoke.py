@@ -122,6 +122,8 @@ def test_clicking_first_slide_preview_selects_and_deselects_background(tmp_path:
 def test_merge_button_forwards_selected_background_and_none_when_deselected(tmp_path: Path, monkeypatch):
     source = (tmp_path / "source.pptx").resolve()
     source.write_bytes(b"ppt")
+    source_2 = (tmp_path / "source_2.pptx").resolve()
+    source_2.write_bytes(b"ppt")
     background = tmp_path / "background.png"
     Image.new("RGB", (960, 540), (20, 83, 45)).save(background)
     calls = []
@@ -143,7 +145,7 @@ def test_merge_button_forwards_selected_background_and_none_when_deselected(tmp_
     app = ToolSlideApp()
     try:
         tab = app.ppt_tab
-        tab.file_paths = [source]
+        tab.file_paths = [source, source_2]
         tab.output_dir = tmp_path
         tab._selected_background_source = source
         tab._first_slide_previews[source] = FirstSlidePreview(
@@ -366,10 +368,15 @@ def test_chord_editor_supports_word_like_undo_redo_and_app_settings(tmp_path: Pa
         assert app.slide_tab.template_dir == tpl_dir
         assert app.slide_tab.output_dir == song_slide_dir
 
+        # Resetting to default UserSettings resolves to unified Worship/{Powerpoint}/{List,Songs}
+        from core.user_settings import resolve_local_bucket_dir, resolve_worship_root
+
+        default_worship = resolve_worship_root("")
         app._apply_user_settings(UserSettings(), persist=False)
-        assert app.ppt_tab.output_dir is None
-        assert app.slide_tab.template_dir is None
-        assert "theo file đầu tiên" in app.ppt_tab.lbl_folder.cget("text")
+        assert app.ppt_tab.output_dir == resolve_local_bucket_dir(default_worship, "ppt", "list")
+        assert app.slide_tab.template_dir == resolve_local_bucket_dir(
+            default_worship, "ppt", "songs"
+        ).resolve()
     finally:
         app.destroy()
 
@@ -400,6 +407,7 @@ def test_external_background_selection_and_silent_update_badge_only(tmp_path: Pa
         lambda files, output, **kwargs: calls.append((files, output, kwargs)) or output,
     )
     monkeypatch.setattr(app_module.messagebox, "askyesno", lambda *a, **k: popup_calls.append(a) or False)
+    monkeypatch.setattr(ppt_tab_module.messagebox, "askyesnocancel", lambda *a, **k: False)
 
     app = ToolSlideApp()
     try:

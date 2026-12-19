@@ -576,13 +576,13 @@ def test_build_drive_client_and_format_online_upload_status(tmp_path: Path):
     # Uploaded online-only & uploaded + local (with skipped count) -> success
     msg, kind = format_online_upload_status(2, 1, [], item_label="file Word")
     assert kind == "success"
-    assert "2 file Word" in msg
+    assert "2/3 file Word" in msg
     assert "bỏ qua 1" in msg
 
     msg, kind = format_online_upload_status(3, 0, [], local_saved_label="3 file")
     assert kind == "success"
     assert "Đã lưu Local (3 file)" in msg
-    assert "tải lên Online (3 file)" in msg
+    assert "tải lên Online (3/3 file)" in msg
 
 
 

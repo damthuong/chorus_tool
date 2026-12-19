@@ -1,7 +1,7 @@
 # Active Context — Trạng Thái Hiện Tại
 
 **Cập nhật lần cuối:** 2026-12-19  
-**Phiên bản hiện hành:** `v1.2.4` (nhánh `feat/online-library` đã hoàn thiện đầy đủ tính năng Xuất Word từng bài / Nhập nhiều `.docx`, Thư viện Online 2 chiều tách thư mục `Songs`/`List` trên cả 3 Tab, và link kho chung mặc định trong `app_config.json`)
+**Phiên bản hiện hành:** `v1.3.0` (đã gộp lên `main`, đóng gói `dist/ToolSlide.exe` và phát hành GitHub Release `v1.3.0`)
 
 ## Trạng thái hiện tại
 - Ứng dụng Desktop **Tool Slide & Lời Nhạc** hoạt động ổn định với đầy đủ **3 Tab** theo quy trình:
@@ -9,7 +9,7 @@
   2. **Tab 2 — `Tạo Slide`** (`ui/slide_tab.py`, `core/slide_builder.py`).
   3. **Tab 3 — `Ghép Slide`** (`ui/ppt_tab.py`, `core/ppt_merger.py`, `core/ppt_preview.py`).
 - Hỗ trợ **3 Theme** (`Daylight`, `Stage Dark`, `Midnight Studio`), cấu trúc thư mục Local thống nhất **1 thư mục gốc `Worship`** (`worship_root_dir`, mặc định `D:\Hội thánh\nhạc thánh\Worship`, tự định tuyến `Word/{Songs,List}` & `Powerpoint/{Songs,List}` trùng khớp 1-1 với Google Drive và tự tạo thư mục con khi xuất Local) + thư mục mẫu nền Slide (`slide_template_dir`, mặc định `Powerpoint/Songs`) + cấu hình Kho Online (Google Apps Script Web App URL & PIN) tại `%APPDATA%\ToolSlide\user_settings.json` (có fallback sang `online_library_url` dùng chung trong `app_config.json`), bộ icon riêng (`assets/app_icon.ico` & `assets/app_icon.png`), và tự kiểm tra / tự cập nhật `ToolSlide.exe` từ GitHub Releases (có chứng chỉ SSL `certifi` + fallback Windows `ROOT`).
-- Bộ kiểm thử tính năng mới (7 file test): **43/43 pass** (có `tests/conftest.py` cô lập hoàn toàn AppData/Drive cache sang `tmp_path`, bao gồm `UserSettings` & `resolve_local_bucket_dir`, Word xuất/nhập `.docx`, Apps Script, `DriveLibraryClient` + cache tách theo `(kind, bucket)`, `OnlineLibraryDialog` + bộ chọn `Bài lẻ (Songs)`/`File ghép (List)` + xác nhận ghi đè + `build_drive_client`/`format_online_upload_status`, E2E thật trên cả 3 Tab & kiểm toán 3 theme).
+- Bộ kiểm thử tự động toàn dự án `.\.venv\Scripts\pytest.exe -v`: **107/107 pass** (0 warning, bao gồm Microsoft Word COM thật, PowerPoint COM thật, `tests/conftest.py` cô lập AppData/Drive cache sang `tmp_path`, toàn bộ E2E Kho Online 2 chiều trên cả 3 Tab, cảnh báo 1 bài lưu List, và kiểm toán 3 theme).
 
 ## Thay đổi gần nhất (`feat/online-library`)
 - **Đồng nhất cấu trúc thư mục Local & Online (`Worship/{Word,Powerpoint}/{Songs,List}`) & tối ưu DRY helper dùng chung:**
