@@ -171,23 +171,45 @@ def _ps_single_quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def _build_exe_replace_ps_command(pid: int, staged_exe: Path, target_exe: Path) -> str:
+def _build_exe_replace_ps_command(
+    pid: int,
+    staged_exe: Path,
+    target_exe: Path,
+    *,
+    parent_pid: int | None = None,
+) -> str:
     """Build a UTF-16LE Base64 PowerShell command safe for Unicode paths & spaces."""
-    script = (
-        f"Wait-Process -Id {int(pid)} -ErrorAction SilentlyContinue; "
-        f"$src = {_ps_single_quote(str(staged_exe))}; "
-        f"$dst = {_ps_single_quote(str(target_exe))}; "
-        "for ($i = 0; $i -lt 25; $i++) { "
+    parts = [
+        f"$appPid = {int(pid)}; ",
+        f"$src = {_ps_single_quote(str(staged_exe))}; ",
+        f"$dst = {_ps_single_quote(str(target_exe))}; ",
+        "Wait-Process -Id $appPid -ErrorAction SilentlyContinue; ",
+    ]
+    if parent_pid is not None and int(parent_pid) > 0 and int(parent_pid) != int(pid):
+        parts.append(
+            f"$bootPid = {int(parent_pid)}; "
+            "$p = Get-Process -Id $bootPid -ErrorAction SilentlyContinue; "
+            "if ($p -and $p.Path -eq $dst) { Wait-Process -Id $bootPid -ErrorAction SilentlyContinue }; "
+        )
+    parts.append(
+        "for ($i = 0; $i -lt 40; $i++) { "
         "try { Move-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop; break } "
         "catch { Start-Sleep -Milliseconds 300 } "
         "}; "
         "if (Test-Path -LiteralPath $dst) { Start-Process -FilePath $dst }"
     )
+    script = "".join(parts)
     return base64.b64encode(script.encode("utf-16le")).decode("ascii")
 
 
-def _spawn_exe_replacer(pid: int, staged_exe: Path, target_exe: Path) -> None:
-    encoded = _build_exe_replace_ps_command(pid, staged_exe, target_exe)
+def _spawn_exe_replacer(
+    pid: int,
+    staged_exe: Path,
+    target_exe: Path,
+    *,
+    parent_pid: int | None = None,
+) -> None:
+    encoded = _build_exe_replace_ps_command(pid, staged_exe, target_exe, parent_pid=parent_pid)
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
     subprocess.Popen(
         [
@@ -203,6 +225,19 @@ def _spawn_exe_replacer(pid: int, staged_exe: Path, target_exe: Path) -> None:
         close_fds=True,
         creationflags=creationflags,
     )
+
+
+def cleanup_stale_staged_exe(current_exe: Path | None = None) -> bool:
+    """Remove leftover '<exe>.new' staged file from a previous failed/interrupted update."""
+    target_exe = (current_exe or Path(sys.executable)).resolve()
+    staged_exe = target_exe.with_name(f"{target_exe.name}.new")
+    if not staged_exe.exists():
+        return False
+    try:
+        staged_exe.unlink()
+        return True
+    except OSError:
+        return False
 
 
 def _create_ssl_context() -> ssl.SSLContext:
@@ -259,6 +294,7 @@ def _apply_frozen_exe_update(
     min_exe_bytes: int = _MIN_VALID_EXE_BYTES,
 ) -> UpdateApplyResult:
     target_exe = (current_exe or Path(sys.executable)).resolve()
+    cleanup_stale_staged_exe(target_exe)
     releases_url = _github_web_url(config)
     download_url = config.exe_download_url.strip()
     if not download_url:
@@ -306,7 +342,8 @@ def _apply_frozen_exe_update(
                 ),
             )
 
-        _spawn_exe_replacer(os.getpid(), staged_exe, target_exe)
+        parent_pid = os.getppid() if getattr(sys, "frozen", False) else None
+        _spawn_exe_replacer(os.getpid(), staged_exe, target_exe, parent_pid=parent_pid)
         return UpdateApplyResult(
             ok=True,
             method="exe_replace",
@@ -385,6 +422,8 @@ def check_for_updates(
     timeout: float = 8.0,
 ) -> UpdateCheckResult:
     """Check whether a newer app_version exists on GitHub / Git remote."""
+    if getattr(sys, "frozen", False):
+        cleanup_stale_staged_exe()
     root = Path(project_dir).resolve() if project_dir is not None else get_project_root()
     config = load_app_config(root / "app_config.json" if project_dir is not None else None)
     current = config.app_version
@@ -449,6 +488,26 @@ def check_for_updates(
     )
 
 
+def _safe_extract_zip(zf: zipfile.ZipFile, extract_dir: Path) -> None:
+    """Extract ZIP entries safely while rejecting Zip Slip path traversal."""
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    base_resolved = extract_dir.resolve()
+    for member in zf.infolist():
+        raw_name = member.filename.replace("\\", "/")
+        member_path = Path(raw_name)
+        if (
+            raw_name.startswith("/")
+            or member_path.is_absolute()
+            or bool(member_path.drive)
+            or ".." in member_path.parts
+        ):
+            raise ValueError(f"Đường dẫn không hợp lệ trong file ZIP: {member.filename}")
+        target_path = (base_resolved / member_path).resolve()
+        if not target_path.is_relative_to(base_resolved):
+            raise ValueError(f"Đường dẫn thoát khỏi thư mục giải nén trong file ZIP: {member.filename}")
+    zf.extractall(extract_dir)
+
+
 def _apply_update_from_zip(project_dir: Path, config: AppConfig, timeout: float = 30.0) -> UpdateApplyResult:
     zip_url = _github_zip_url(config)
     if not zip_url:
@@ -467,7 +526,7 @@ def _apply_update_from_zip(project_dir: Path, config: AppConfig, timeout: float 
 
         extract_dir = tmp_path / "extracted"
         with zipfile.ZipFile(zip_path, "r") as zf:
-            zf.extractall(extract_dir)
+            _safe_extract_zip(zf, extract_dir)
 
         top_entries = [p for p in extract_dir.iterdir() if p.is_dir()]
         source_root = top_entries[0] if len(top_entries) == 1 else extract_dir

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import threading
+import time
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -59,13 +60,27 @@ class _StoredFile:
 class FakeAppsScriptServer:
     """Thread-safe local HTTP server implementing the Apps Script Drive contract."""
 
-    def __init__(self, pin: str = "123456", private_mode: bool = False) -> None:
+    def __init__(
+        self,
+        pin: str = "123456",
+        private_mode: bool = False,
+        *,
+        upload_delay: float = 0.0,
+        ping_delay: float = 0.0,
+        max_pin_failures: int = 0,
+    ) -> None:
         self.pin = str(pin)
         self.private_mode = bool(private_mode)
+        self.upload_delay = float(upload_delay)
+        self.ping_delay = float(ping_delay)
+        self.max_pin_failures = int(max_pin_failures)
+        self.force_rate_limited = False
+        self.forbidden_file_ids: set[str] = set()
 
         self._lock = threading.RLock()
         self._id_seq = 0
         self._files: dict[str, _StoredFile] = {}
+        self._pin_fail_count = 0
 
         self.download_hits = 0
         self.download_fallback_hits = 0
@@ -75,6 +90,7 @@ class FakeAppsScriptServer:
 
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._cached_origin: str = ""
 
     @property
     def url(self) -> str:
@@ -85,10 +101,12 @@ class FakeAppsScriptServer:
 
     @property
     def _base_origin(self) -> str:
-        if self._httpd is None:
-            raise RuntimeError("FakeAppsScriptServer has not been started.")
-        host, port = self._httpd.server_address[:2]
-        return f"http://{host}:{port}"
+        if self._httpd is not None:
+            host, port = self._httpd.server_address[:2]
+            return f"http://{host}:{port}"
+        if self._cached_origin:
+            return self._cached_origin
+        raise RuntimeError("FakeAppsScriptServer has not been started.")
 
     def start(self) -> "FakeAppsScriptServer":
         if self._httpd is not None:
@@ -101,11 +119,14 @@ class FakeAppsScriptServer:
 
             def _send_json(self, payload: dict[str, Any], status: int = 200) -> None:
                 body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+                    return
 
             def _send_bytes(self, body: bytes, content_type: str, status: int = 200) -> None:
                 self.send_response(status)
@@ -152,6 +173,8 @@ class FakeAppsScriptServer:
                 self._send_json(payload)
 
         self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        host, port = self._httpd.server_address[:2]
+        self._cached_origin = f"http://{host}:{port}"
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
         self._thread.start()
         return self
@@ -302,6 +325,8 @@ class FakeAppsScriptServer:
 
     def _handle_exec_get(self, params: dict[str, str]) -> dict[str, Any]:
         action = str(params.get("action") or "").strip()
+        if action == "ping" and self.ping_delay > 0:
+            time.sleep(self.ping_delay)
         with self._lock:
             if action == "ping":
                 word_songs = len(self._list_valid_files("word", "songs"))
@@ -330,6 +355,12 @@ class FakeAppsScriptServer:
                 file_id = str(params.get("id") or "").strip()
                 if not file_id:
                     return {"ok": False, "error": "Thiếu tham số id."}
+                if file_id in self.forbidden_file_ids:
+                    return {
+                        "ok": False,
+                        "code": "forbidden",
+                        "error": "Không có quyền truy cập file ngoài Kho Online.",
+                    }
                 record = self._files.get(file_id)
                 if record is None or record.trashed:
                     return {"ok": False, "error": "File đã bị xóa."}
@@ -346,6 +377,8 @@ class FakeAppsScriptServer:
                 file_id = str(params.get("id") or "").strip()
                 if not file_id:
                     return {"ok": False, "error": "Thiếu tham số id."}
+                if file_id in self.forbidden_file_ids:
+                    return {"ok": False, "code": "forbidden", "error": "no_thumbnail"}
                 record = self._files.get(file_id)
                 if record is None or record.trashed or not record.thumbnail_bytes:
                     return {"ok": False, "error": "no_thumbnail"}
@@ -364,16 +397,31 @@ class FakeAppsScriptServer:
         if action != "upload":
             return {"ok": False, "error": f"Action không hợp lệ: {action}"}
 
+        if self.upload_delay > 0:
+            time.sleep(self.upload_delay)
+
         with self._lock:
             self.upload_requests += 1
 
+            if self.force_rate_limited or (
+                self.max_pin_failures > 0 and self._pin_fail_count >= self.max_pin_failures
+            ):
+                return {
+                    "ok": False,
+                    "code": "rate_limited",
+                    "error": "Nhập sai mã PIN quá nhiều lần. Vui lòng thử lại sau 15 phút.",
+                }
+
             pin = str(payload.get("pin") or "")
             if not self.pin or pin != self.pin:
+                if self.max_pin_failures > 0:
+                    self._pin_fail_count += 1
                 return {
                     "ok": False,
                     "code": "invalid_pin",
                     "error": "Sai mã ghi file (PIN).",
                 }
+            self._pin_fail_count = 0
 
             kind = str(payload.get("kind") or "").strip().lower()
             cfg = _KIND_CONFIG.get(kind)

@@ -95,7 +95,7 @@ def test_merge_cleans_up_temp_output_when_worker_fails(tmp_path: Path, monkeypat
     src.write_bytes(b"pptx1")
     src2.write_bytes(b"pptx2")
 
-    def failing_worker(_job):
+    def failing_worker(_job, **_kwargs):
         raise RuntimeError("simulated COM failure")
 
     monkeypatch.setattr(merger_mod, "run_in_ppt_worker", failing_worker)
@@ -103,8 +103,66 @@ def test_merge_cleans_up_temp_output_when_worker_fails(tmp_path: Path, monkeypat
     with pytest.raises(RuntimeError, match="simulated COM failure"):
         merge_presentations([src, src2], src)
 
-    assert not (tmp_path / ".__tmp_merge_deck.pptx").exists()
+    assert list(tmp_path.glob(".__tmp_merge_*")) == []
     assert src.read_bytes() == b"pptx1"
+
+
+def test_merge_fails_early_when_output_file_is_locked(tmp_path: Path):
+    import win32con
+    import win32file
+
+    src1 = tmp_path / "src1.pptx"
+    src2 = tmp_path / "src2.pptx"
+    out = tmp_path / "locked_output.pptx"
+    src1.write_bytes(b"src1-data")
+    src2.write_bytes(b"src2-data")
+    out.write_bytes(b"original-locked-content")
+
+    handle = win32file.CreateFile(
+        str(out),
+        win32con.GENERIC_READ | win32con.GENERIC_WRITE,
+        0,  # exclusive lock (no sharing), mimicking PowerPoint holding file open
+        None,
+        win32con.OPEN_EXISTING,
+        win32con.FILE_ATTRIBUTE_NORMAL,
+        None,
+    )
+    try:
+        with pytest.raises(PermissionError):
+            merge_presentations([src1, src2], out)
+    finally:
+        win32file.CloseHandle(handle)
+
+    assert out.read_bytes() == b"original-locked-content"
+    assert list(tmp_path.glob(".__tmp_merge_*")) == []
+
+
+def test_merge_corrupt_source_preserves_existing_output_and_cleans_temp(tmp_path: Path):
+    from core.ppt_worker import run_in_ppt_worker
+
+    valid_src = tmp_path / "valid.pptx"
+    corrupt_src = tmp_path / "corrupt.pptx"
+    out = tmp_path / "existing_dest.pptx"
+
+    run_in_ppt_worker(
+        lambda ppt: _create_styled_pptx(
+            ppt,
+            valid_src,
+            master_bg_rgb=(16, 42, 67),
+            slide_specs=[("Valid Slide", None)],
+            master_accent_rgb=(56, 189, 248),
+        )
+    )
+
+    corrupt_src.write_bytes(b"NOT_A_VALID_PPTX_ARCHIVE_PAYLOAD")
+    sentinel = b"EXISTING_VALID_OUTPUT_CONTENT_KEEP_INTACT"
+    out.write_bytes(sentinel)
+
+    with pytest.raises(Exception):
+        merge_presentations([valid_src, corrupt_src], out)
+
+    assert out.read_bytes() == sentinel
+    assert list(tmp_path.glob(".__tmp_merge_*")) == []
 
 
 def test_apply_background_image_targets_every_slide_and_disables_master_background(tmp_path: Path):

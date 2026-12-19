@@ -281,3 +281,60 @@ def test_drive_library_separates_songs_and_list_buckets_without_collision(tmp_pa
         assert res_ppt_list.ok is True
         assert [e.name for e in client.list_files("ppt", bucket="songs")] == ["Slide.pptx"]
         assert [e.name for e in client.list_files("ppt", bucket="list")] == ["Slide.pptx"]
+
+
+def test_upload_uses_separate_upload_timeout_from_general_timeout(tmp_path: Path) -> None:
+    local_file = tmp_path / "SlowUpload.docx"
+    local_file.write_bytes(b"docx-content")
+
+    with FakeAppsScriptServer(pin="123456", upload_delay=0.5, ping_delay=0.5) as server:
+        # Short general timeout (0.15s) fails ping, but generous upload_timeout (2.0s) succeeds upload
+        client_long_upload = DriveLibraryClient(
+            server.url,
+            pin="123456",
+            cache_root=tmp_path / "cache1",
+            timeout=0.15,
+            upload_timeout=2.0,
+        )
+        ping_res = client_long_upload.ping()
+        assert ping_res.ok is False
+
+        upload_res = client_long_upload.upload_file("word", local_file, overwrite=True)
+        assert upload_res.ok is True
+        assert upload_res.status == "uploaded"
+
+        # Generous general timeout (2.0s) succeeds ping, but short upload_timeout (0.15s) fails upload
+        client_short_upload = DriveLibraryClient(
+            server.url,
+            pin="123456",
+            cache_root=tmp_path / "cache2",
+            timeout=2.0,
+            upload_timeout=0.15,
+        )
+        ping_ok = client_short_upload.ping()
+        assert ping_ok.ok is True
+
+        upload_timeout_res = client_short_upload.upload_file("word", local_file, overwrite=True)
+        assert upload_timeout_res.ok is False
+        assert upload_timeout_res.status == "error"
+
+
+def test_upload_handles_rate_limited_response_from_server(tmp_path: Path) -> None:
+    local_file = tmp_path / "RateLimit.pptx"
+    local_file.write_bytes(b"pptx-content")
+
+    with FakeAppsScriptServer(pin="999999", max_pin_failures=2) as server:
+        bad_client = DriveLibraryClient(server.url, pin="wrong", cache_root=tmp_path / "cache")
+
+        r1 = bad_client.upload_file("ppt", local_file)
+        assert r1.ok is False
+        assert r1.status == "invalid_pin"
+
+        r2 = bad_client.upload_file("ppt", local_file)
+        assert r2.ok is False
+        assert r2.status == "invalid_pin"
+
+        r3 = bad_client.upload_file("ppt", local_file)
+        assert r3.ok is False
+        assert r3.status == "rate_limited"
+        assert "15 phút" in r3.message

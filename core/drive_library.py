@@ -21,6 +21,7 @@ from core.updater import _create_ssl_context
 from core.user_settings import BUCKET_FOLDER_NAMES, KIND_FOLDER_NAMES
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+DEFAULT_UPLOAD_TIMEOUT = 150.0
 
 _KIND_EXT = {
     "word": ".docx",
@@ -29,6 +30,7 @@ _KIND_EXT = {
 
 __all__ = [
     "BUCKET_FOLDER_NAMES",
+    "DEFAULT_UPLOAD_TIMEOUT",
     "KIND_FOLDER_NAMES",
     "MAX_UPLOAD_BYTES",
     "OnlineFileEntry",
@@ -72,7 +74,7 @@ class OnlineUploadResult:
     """Result of uploading a local file to the Online Drive library."""
 
     ok: bool
-    status: str  # "uploaded" | "exists" | "invalid_pin" | "too_large" | "error"
+    status: str  # "uploaded" | "exists" | "invalid_pin" | "rate_limited" | "too_large" | "error"
     message: str = ""
     file_entry: OnlineFileEntry | None = None
     existing_entry: OnlineFileEntry | None = None
@@ -169,22 +171,25 @@ class DriveLibraryClient:
         pin: str = "",
         cache_root: Path | None = None,
         timeout: float = 20.0,
+        upload_timeout: float = DEFAULT_UPLOAD_TIMEOUT,
     ) -> None:
         self.base_url = str(base_url or "").strip().rstrip("/")
         self.pin = str(pin or "")
         self.cache_root = Path(cache_root) if cache_root is not None else get_drive_cache_root()
         self.timeout = float(timeout)
+        self.upload_timeout = float(upload_timeout)
 
         self._lock = threading.RLock()
         self._files_dir = self.cache_root / "files"
         self._thumbs_dir = self.cache_root / "thumbnails"
         self._index_path = self.cache_root / "cache_index.json"
 
-    def _open_url(self, req: urllib.request.Request):
+    def _open_url(self, req: urllib.request.Request, *, timeout: float | None = None):
+        effective_timeout = self.timeout if timeout is None else float(timeout)
         url = req.full_url.lower()
         if url.startswith("https://"):
-            return urllib.request.urlopen(req, timeout=self.timeout, context=_create_ssl_context())
-        return urllib.request.urlopen(req, timeout=self.timeout)
+            return urllib.request.urlopen(req, timeout=effective_timeout, context=_create_ssl_context())
+        return urllib.request.urlopen(req, timeout=effective_timeout)
 
     def _build_action_url(self, action: str, **params: str) -> str:
         if not self.base_url:
@@ -210,7 +215,13 @@ class DriveLibraryClient:
             raise ValueError("Phản hồi JSON từ máy chủ không hợp lệ.")
         return parsed
 
-    def _post_json(self, url: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def _post_json(
+        self,
+        url: str,
+        payload: dict[str, Any],
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
             url,
@@ -222,7 +233,7 @@ class DriveLibraryClient:
                 "Accept": "application/json",
             },
         )
-        with self._open_url(req) as resp:
+        with self._open_url(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
         parsed = json.loads(raw)
         if not isinstance(parsed, dict):
@@ -600,7 +611,7 @@ class DriveLibraryClient:
         }
 
         try:
-            data = self._post_json(self.base_url, payload)
+            data = self._post_json(self.base_url, payload, timeout=self.upload_timeout)
         except Exception as exc:
             return OnlineUploadResult(
                 ok=False,
@@ -629,6 +640,16 @@ class DriveLibraryClient:
             )
 
         code = str(data.get("code") or "").strip().lower()
+        if code == "rate_limited":
+            return OnlineUploadResult(
+                ok=False,
+                status="rate_limited",
+                message=str(
+                    data.get("error")
+                    or "Nhập sai mã PIN quá nhiều lần. Vui lòng thử lại sau 15 phút."
+                ),
+            )
+
         if code == "invalid_pin":
             return OnlineUploadResult(
                 ok=False,

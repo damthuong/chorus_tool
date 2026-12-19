@@ -6,10 +6,31 @@ import atexit
 import gc
 import queue
 import threading
-from concurrent.futures import Future
+from concurrent.futures import Future, TimeoutError as FuturesTimeoutError
 from typing import Any, Callable, TypeVar
 
 T = TypeVar("T")
+
+_RPC_DISCONNECT_HRESULTS = frozenset(
+    {
+        -2147417848,  # 0x80010108 RPC_E_DISCONNECTED
+        0x80010108,
+        -2147023174,  # 0x800706BA RPC_S_SERVER_UNAVAILABLE
+        0x800706BA,
+        -2147023170,  # 0x800706BE RPC_S_CALL_FAILED
+        0x800706BE,
+    }
+)
+_RPC_DISCONNECT_MARKERS = (
+    "0x80010108",
+    "0x800706ba",
+    "0x800706be",
+    "-2147417848",
+    "-2147023174",
+    "-2147023170",
+    "the rpc server is unavailable",
+    "object invoked has disconnected",
+)
 
 
 class PowerPointWorker:
@@ -25,10 +46,16 @@ class PowerPointWorker:
     def _ensure_started_locked(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
-        self._thread = threading.Thread(target=self._run_loop, name="PowerPointCOMWorker", daemon=True)
+        task_queue = self._queue
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            args=(task_queue,),
+            name="PowerPointCOMWorker",
+            daemon=True,
+        )
         self._thread.start()
 
-    def _run_loop(self) -> None:
+    def _run_loop(self, task_queue: queue.Queue[tuple[Callable[[Any], Any], Future] | None]) -> None:
         import pythoncom
         import win32com.client
 
@@ -36,7 +63,7 @@ class PowerPointWorker:
         ppt_app: Any = None
         try:
             while True:
-                item = self._queue.get()
+                item = task_queue.get()
                 if item is None:
                     break
                 fn, fut = item
@@ -63,7 +90,7 @@ class PowerPointWorker:
             gc.collect()
             pythoncom.CoUninitialize()
 
-    def run(self, fn: Callable[[Any], T]) -> T:
+    def run(self, fn: Callable[[Any], T], *, timeout: float | None = None) -> T:
         """Execute a callable receiving the warm PowerPoint.Application and return its result."""
         while True:
             with self._lock:
@@ -71,8 +98,10 @@ class PowerPointWorker:
                     raise RuntimeError("PowerPoint worker đã đóng cùng ứng dụng.")
                 if not self._stopping:
                     self._ensure_started_locked()
+                    my_thread = self._thread
+                    my_queue = self._queue
                     fut: Future[T] = Future()
-                    self._queue.put((fn, fut))
+                    my_queue.put((fn, fut))
                     break
                 stopping_thread = self._thread
             # A new request arriving as shutdown begins waits for the existing
@@ -83,7 +112,21 @@ class PowerPointWorker:
                 if self._thread is stopping_thread and (stopping_thread is None or not stopping_thread.is_alive()):
                     self._thread = None
                     self._stopping = False
-        return fut.result()
+        if timeout is None:
+            return fut.result()
+        try:
+            return fut.result(timeout=timeout)
+        except FuturesTimeoutError:
+            fut.cancel()
+            with self._lock:
+                if self._thread is my_thread:
+                    self._thread = None
+                    self._queue = queue.Queue()
+            my_queue.put(None)
+            raise TimeoutError(
+                f"PowerPoint không phản hồi sau {int(timeout)} giây. "
+                "Vui lòng kiểm tra và đóng hộp thoại đang chờ (hoặc đóng tiến trình PowerPoint) rồi thử lại."
+            ) from None
 
     def shutdown(self, timeout: float = 5.0) -> None:
         """Shut down the warm PowerPoint instance and worker thread cleanly."""
@@ -114,8 +157,18 @@ def _create_ppt_instance(win32com_mod) -> Any:
 
 
 def _is_rpc_disconnect(exc: Exception) -> bool:
+    hresult = getattr(exc, "hresult", None)
+    if isinstance(hresult, int) and not isinstance(hresult, bool) and hresult in _RPC_DISCONNECT_HRESULTS:
+        return True
+    for arg in getattr(exc, "args", ()):
+        if isinstance(arg, int) and not isinstance(arg, bool) and arg in _RPC_DISCONNECT_HRESULTS:
+            return True
+        if isinstance(arg, tuple):
+            for sub in arg:
+                if isinstance(sub, int) and not isinstance(sub, bool) and sub in _RPC_DISCONNECT_HRESULTS:
+                    return True
     msg = str(exc).lower()
-    return "rpc" in msg or "0x80010108" in msg or "0x800706ba" in msg or "disconnected" in msg
+    return any(marker in msg for marker in _RPC_DISCONNECT_MARKERS)
 
 
 def _safe_quit(ppt_app: Any) -> None:
@@ -132,9 +185,9 @@ _DEFAULT_WORKER = PowerPointWorker()
 atexit.register(_DEFAULT_WORKER.shutdown)
 
 
-def run_in_ppt_worker(fn: Callable[[Any], T]) -> T:
+def run_in_ppt_worker(fn: Callable[[Any], T], *, timeout: float | None = None) -> T:
     """Run a COM function on the shared warm PowerPoint worker."""
-    return _DEFAULT_WORKER.run(fn)
+    return _DEFAULT_WORKER.run(fn, timeout=timeout)
 
 
 def shutdown_ppt_worker() -> None:

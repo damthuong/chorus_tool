@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import subprocess
 import zipfile
 from pathlib import Path
+
+import pytest
 
 import core.updater as updater
 
@@ -156,7 +159,7 @@ def test_frozen_exe_prefers_meipass_config_and_self_replaces_with_unicode_path(t
     assert not (app_dir / "ToolSlide.exe.new").exists()
 
     # Valid PE binary spawns UTF-16LE encoded PowerShell replacer with Unicode path intact
-    spawned: list[tuple[int, Path, Path]] = []
+    spawned: list[tuple[int, Path, Path, int | None]] = []
     valid_pe = io.BytesIO(b"MZ" + b"\x90" * 128)
     captured_contexts: list[object] = []
 
@@ -168,7 +171,7 @@ def test_frozen_exe_prefers_meipass_config_and_self_replaces_with_unicode_path(t
     monkeypatch.setattr(
         updater,
         "_spawn_exe_replacer",
-        lambda pid, src, dst: spawned.append((pid, src, dst)),
+        lambda pid, src, dst, *, parent_pid=None: spawned.append((pid, src, dst, parent_pid)),
     )
 
     ok_res = updater._apply_frozen_exe_update(cfg, current_exe=fake_exe, min_exe_bytes=32)
@@ -178,6 +181,7 @@ def test_frozen_exe_prefers_meipass_config_and_self_replaces_with_unicode_path(t
     assert len(spawned) == 1
     assert spawned[0][1] == app_dir / "ToolSlide.exe.new"
     assert spawned[0][2] == fake_exe
+    assert spawned[0][3] is not None
 
     assert len(captured_contexts) == 1
     assert isinstance(captured_contexts[0], updater.ssl.SSLContext)
@@ -187,7 +191,9 @@ def test_frozen_exe_prefers_meipass_config_and_self_replaces_with_unicode_path(t
     encoded_ps = updater._build_exe_replace_ps_command(1234, spawned[0][1], spawned[0][2])
     decoded_ps = base64.b64decode(encoded_ps).decode("utf-16le")
     assert "Thư mục Tiếng Việt" in decoded_ps
-    assert "Wait-Process -Id 1234" in decoded_ps
+    assert "$appPid = 1234" in decoded_ps
+    assert "Wait-Process -Id $appPid" in decoded_ps
+    assert re.search(r"\$pid\b", decoded_ps, re.IGNORECASE) is None
 
 
 def test_create_ssl_context_loads_verified_ca_bundle(monkeypatch):
@@ -213,3 +219,44 @@ def test_create_ssl_context_loads_verified_ca_bundle(monkeypatch):
     assert fallback_ctx.verify_mode == updater.ssl.CERT_REQUIRED
     assert fallback_ctx.check_hostname is True
     assert fallback_ctx.cert_store_stats()["x509_ca"] > 0
+
+
+def test_build_exe_replace_ps_command_uses_app_and_boot_pid_after_dst(tmp_path: Path):
+    import base64
+
+    staged = tmp_path / "ToolSlide.exe.new"
+    target = tmp_path / "ToolSlide.exe"
+    encoded = updater._build_exe_replace_ps_command(1111, staged, target, parent_pid=2222)
+    decoded = base64.b64decode(encoded).decode("utf-16le")
+
+    assert "$appPid = 1111" in decoded
+    assert "$bootPid = 2222" in decoded
+    assert re.search(r"\$pid\b", decoded, re.IGNORECASE) is None
+    assert decoded.index("$dst =") < decoded.index("$p.Path -eq $dst")
+    assert "$i -lt 40" in decoded
+
+
+def test_cleanup_stale_staged_exe_removes_leftover_file(tmp_path: Path):
+    fake_exe = tmp_path / "ToolSlide.exe"
+    staged = tmp_path / "ToolSlide.exe.new"
+    fake_exe.write_bytes(b"MZ" + b"0" * 32)
+    staged.write_bytes(b"stale-download")
+
+    assert updater.cleanup_stale_staged_exe(fake_exe) is True
+    assert not staged.exists()
+    assert fake_exe.exists()
+    assert updater.cleanup_stale_staged_exe(fake_exe) is False
+
+
+def test_safe_extract_zip_blocks_zip_slip_real_archive(tmp_path: Path):
+    evil_zip = tmp_path / "malicious.zip"
+    with zipfile.ZipFile(evil_zip, "w") as zf:
+        zf.writestr("../evil.txt", "pwned")
+
+    extract_dir = tmp_path / "extracted"
+    with zipfile.ZipFile(evil_zip, "r") as zf:
+        with pytest.raises(ValueError):
+            updater._safe_extract_zip(zf, extract_dir)
+
+    assert not (tmp_path / "evil.txt").exists()
+    assert not (extract_dir.parent / "evil.txt").exists()

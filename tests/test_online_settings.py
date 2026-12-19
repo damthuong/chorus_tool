@@ -94,6 +94,12 @@ def test_apps_script_file_contains_required_endpoints():
     for required in (
         "ROOT_FOLDER_ID",
         "WRITE_PIN",
+        "PropertiesService.getScriptProperties()",
+        "CacheService",
+        "getParents()",
+        "rate_limited",
+        "forbidden",
+        "allowed_bucket_folder_ids",
         "function doGet",
         "function doPost",
         'action === "ping"',
@@ -113,6 +119,8 @@ def test_apps_script_file_contains_required_endpoints():
         '"Powerpoint"',
     ):
         assert required in content, f"Expected {required!r} in {APPS_SCRIPT_PATH.name}"
+
+    assert "const WRITE_PIN =" not in content, "PIN must be read from Script Properties, not hardcoded"
 
 
 def test_app_config_loads_online_library_url_and_defaults_safely(tmp_path: Path):

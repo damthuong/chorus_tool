@@ -1,23 +1,87 @@
 /**
- * ToolSlide — Thư viện Online Google Drive (Google Apps Script Web App)
+ * ToolSlide — Kho Online Google Drive (Google Apps Script Web App)
  * Sử dụng thuần DriveApp (không cần bật Advanced Drive Service).
  *
- * HƯỚNG DẪN TRIỂN KHAI (5 BƯỚC):
+ * HƯỚNG DẪN TRIỂN KHAI / CẬP NHẬT (ĐÚNG THỨ TỰ):
  * 1. Tạo một thư mục gốc trên Google Drive (vd: "ToolSlide_Library"). Script sẽ tự động tạo/nhận diện cấu trúc:
  *    - Word/Songs (bài lẻ .docx) và Word/List (file ghép .docx)
  *    - Powerpoint/Songs (slide bài lẻ .pptx) và Powerpoint/List (slide ghép .pptx)
  *    Mở thư mục gốc trên trình duyệt, copy ID ở cuối đường dẫn URL (phần sau /folders/) và dán vào ROOT_FOLDER_ID bên dưới.
- * 2. Đặt mã PIN bảo vệ ghi file vào WRITE_PIN bên dưới (vd: "246810") rồi bấm Lưu (Ctrl+S).
- * 3. Bấm "Deploy" (Triển khai) -> "New deployment" (Tạo bản triển khai mới) -> chọn loại "Web app" (Ứng dụng web).
- * 4. Ở mục "Execute as" (Thực thi với tư cách) chọn "Me" (Tôi); ở mục "Who has access" (Ai có quyền truy cập) chọn "Anyone" (Bất kỳ ai).
- * 5. Bấm "Deploy", cấp quyền truy cập Drive cho script, copy "Web app URL" (/exec) và dán vào app_config.json (online_library_url) hoặc Cài đặt -> Thư viện Online trong ToolSlide.
+ * 2. Vào "Project Settings" (Cài đặt dự án) -> "Script Properties" (Thuộc tính tập lệnh),
+ *    thêm khóa `WRITE_PIN` với mã PIN mới (KHÔNG dán PIN thật vào mã nguồn).
+ * 3. Dán mã script mới này vào trình soạn thảo và bấm Lưu (Ctrl+S).
+ * 4. Bấm "Deploy" -> "Manage deployments" -> "Edit" -> "New version" -> "Deploy"
+ *    (Nếu triển khai lần đầu: "Deploy" -> "New deployment" -> chọn "Web app",
+ *    "Execute as": "Me", "Who has access": "Anyone" -> "Deploy").
+ * 5. Cấp quyền truy cập Drive cho script (nếu được hỏi), copy "Web app URL" (/exec) và dán vào
+ *    app_config.json (online_library_url) hoặc Cài đặt -> Kho Online trong ToolSlide.
  */
 
 const ROOT_FOLDER_ID = "1-1FGbQnmvfBW8M3fLVHbVKS9XL2WhLR5";
-const WRITE_PIN = "PASTE_WRITE_PIN_HERE";
+const WRITE_PIN_PROPERTY_KEY = "WRITE_PIN";
+const PIN_FAIL_CACHE_KEY = "pin_fail_count";
+const PIN_FAIL_MAX_ATTEMPTS = 5;
+const PIN_FAIL_TTL_SECONDS = 900; // 15 phút
+const ALLOWED_FOLDERS_CACHE_KEY = "allowed_bucket_folder_ids";
+const ALLOWED_FOLDERS_TTL_SECONDS = 300; // 5 phút
 
 const MIME_DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 const MIME_PPTX = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+
+function _getConfiguredWritePin() {
+  const raw = PropertiesService.getScriptProperties().getProperty(WRITE_PIN_PROPERTY_KEY);
+  const pin = String(raw || "").trim();
+  if (!pin || pin === "PASTE_WRITE_PIN_HERE") {
+    return "";
+  }
+  return pin;
+}
+
+function _getAllowedBucketFolderIds() {
+  const cache = CacheService.getScriptCache();
+  const cached = cache.get(ALLOWED_FOLDERS_CACHE_KEY);
+  if (cached) {
+    try {
+      const parsed = JSON.parse(cached);
+      if (parsed && typeof parsed === "object" && Object.keys(parsed).length > 0) {
+        return parsed;
+      }
+    } catch (err) {
+      // Cache lỗi định dạng -> tính lại bên dưới
+    }
+  }
+
+  const allowed = {};
+  const pairs = [
+    ["word", "songs"],
+    ["word", "list"],
+    ["ppt", "songs"],
+    ["ppt", "list"]
+  ];
+  pairs.forEach(function (pair) {
+    const folder = _getBucketFolder(pair[0], pair[1]);
+    allowed[folder.getId()] = true;
+  });
+
+  try {
+    cache.put(ALLOWED_FOLDERS_CACHE_KEY, JSON.stringify(allowed), ALLOWED_FOLDERS_TTL_SECONDS);
+  } catch (err) {
+    // Bỏ qua lỗi ghi cache, vẫn trả kết quả hợp lệ
+  }
+  return allowed;
+}
+
+function _isFileInAllowedFolders(file) {
+  const allowedIds = _getAllowedBucketFolderIds();
+  const parents = file.getParents();
+  while (parents.hasNext()) {
+    const parent = parents.next();
+    if (allowedIds[parent.getId()]) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function _jsonResponse(payload) {
   return ContentService
@@ -175,6 +239,13 @@ function doGet(e) {
       if (file.isTrashed()) {
         return _jsonResponse({ ok: false, error: "File đã bị xóa." });
       }
+      if (!_isFileInAllowedFolders(file)) {
+        return _jsonResponse({
+          ok: false,
+          code: "forbidden",
+          error: "Không có quyền truy cập file ngoài Kho Online."
+        });
+      }
       const blob = file.getBlob();
       return _jsonResponse({
         ok: true,
@@ -192,6 +263,9 @@ function doGet(e) {
       const file = DriveApp.getFileById(fileId);
       if (file.isTrashed()) {
         return _jsonResponse({ ok: false, error: "no_thumbnail" });
+      }
+      if (!_isFileInAllowedFolders(file)) {
+        return _jsonResponse({ ok: false, code: "forbidden", error: "no_thumbnail" });
       }
       const thumbBlob = file.getThumbnail();
       if (!thumbBlob) {
@@ -223,14 +297,30 @@ function doPost(e) {
       return _jsonResponse({ ok: false, error: "Action không hợp lệ: " + action });
     }
 
+    // Ghi chú thiết kế: CacheService.getScriptCache() dùng bộ đếm chung cho toàn Web App,
+    // nên nếu bị spam sai PIN liên tiếp 5 lần sẽ tạm khóa ghi 15 phút cho mọi người
+    // (chấp nhận được ở quy mô hiện tại vì Apps Script Web App không lấy được IP client).
+    const cache = CacheService.getScriptCache();
+    const failCount = parseInt(cache.get(PIN_FAIL_CACHE_KEY) || "0", 10) || 0;
+    if (failCount >= PIN_FAIL_MAX_ATTEMPTS) {
+      return _jsonResponse({
+        ok: false,
+        code: "rate_limited",
+        error: "Nhập sai mã PIN quá nhiều lần. Vui lòng thử lại sau 15 phút."
+      });
+    }
+
+    const configuredPin = _getConfiguredWritePin();
     const pin = String(payload.pin || "");
-    if (!WRITE_PIN || WRITE_PIN === "PASTE_WRITE_PIN_HERE" || pin !== WRITE_PIN) {
+    if (!configuredPin || pin !== configuredPin) {
+      cache.put(PIN_FAIL_CACHE_KEY, String(failCount + 1), PIN_FAIL_TTL_SECONDS);
       return _jsonResponse({
         ok: false,
         code: "invalid_pin",
         error: "Sai mã ghi file (PIN)."
       });
     }
+    cache.remove(PIN_FAIL_CACHE_KEY);
 
     const cfg = _getKindConfig(payload.kind);
     const bucketCfg = _normalizeBucket(payload.bucket);

@@ -4,7 +4,9 @@ with optional unified Slide Master override."""
 from __future__ import annotations
 
 import gc
+import os
 import shutil
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
@@ -322,22 +324,20 @@ def merge_presentations(
             raise FileNotFoundError(f"Không tìm thấy ảnh nền đã chọn: {background_image}")
         background_image_path = background_image
 
-    same_as_source = any(out.resolve() == f for f in files)
-    working_out = out.with_name(f".__tmp_merge_{out.stem}.pptx") if same_as_source else out
+    if out.exists():
+        # Verify early that destination file is not locked (e.g. open in PowerPoint)
+        with out.open("r+b"):
+            pass
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    working_out = out.with_name(f".__tmp_merge_{out.stem}_{uuid.uuid4().hex[:8]}.pptx")
 
     total = len(files)
     if progress_callback:
         progress_callback(0, total, f"Đang chuẩn bị ghép {total} file...")
 
-    if files[0].suffix.lower() == ".pptx":
-        shutil.copy2(files[0], working_out)
-        if progress_callback:
-            progress_callback(1, total, f"Đã nạp file 1/{total}: {files[0].name}")
-        remaining_files = files[1:]
-        need_save_first = False
-    else:
-        remaining_files = files[1:]
-        need_save_first = True
+    remaining_files = files[1:]
+    need_save_first = files[0].suffix.lower() != ".pptx"
 
     def _merge_job(ppt_app) -> None:
         first_pres = None
@@ -409,15 +409,23 @@ def merge_presentations(
                         pass
             gc.collect()
 
-    try:
-        if need_save_first or remaining_files or master_override is not None or background_image_path is not None:
-            run_in_ppt_worker(_merge_job)
+    com_timeout = max(120.0, 60.0 + 45.0 * len(files))
 
-        if same_as_source:
-            shutil.move(str(working_out), str(out))
+    try:
+        if not need_save_first:
+            shutil.copy2(files[0], working_out)
+            if progress_callback:
+                progress_callback(1, total, f"Đã nạp file 1/{total}: {files[0].name}")
+
+        if need_save_first or remaining_files or master_override is not None or background_image_path is not None:
+            run_in_ppt_worker(_merge_job, timeout=com_timeout)
+
+        os.replace(str(working_out), str(out))
     except Exception:
-        if same_as_source:
+        try:
             working_out.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise
 
     return out
