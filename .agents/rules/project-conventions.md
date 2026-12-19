@@ -34,9 +34,12 @@ description: Quy chuẩn kỹ thuật và định dạng cho 3 tính năng Lời
 - Dùng `pywin32` PowerPoint COM Automation qua `core/ppt_worker.py` (1 tiến trình `POWERPNT.EXE` duy nhất, dọn sạch trong `try...finally`), luôn giữ nguyên 100% theme & background gốc từng file hoặc áp nền chung từ slide đầu / file PowerPoint hay ảnh ngoài.
 - Tự thu gọn dải preview sau khi chọn nền và tự mở lại khi không còn nền nào được chọn (cả Tab 2 & Tab 3).
 
-## 5. Nguyên Tắc Bảo Toàn Tính Năng (Bắt Buộc)
-- **Cô lập theo module & tab:** Không tạo phụ thuộc chéo làm thay đổi ở tab này ảnh hưởng tab khác.
-- **Không phá vỡ tính năng sẵn có:** Chỉ chỉnh sửa đúng phạm vi yêu cầu, chạy lại toàn bộ bộ test (`pytest`) của tất cả các tính năng hiện có trước khi báo hoàn thành.
+## 5. Nguyên Tắc Bảo Toàn Tính Năng & Kiểm Thử (Bắt Buộc)
+- **Cô lập theo module & tab:** Không tạo phụ thuộc chéo làm thay đổi ở tab này ảnh hưởng tab khác; chỉ chỉnh sửa đúng phạm vi yêu cầu, không phá vỡ tính năng sẵn có.
+- **Phạm vi kiểm thử theo ngữ cảnh:**
+  - Khi **thêm, xóa hoặc sửa một tính năng**: chỉ chạy kiểm thử các function / test case **liên quan trực tiếp đến tính năng đó**.
+  - Khi **build app `.exe`**: bắt buộc chạy kiểm thử **toàn bộ** bộ test (`.\.venv\Scripts\pytest.exe -v`).
+- **Tiêu chuẩn viết test case:** Test case tạo mới **phải khởi chạy app thực tế và thao tác trực tiếp trên app** (tương tác UI/widget thật, kiểm tra hành vi và kết quả thực tế), tuyệt đối không mock sơ sài hay mặc định cho đúng.
 
 ## 6. Đóng Gói `.exe` & Phát Hành Bản Mới
 - Chỉ đóng gói `.exe` bằng `PyInstaller` khi người dùng xác nhận ổn hoặc ra lệnh rõ ràng.
