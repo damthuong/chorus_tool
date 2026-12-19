@@ -340,3 +340,109 @@ def test_settings_dialog_saves_online_config_and_tests_connection(tmp_path: Path
             except Exception:
                 pass
 
+
+def test_online_dialog_switches_between_songs_and_list_buckets(tmp_path: Path):
+    song_bytes = _make_pptx_bytes("Bài Lẻ 1")
+    list_bytes = _make_pptx_bytes("Chương Trình CN")
+
+    with FakeAppsScriptServer(pin="123456") as server:
+        server.add_file("ppt", "Bai_Le_1.pptx", song_bytes, bucket="songs")
+        server.add_file("ppt", "Chuong_Trinh_CN.pptx", list_bytes, bucket="list")
+
+        client = DriveLibraryClient(server.url, pin="123456", cache_root=tmp_path / "cache")
+        received_paths: list[Path] = []
+
+        root = ctk.CTk()
+        root.withdraw()
+        try:
+            dlg = OnlineLibraryDialog(
+                root,
+                kind="ppt",
+                bucket="songs",
+                client=client,
+                on_confirm=lambda paths: received_paths.extend(paths),
+            )
+            _pump(root, lambda: len(dlg._row_widgets) == 1)
+            assert dlg.seg_bucket.get() == "Bài lẻ (Songs)"
+            assert [e.name for e in dlg._all_entries] == ["Bai_Le_1.pptx"]
+
+            # Select a row in Songs, then switch to List -> selection clears and List entries load
+            dlg._row_widgets[0]["checkbox"].toggle()
+            _pump(root, lambda: len(dlg._selected_ids) == 1)
+
+            dlg.seg_bucket.set("File ghép (List)")
+            dlg._on_bucket_changed("File ghép (List)")
+            _pump(
+                root,
+                lambda: len(dlg._all_entries) == 1
+                and dlg._all_entries[0].name == "Chuong_Trinh_CN.pptx"
+                and len(dlg._row_widgets) == 1,
+            )
+            assert len(dlg._selected_ids) == 0
+
+            # Retheme open dialog cleanly (includes seg_bucket)
+            dlg.apply_theme()
+            root.update_idletasks()
+
+            dlg._row_widgets[0]["checkbox"].toggle()
+            _pump(root, lambda: len(dlg._selected_ids) == 1)
+            dlg.btn_confirm.invoke()
+            _pump(root, lambda: len(received_paths) == 1)
+            assert received_paths[0].read_bytes() == list_bytes
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+
+def test_app_falls_back_to_app_config_online_url_and_allows_override(tmp_path: Path, monkeypatch):
+    from core.updater import AppConfig
+    import ui.app as app_module
+
+    with FakeAppsScriptServer(pin="123456") as shared_server, FakeAppsScriptServer(pin="999999") as custom_server:
+        shared_server.add_file("word", "Shared.docx", b"shared", bucket="songs")
+        shared_server.add_file("ppt", "Shared_List.pptx", _make_pptx_bytes("Shared"), bucket="list")
+
+        monkeypatch.setattr(
+            app_module,
+            "load_app_config",
+            lambda: AppConfig(online_library_url=shared_server.url),
+        )
+
+        app = ToolSlideApp(initial_settings=UserSettings(word_output_dir=str(tmp_path)))
+        app.withdraw()
+        try:
+            app.update_idletasks()
+            assert app._effective_online_url() == shared_server.url
+            assert app.chord_tab._online_url == shared_server.url
+            assert app.slide_tab is not None and app.slide_tab._online_url == shared_server.url
+            assert app.ppt_tab is not None and app.ppt_tab._online_url == shared_server.url
+
+            # SettingsDialog shows shared placeholder and tests shared URL even when entry is blank
+            app.btn_settings.invoke()
+            app.update()
+            dlg = app._settings_dialog
+            assert dlg is not None
+            assert dlg.entry_online_url.get() == ""
+            assert "app_config.json" in str(dlg.entry_online_url.cget("placeholder_text"))
+
+            dlg.btn_test_online.invoke()
+            _pump(
+                app,
+                lambda: "1 file Word" in dlg.lbl_online_status.cget("text")
+                and "1 file PPT" in dlg.lbl_online_status.cget("text"),
+            )
+
+            # Entering a custom URL overrides app_config.json
+            dlg.entry_online_url.insert(0, custom_server.url)
+            dlg._save()
+            app.update()
+            assert app._effective_online_url() == custom_server.url
+            assert app.chord_tab._online_url == custom_server.url
+        finally:
+            try:
+                app.destroy()
+            except Exception:
+                pass
+

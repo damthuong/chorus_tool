@@ -36,6 +36,10 @@ def _normalize_name(name: str) -> str:
     return unicodedata.normalize("NFC", str(name or "").strip()).lower()
 
 
+def _normalize_bucket(bucket: str | None) -> str:
+    return "list" if str(bucket or "").strip().lower() == "list" else "songs"
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
@@ -48,6 +52,7 @@ class _StoredFile:
     content: bytes
     modified_time: str
     thumbnail_bytes: bytes | None
+    bucket: str = "songs"
     trashed: bool = False
 
 
@@ -176,12 +181,14 @@ class FakeAppsScriptServer:
         name: str,
         content: bytes,
         *,
+        bucket: str = "songs",
         modified_time: str | None = None,
         thumbnail_bytes: bytes | None = None,
     ) -> str:
         norm_kind = str(kind or "").strip().lower()
         if norm_kind not in _KIND_CONFIG:
             raise ValueError(f"Unsupported kind: {kind}")
+        norm_bucket = _normalize_bucket(bucket)
         with self._lock:
             file_id = self._next_id()
             thumb = DEFAULT_THUMBNAIL_PNG if thumbnail_bytes is None else (thumbnail_bytes or None)
@@ -192,6 +199,7 @@ class FakeAppsScriptServer:
                 content=bytes(content),
                 modified_time=modified_time or _utc_now_iso(),
                 thumbnail_bytes=thumb,
+                bucket=norm_bucket,
             )
             return file_id
 
@@ -210,11 +218,14 @@ class FakeAppsScriptServer:
             if thumbnail_bytes is not None:
                 record.thumbnail_bytes = thumbnail_bytes or None
 
-    def add_raw_other_file(self, kind: str, name: str, content: bytes) -> str:
+    def add_raw_other_file(
+        self, kind: str, name: str, content: bytes, *, bucket: str = "songs"
+    ) -> str:
         """Add an arbitrary non-matching file (e.g. .pdf) to test strict filtering."""
         norm_kind = str(kind or "").strip().lower()
         if norm_kind not in _KIND_CONFIG:
             raise ValueError(f"Unsupported kind: {kind}")
+        norm_bucket = _normalize_bucket(bucket)
         with self._lock:
             file_id = self._next_id()
             self._files[file_id] = _StoredFile(
@@ -224,6 +235,7 @@ class FakeAppsScriptServer:
                 content=bytes(content),
                 modified_time=_utc_now_iso(),
                 thumbnail_bytes=None,
+                bucket=norm_bucket,
             )
             return file_id
 
@@ -232,21 +244,26 @@ class FakeAppsScriptServer:
         return {
             "id": record.id,
             "name": record.name,
+            "bucket": record.bucket,
             "size": len(record.content),
             "modified_time": record.modified_time,
             "download_url": f"{origin}/direct-download/{record.id}",
             "thumbnail_url": f"{origin}/direct-thumb/{record.id}",
         }
 
-    def _list_valid_files(self, kind: str) -> list[_StoredFile]:
+    def _list_valid_files(self, kind: str, bucket: str | None = None) -> list[_StoredFile]:
         cfg = _KIND_CONFIG.get(kind)
         if cfg is None:
             raise ValueError(f"Loại thư viện không hợp lệ: {kind}")
         ext = cfg["ext"]
+        norm_bucket = _normalize_bucket(bucket) if bucket is not None else None
         items = [
             f
             for f in self._files.values()
-            if not f.trashed and f.kind == kind and f.name.lower().endswith(ext)
+            if not f.trashed
+            and f.kind == kind
+            and (norm_bucket is None or f.bucket == norm_bucket)
+            and f.name.lower().endswith(ext)
         ]
         items.sort(key=lambda f: f.name.lower())
         return items
@@ -282,17 +299,26 @@ class FakeAppsScriptServer:
         action = str(params.get("action") or "").strip()
         with self._lock:
             if action == "ping":
+                word_songs = len(self._list_valid_files("word", "songs"))
+                word_list = len(self._list_valid_files("word", "list"))
+                ppt_songs = len(self._list_valid_files("ppt", "songs"))
+                ppt_list = len(self._list_valid_files("ppt", "list"))
                 return {
                     "ok": True,
-                    "word_count": len(self._list_valid_files("word")),
-                    "ppt_count": len(self._list_valid_files("ppt")),
+                    "word_count": word_songs + word_list,
+                    "ppt_count": ppt_songs + ppt_list,
+                    "word_songs_count": word_songs,
+                    "word_list_count": word_list,
+                    "ppt_songs_count": ppt_songs,
+                    "ppt_list_count": ppt_list,
                 }
 
             if action == "list":
                 kind = str(params.get("kind") or "word").strip().lower()
                 if kind not in _KIND_CONFIG:
                     return {"ok": False, "error": f"Loại thư viện không hợp lệ: {kind}"}
-                files = [self._serialize_file(f) for f in self._list_valid_files(kind)]
+                bucket = _normalize_bucket(params.get("bucket"))
+                files = [self._serialize_file(f) for f in self._list_valid_files(kind, bucket)]
                 return {"ok": True, "files": files}
 
             if action == "download":
@@ -348,6 +374,7 @@ class FakeAppsScriptServer:
             cfg = _KIND_CONFIG.get(kind)
             if cfg is None:
                 return {"ok": False, "error": f"Loại thư viện không hợp lệ: {kind}"}
+            bucket = _normalize_bucket(payload.get("bucket"))
 
             raw_name = str(payload.get("filename") or "").strip()
             filename = raw_name.replace("\\", "/").split("/")[-1]
@@ -366,7 +393,10 @@ class FakeAppsScriptServer:
             matches = [
                 f
                 for f in self._files.values()
-                if not f.trashed and f.kind == kind and _normalize_name(f.name) == target_norm
+                if not f.trashed
+                and f.kind == kind
+                and f.bucket == bucket
+                and _normalize_name(f.name) == target_norm
             ]
 
             if matches and not overwrite:
@@ -377,6 +407,7 @@ class FakeAppsScriptServer:
                     "existing": {
                         "id": existing.id,
                         "name": existing.name,
+                        "bucket": existing.bucket,
                         "size": len(existing.content),
                         "modified_time": existing.modified_time,
                     },
@@ -394,6 +425,7 @@ class FakeAppsScriptServer:
                 content=data,
                 modified_time=_utc_now_iso(),
                 thumbnail_bytes=DEFAULT_THUMBNAIL_PNG,
+                bucket=bucket,
             )
             self._files[new_id] = created
             return {"ok": True, "file": self._serialize_file(created)}

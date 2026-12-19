@@ -18,6 +18,17 @@ from ui import theme
 _PREVIEW_THUMB_W = 380
 _PREVIEW_THUMB_H = 214
 
+BUCKET_LABEL_SONGS = "Bài lẻ (Songs)"
+BUCKET_LABEL_LIST = "File ghép (List)"
+_BUCKET_TO_LABEL = {
+    "songs": BUCKET_LABEL_SONGS,
+    "list": BUCKET_LABEL_LIST,
+}
+_LABEL_TO_BUCKET = {
+    BUCKET_LABEL_SONGS: "songs",
+    BUCKET_LABEL_LIST: "list",
+}
+
 
 def _format_file_size(size_bytes: int) -> str:
     """Format byte counts into concise human-readable labels (B, KB, MB)."""
@@ -261,6 +272,7 @@ def upload_files_with_confirmation(
     items: list[tuple[Path, str]],
     *,
     prompt_fn: Callable[[str, int], str] | None = None,
+    bucket: str = "songs",
 ) -> tuple[int, int, list[str]]:
     """Upload multiple local files to Online Drive with explicit overwrite confirmation.
 
@@ -284,6 +296,7 @@ def upload_files_with_confirmation(
             local_path,
             filename=target_filename,
             overwrite=overwrite_all,
+            bucket=bucket,
         )
 
         if res.ok or res.status == "uploaded":
@@ -302,6 +315,7 @@ def upload_files_with_confirmation(
                     local_path,
                     filename=target_filename,
                     overwrite=True,
+                    bucket=bucket,
                 )
                 if retry_res.ok or retry_res.status == "uploaded":
                     uploaded_count += 1
@@ -319,6 +333,7 @@ def upload_files_with_confirmation(
                     local_path,
                     filename=target_filename,
                     overwrite=True,
+                    bucket=bucket,
                 )
                 if retry_res.ok or retry_res.status == "uploaded":
                     uploaded_count += 1
@@ -361,9 +376,11 @@ class OnlineLibraryDialog(ctk.CTkToplevel):
         client: DriveLibraryClient,
         on_confirm: Callable[[list[Path]], None],
         on_preview_ppt: Callable[[Path], None] | None = None,
+        bucket: str = "songs",
     ) -> None:
         super().__init__(master)
         self._kind = str(kind or "").strip().lower()
+        self._bucket = "list" if str(bucket or "").strip().lower() == "list" else "songs"
         self._client = client
         self._on_confirm = on_confirm
         self._on_preview_ppt = on_preview_ppt
@@ -478,7 +495,24 @@ class OnlineLibraryDialog(ctk.CTkToplevel):
             corner_radius=theme.RADIUS,
         )
         self._top_bar.grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 10))
-        self._top_bar.grid_columnconfigure(0, weight=1)
+        self._top_bar.grid_columnconfigure(1, weight=1)
+
+        self.seg_bucket = ctk.CTkSegmentedButton(
+            self._top_bar,
+            values=[BUCKET_LABEL_SONGS, BUCKET_LABEL_LIST],
+            font=(theme.FONT_UI, 12, "bold"),
+            fg_color=theme.BG_SUBTLE,
+            selected_color=theme.BG_SURFACE,
+            selected_hover_color=theme.BG_SURFACE,
+            unselected_color=theme.BG_SUBTLE,
+            unselected_hover_color=theme.BG_HOVER,
+            text_color=theme.TEXT_PRIMARY,
+            border_width=2,
+            height=34,
+            command=self._on_bucket_changed,
+        )
+        self.seg_bucket.set(_BUCKET_TO_LABEL[self._bucket])
+        self.seg_bucket.grid(row=0, column=0, padx=(12, 8), pady=10)
 
         self.entry_search = ctk.CTkEntry(
             self._top_bar,
@@ -491,7 +525,7 @@ class OnlineLibraryDialog(ctk.CTkToplevel):
             placeholder_text_color=theme.TEXT_MUTED,
             corner_radius=6,
         )
-        self.entry_search.grid(row=0, column=0, sticky="ew", padx=(12, 8), pady=10)
+        self.entry_search.grid(row=0, column=1, sticky="ew", padx=(0, 8), pady=10)
         # Bind on both inner tk.Entry (via CTkEntry.bind) and outer frame (for event_generate)
         self.entry_search.bind("<KeyRelease>", self._on_search_key_release)
         tk.Frame.bind(self.entry_search, "<KeyRelease>", self._on_search_key_release, add="+")
@@ -510,7 +544,7 @@ class OnlineLibraryDialog(ctk.CTkToplevel):
             corner_radius=6,
             command=self._load_entries,
         )
-        self.btn_refresh.grid(row=0, column=1, padx=(0, 10), pady=10)
+        self.btn_refresh.grid(row=0, column=2, padx=(0, 10), pady=10)
 
         self.lbl_status = ctk.CTkLabel(
             self._top_bar,
@@ -519,7 +553,7 @@ class OnlineLibraryDialog(ctk.CTkToplevel):
             text_color=theme.TEXT_SECONDARY,
             anchor="e",
         )
-        self.lbl_status.grid(row=0, column=2, sticky="e", padx=(0, 12), pady=10)
+        self.lbl_status.grid(row=0, column=3, sticky="e", padx=(0, 12), pady=10)
 
     def _build_body(self) -> None:
         self._body = ctk.CTkFrame(self, fg_color="transparent")
@@ -700,15 +734,37 @@ class OnlineLibraryDialog(ctk.CTkToplevel):
         )
         self.btn_confirm.pack(side="left")
 
+    def _on_bucket_changed(self, value: str) -> None:
+        new_bucket = _LABEL_TO_BUCKET.get(value, "songs")
+        if new_bucket == self._bucket:
+            return
+        if self._is_busy:
+            self.seg_bucket.set(_BUCKET_TO_LABEL[self._bucket])
+            return
+        self._bucket = new_bucket
+        self._selected_ids.clear()
+        self._active_preview_entry = None
+        self._preview_gen += 1
+        self._lbl_preview_title.configure(text="Xem trước")
+        if self._kind == "ppt":
+            self._set_ppt_preview_image(None, "Chọn một bài để xem trước")
+            if self.btn_preview_all_slides is not None:
+                self.btn_preview_all_slides.configure(state="disabled")
+        else:
+            self._set_word_preview_text("Chọn một bài để xem trước lời nhạc...")
+        self._update_selection_ui()
+        self._load_entries()
+
     def _load_entries(self) -> None:
         self._list_gen += 1
         gen = self._list_gen
+        bucket = self._bucket
         self.btn_refresh.configure(state="disabled")
         self.lbl_status.configure(text="Đang tải danh sách...", text_color=theme.TEXT_SECONDARY)
 
         def _worker() -> None:
             try:
-                entries = self._client.list_files(self._kind)
+                entries = self._client.list_files(self._kind, bucket=bucket)
             except Exception as exc:
                 err_msg = str(exc) or "Không thể tải danh sách file online."
                 self._safe_after(lambda: self._on_entries_error(gen, err_msg))
@@ -1058,6 +1114,7 @@ class OnlineLibraryDialog(ctk.CTkToplevel):
         for frame in (self._top_bar, self._list_card, self._preview_card, self._bottom_bar):
             frame.configure(fg_color=theme.BG_SURFACE, border_color=theme.BORDER_LIGHT)
 
+        theme.sync_segmented_button_theme(self.seg_bucket)
         self.entry_search.configure(
             fg_color=theme.BG_EDITOR,
             border_color=theme.BORDER,

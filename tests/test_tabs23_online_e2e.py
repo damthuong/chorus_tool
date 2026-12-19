@@ -187,15 +187,16 @@ def test_tab3_online_save_target_uploads_and_confirms_overwrite(tmp_path: Path, 
             assert len(captured_alerts) == 1
             assert "Online" in captured_alerts[0][1] or "Online" in captured_alerts[0][2]
 
-            # Valid Online-only merge -> uploads to server, Local dir stays untouched
+            # Valid Online-only merge -> uploads to ppt/list bucket on server, Local dir stays untouched
             tab.set_online_config(server.url, "123456")
             tab.btn_merge.invoke()
             client = DriveLibraryClient(server.url, pin="123456", cache_root=tmp_path / "verify_cache")
             _pump(
                 app,
                 lambda: not tab._is_busy
-                and any(e.name == "Chuong_trinh_CN.pptx" for e in client.list_files("ppt")),
+                and any(e.name == "Chuong_trinh_CN.pptx" for e in client.list_files("ppt", bucket="list")),
             )
+            assert client.list_files("ppt", bucket="songs") == []
             assert list(local_dir.iterdir()) == []
 
             # Second Online-only merge with same name -> skip must NOT report green success
@@ -278,15 +279,16 @@ def test_tab2_online_save_target_validates_config_and_uploads(tmp_path: Path, mo
             assert len(captured_alerts) == 1
             assert "Online" in captured_alerts[0][1] or "Online" in captured_alerts[0][2]
 
-            # Online-only export -> uploads to powerpoint folder on server, Local dir stays empty
+            # Online-only export -> uploads to ppt/songs bucket on server, Local dir stays empty
             tab.set_online_config(server.url, "123456")
             tab.btn_create_ppt.invoke()
             client = DriveLibraryClient(server.url, pin="123456", cache_root=tmp_path / "verify_cache")
             _pump(
                 app,
                 lambda: not tab._is_busy
-                and any(e.name == "Aba Cha Yêu Ơi.pptx" for e in client.list_files("ppt")),
+                and any(e.name == "Aba Cha Yêu Ơi.pptx" for e in client.list_files("ppt", bucket="songs")),
             )
+            assert client.list_files("ppt", bucket="list") == []
             assert list(local_dir.iterdir()) == []
 
             # Export with Online-only + cancel -> neutral status, NOT green success

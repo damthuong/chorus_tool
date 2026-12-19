@@ -3,15 +3,17 @@
  * Sử dụng thuần DriveApp (không cần bật Advanced Drive Service).
  *
  * HƯỚNG DẪN TRIỂN KHAI (5 BƯỚC):
- * 1. Tạo một thư mục gốc trên Google Drive (vd: "ToolSlide_Library"), bên trong tạo sẵn 2 thư mục con: "word" và "powerpoint".
+ * 1. Tạo một thư mục gốc trên Google Drive (vd: "ToolSlide_Library"). Script sẽ tự động tạo/nhận diện cấu trúc:
+ *    - Word/Songs (bài lẻ .docx) và Word/List (file ghép .docx)
+ *    - Powerpoint/Songs (slide bài lẻ .pptx) và Powerpoint/List (slide ghép .pptx)
  *    Mở thư mục gốc trên trình duyệt, copy ID ở cuối đường dẫn URL (phần sau /folders/) và dán vào ROOT_FOLDER_ID bên dưới.
  * 2. Đặt mã PIN bảo vệ ghi file vào WRITE_PIN bên dưới (vd: "246810") rồi bấm Lưu (Ctrl+S).
  * 3. Bấm "Deploy" (Triển khai) -> "New deployment" (Tạo bản triển khai mới) -> chọn loại "Web app" (Ứng dụng web).
  * 4. Ở mục "Execute as" (Thực thi với tư cách) chọn "Me" (Tôi); ở mục "Who has access" (Ai có quyền truy cập) chọn "Anyone" (Bất kỳ ai).
- * 5. Bấm "Deploy", cấp quyền truy cập Drive cho script, copy "Web app URL" (/exec) và dán vào phần Cài đặt -> Thư viện Online trong ToolSlide.
+ * 5. Bấm "Deploy", cấp quyền truy cập Drive cho script, copy "Web app URL" (/exec) và dán vào app_config.json (online_library_url) hoặc Cài đặt -> Thư viện Online trong ToolSlide.
  */
 
-const ROOT_FOLDER_ID = "PASTE_ROOT_FOLDER_ID_HERE";
+const ROOT_FOLDER_ID = "1-1FGbQnmvfBW8M3fLVHbVKS9XL2WhLR5";
 const WRITE_PIN = "PASTE_WRITE_PIN_HERE";
 
 const MIME_DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
@@ -38,12 +40,20 @@ function _normalizeName(name) {
 function _getKindConfig(kind) {
   const normalized = String(kind || "").trim().toLowerCase();
   if (normalized === "word") {
-    return { kind: "word", folderName: "word", ext: ".docx", mimeType: MIME_DOCX };
+    return { kind: "word", folderName: "Word", ext: ".docx", mimeType: MIME_DOCX };
   }
   if (normalized === "ppt") {
-    return { kind: "ppt", folderName: "powerpoint", ext: ".pptx", mimeType: MIME_PPTX };
+    return { kind: "ppt", folderName: "Powerpoint", ext: ".pptx", mimeType: MIME_PPTX };
   }
   throw new Error("Loại thư viện không hợp lệ: " + kind);
+}
+
+function _normalizeBucket(bucket) {
+  const normalized = String(bucket || "songs").trim().toLowerCase();
+  if (normalized === "list") {
+    return { bucket: "list", folderName: "List" };
+  }
+  return { bucket: "songs", folderName: "Songs" };
 }
 
 function _getRootFolder() {
@@ -53,25 +63,32 @@ function _getRootFolder() {
   return DriveApp.getFolderById(ROOT_FOLDER_ID);
 }
 
-function _getKindFolder(kind) {
-  const cfg = _getKindConfig(kind);
-  const root = _getRootFolder();
-  const targetLower = cfg.folderName.toLowerCase();
-  const folders = root.getFolders();
+function _getOrCreateSubfolder(parent, name) {
+  const targetLower = String(name || "").trim().toLowerCase();
+  const folders = parent.getFolders();
   while (folders.hasNext()) {
     const folder = folders.next();
     if (!folder.isTrashed() && folder.getName().trim().toLowerCase() === targetLower) {
       return folder;
     }
   }
-  return root.createFolder(cfg.folderName);
+  return parent.createFolder(name);
 }
 
-function _serializeFile(file) {
+function _getBucketFolder(kind, bucket) {
+  const cfg = _getKindConfig(kind);
+  const bucketCfg = _normalizeBucket(bucket);
+  const kindFolder = _getOrCreateSubfolder(_getRootFolder(), cfg.folderName);
+  return _getOrCreateSubfolder(kindFolder, bucketCfg.folderName);
+}
+
+function _serializeFile(file, bucket) {
   const id = file.getId();
+  const bucketCfg = _normalizeBucket(bucket);
   return {
     id: id,
     name: file.getName(),
+    bucket: bucketCfg.bucket,
     size: file.getSize(),
     modified_time: file.getLastUpdated().toISOString(),
     download_url: "https://drive.google.com/uc?export=download&id=" + encodeURIComponent(id),
@@ -79,9 +96,9 @@ function _serializeFile(file) {
   };
 }
 
-function _countKindFiles(kind) {
+function _countBucketFiles(kind, bucket) {
   const cfg = _getKindConfig(kind);
-  const folder = _getKindFolder(cfg.kind);
+  const folder = _getBucketFolder(cfg.kind, bucket);
   const files = folder.getFiles();
   let count = 0;
 
@@ -94,9 +111,10 @@ function _countKindFiles(kind) {
   return count;
 }
 
-function _listKindFiles(kind) {
+function _listBucketFiles(kind, bucket) {
   const cfg = _getKindConfig(kind);
-  const folder = _getKindFolder(cfg.kind);
+  const bucketCfg = _normalizeBucket(bucket);
+  const folder = _getBucketFolder(cfg.kind, bucketCfg.bucket);
   const files = folder.getFiles();
   const result = [];
 
@@ -109,7 +127,7 @@ function _listKindFiles(kind) {
     if (!name.toLowerCase().endsWith(cfg.ext)) {
       continue;
     }
-    result.push(_serializeFile(file));
+    result.push(_serializeFile(file, bucketCfg.bucket));
   }
 
   result.sort(function (a, b) {
@@ -124,20 +142,27 @@ function doGet(e) {
     const action = String(params.action || "").trim();
 
     if (action === "ping") {
-      const wordCount = _countKindFiles("word");
-      const pptCount = _countKindFiles("ppt");
+      const wordSongsCount = _countBucketFiles("word", "songs");
+      const wordListCount = _countBucketFiles("word", "list");
+      const pptSongsCount = _countBucketFiles("ppt", "songs");
+      const pptListCount = _countBucketFiles("ppt", "list");
       return _jsonResponse({
         ok: true,
-        word_count: wordCount,
-        ppt_count: pptCount
+        word_count: wordSongsCount + wordListCount,
+        ppt_count: pptSongsCount + pptListCount,
+        word_songs_count: wordSongsCount,
+        word_list_count: wordListCount,
+        ppt_songs_count: pptSongsCount,
+        ppt_list_count: pptListCount
       });
     }
 
     if (action === "list") {
       const kind = String(params.kind || "word").trim().toLowerCase();
+      const bucketCfg = _normalizeBucket(params.bucket);
       return _jsonResponse({
         ok: true,
-        files: _listKindFiles(kind)
+        files: _listBucketFiles(kind, bucketCfg.bucket)
       });
     }
 
@@ -208,6 +233,7 @@ function doPost(e) {
     }
 
     const cfg = _getKindConfig(payload.kind);
+    const bucketCfg = _normalizeBucket(payload.bucket);
     const rawName = String(payload.filename || "").trim();
     const filename = rawName.split(/[\\/]/).pop();
     if (!filename || !filename.toLowerCase().endsWith(cfg.ext)) {
@@ -232,7 +258,7 @@ function doPost(e) {
     }
 
     try {
-      const folder = _getKindFolder(cfg.kind);
+      const folder = _getBucketFolder(cfg.kind, bucketCfg.bucket);
       const targetNorm = _normalizeName(filename);
       const matches = [];
       const existingFiles = folder.getFiles();
@@ -252,6 +278,7 @@ function doPost(e) {
           existing: {
             id: existing.getId(),
             name: existing.getName(),
+            bucket: bucketCfg.bucket,
             size: existing.getSize(),
             modified_time: existing.getLastUpdated().toISOString()
           }
@@ -268,7 +295,7 @@ function doPost(e) {
 
       return _jsonResponse({
         ok: true,
-        file: _serializeFile(created)
+        file: _serializeFile(created, bucketCfg.bucket)
       });
     } finally {
       lock.releaseLock();

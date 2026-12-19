@@ -2383,6 +2383,7 @@ class SongSlideTab(ctk.CTkFrame):
                         "ppt",
                         upload_items,
                         prompt_fn=marshaled_prompt,
+                        bucket="songs",
                     )
 
                 self._safe_after(

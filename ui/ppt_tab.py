@@ -936,6 +936,7 @@ class PowerPointMergeTab(ctk.CTkFrame):
         self._online_dialog = OnlineLibraryDialog(
             self,
             kind="ppt",
+            bucket="songs",
             client=client,
             on_confirm=self._add_downloaded_online_files,
             on_preview_ppt=self._preview_single_pptx_path,
@@ -1983,6 +1984,7 @@ class PowerPointMergeTab(ctk.CTkFrame):
                         "ppt",
                         [(result, result.name)],
                         prompt_fn=marshaled_prompt,
+                        bucket="list",
                     )
                 self._safe_after(
                     lambda: self._on_merge_success(

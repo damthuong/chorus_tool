@@ -1438,6 +1438,7 @@ class ChordWordTab(ctk.CTkFrame):
         self._online_dialog = OnlineLibraryDialog(
             self,
             kind="word",
+            bucket="songs",
             client=client,
             on_confirm=self._on_online_docx_confirmed,
         )
@@ -1592,6 +1593,8 @@ class ChordWordTab(ctk.CTkFrame):
                 worker_temp_dir = temp_dir_obj
                 total_exported = len(exported_paths)
 
+                target_bucket = "songs" if export_mode == EXPORT_MODE_INDIVIDUAL else "list"
+
                 def _upload_worker() -> None:
                     uploaded = 0
                     skipped = 0
@@ -1603,6 +1606,7 @@ class ChordWordTab(ctk.CTkFrame):
                             "word",
                             upload_items,
                             prompt_fn=marshaled_prompt,
+                            bucket=target_bucket,
                         )
                     except Exception as exc:
                         errors = [str(exc) or "Không thể tải file lên Kho Online."]

@@ -62,6 +62,8 @@ class SettingsDialog(ctk.CTkToplevel):
         master,
         current: UserSettings,
         on_save: Callable[[UserSettings], None],
+        *,
+        default_online_url: str = "",
     ) -> None:
         super().__init__(master)
         self.title("Cài đặt thư mục mặc định")
@@ -73,6 +75,7 @@ class SettingsDialog(ctk.CTkToplevel):
 
         self._current = current
         self._on_save = on_save
+        self._default_online_url = str(default_online_url or "").strip()
         self._closed = False
         self._ui_queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
         self._poll_after_id: str | None = None
@@ -145,9 +148,14 @@ class SettingsDialog(ctk.CTkToplevel):
         url_row.grid(row=9, column=0, sticky="ew", padx=16, pady=(0, 6))
         url_row.grid_columnconfigure(0, weight=1)
 
+        url_placeholder = (
+            "Mặc định từ app_config.json (để trống để dùng kho chung)"
+            if self._default_online_url
+            else "Link Google Apps Script Web App (https://script.google.com/...)"
+        )
         self.entry_online_url = ctk.CTkEntry(
             url_row,
-            placeholder_text="Link Google Apps Script Web App (https://script.google.com/...)",
+            placeholder_text=url_placeholder,
             placeholder_text_color=theme.TEXT_MUTED,
             font=(theme.FONT_UI, 12),
             fg_color=theme.BG_EDITOR,
@@ -385,7 +393,7 @@ class SettingsDialog(ctk.CTkToplevel):
         self.btn_toggle_pin.configure(text="Ẩn" if self._pin_visible else "Hiện")
 
     def _test_online_connection(self) -> None:
-        url = self.entry_online_url.get().strip()
+        url = self.entry_online_url.get().strip() or self._default_online_url
         pin = self.entry_online_pin.get().strip()
         if not url:
             self.lbl_online_status.configure(
@@ -795,6 +803,7 @@ class ToolSlideApp(ctk.CTk):
             self,
             current=self._user_settings,
             on_save=self._apply_user_settings,
+            default_online_url=self._app_config.online_library_url,
         )
 
     def _apply_user_settings(self, new_settings: UserSettings, *, persist: bool = True) -> None:
@@ -820,9 +829,16 @@ class ToolSlideApp(ctk.CTk):
             self.ppt_tab.set_default_output_dir(ppt_dir)
         self._sync_online_config_to_tabs()
 
+    def _effective_online_url(self) -> str:
+        """Return user-configured Online Library URL, falling back to shared app_config.json URL."""
+        return (
+            self._user_settings.online_library_url.strip()
+            or self._app_config.online_library_url.strip()
+        )
+
     def _sync_online_config_to_tabs(self) -> None:
         """Propagate Online Drive URL and PIN to tabs that implement set_online_config."""
-        url = self._user_settings.online_library_url
+        url = self._effective_online_url()
         pin = self._user_settings.online_library_pin
         for tab in (getattr(self, "chord_tab", None), self.slide_tab, self.ppt_tab):
             if tab is not None and hasattr(tab, "set_online_config"):

@@ -230,3 +230,54 @@ def test_no_duplicate_fallback_when_url_is_already_script_endpoint(tmp_path: Pat
         thumb = client.get_thumbnail_path(missing_entry)
         assert thumb is None
         assert len(seen_urls) == 1
+
+
+def test_drive_library_separates_songs_and_list_buckets_without_collision(tmp_path: Path) -> None:
+    with FakeAppsScriptServer(pin="123456") as server:
+        server.add_file("word", "Shared.docx", b"word-songs-v1", bucket="songs")
+        server.add_file("word", "Shared.docx", b"word-list-v1", bucket="list")
+        server.add_file("ppt", "Slide.pptx", b"ppt-songs-v1", bucket="songs")
+
+        client = DriveLibraryClient(server.url, pin="123456", cache_root=tmp_path / "cache")
+
+        ping_res = client.ping()
+        assert ping_res.ok is True
+        assert ping_res.word_count == 2
+        assert ping_res.ppt_count == 1
+
+        word_songs = client.list_files("word", bucket="songs")
+        word_list = client.list_files("word", bucket="list")
+        assert [e.name for e in word_songs] == ["Shared.docx"]
+        assert word_songs[0].bucket == "songs"
+        assert [e.name for e in word_list] == ["Shared.docx"]
+        assert word_list[0].bucket == "list"
+
+        # Cache paths must be namespaced by (kind, bucket) and never collide
+        cached_song = client.download_file(word_songs[0])
+        cached_list = client.download_file(word_list[0])
+        assert cached_song != cached_list
+        assert cached_song.read_bytes() == b"word-songs-v1"
+        assert cached_list.read_bytes() == b"word-list-v1"
+
+        # Upload same filename to list bucket must not collide with songs bucket, and overwriting list must not evict songs cache
+        local_new_list = tmp_path / "Shared.docx"
+        local_new_list.write_bytes(b"word-list-v2")
+        res_exists = client.upload_file("word", local_new_list, filename="Shared.docx", bucket="list", overwrite=False)
+        assert res_exists.ok is False
+        assert res_exists.status == "exists"
+
+        res_overwrite = client.upload_file("word", local_new_list, filename="Shared.docx", bucket="list", overwrite=True)
+        assert res_overwrite.ok is True
+        assert res_overwrite.file_entry is not None
+        assert res_overwrite.file_entry.bucket == "list"
+        assert cached_song.is_file()
+        assert cached_song.read_bytes() == b"word-songs-v1"
+        assert not cached_list.exists()
+
+        # Upload a brand new file with same name as ppt/songs into ppt/list -> succeeds with overwrite=False
+        local_ppt = tmp_path / "Slide.pptx"
+        local_ppt.write_bytes(b"ppt-list-v1")
+        res_ppt_list = client.upload_file("ppt", local_ppt, filename="Slide.pptx", bucket="list", overwrite=False)
+        assert res_ppt_list.ok is True
+        assert [e.name for e in client.list_files("ppt", bucket="songs")] == ["Slide.pptx"]
+        assert [e.name for e in client.list_files("ppt", bucket="list")] == ["Slide.pptx"]

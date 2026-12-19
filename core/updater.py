@@ -35,6 +35,7 @@ class AppConfig:
     repo_url: str = _DEFAULT_REPO_URL
     exe_download_url: str = _DEFAULT_EXE_URL
     auto_check_update: bool = True
+    online_library_url: str = ""
 
 
 @dataclass(frozen=True)
@@ -115,6 +116,7 @@ def load_app_config(config_path: str | Path | None = None) -> AppConfig:
         repo_url=repo_url,
         exe_download_url=raw_exe_url,
         auto_check_update=bool(raw.get("auto_check_update", True)),
+        online_library_url=str(raw.get("online_library_url") or "").strip(),
     )
 
 

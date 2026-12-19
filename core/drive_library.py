@@ -41,6 +41,7 @@ class OnlineFileEntry:
     modified_time: str
     download_url: str
     thumbnail_url: str
+    bucket: str = "songs"
 
 
 @dataclass(frozen=True)
@@ -85,6 +86,10 @@ def get_drive_cache_root() -> Path:
 
 def _normalize_nfc_lower(name: str) -> str:
     return unicodedata.normalize("NFC", str(name or "").strip()).lower()
+
+
+def _normalize_bucket(bucket: str | None) -> str:
+    return "list" if str(bucket or "").strip().lower() == "list" else "songs"
 
 
 def _safe_fs_segment(value: str, fallback: str = "item") -> str:
@@ -240,15 +245,18 @@ class DriveLibraryClient:
         kind: str,
         name: str,
         *,
+        bucket: str = "songs",
         keep_file_id: str | None = None,
     ) -> bool:
         norm_target = _normalize_nfc_lower(name)
+        norm_bucket = _normalize_bucket(bucket)
         stale_ids = [
             fid
             for fid, meta in index["files"].items()
             if fid != keep_file_id
             and isinstance(meta, dict)
             and str(meta.get("kind") or "") == kind
+            and _normalize_bucket(meta.get("bucket")) == norm_bucket
             and str(meta.get("norm_name") or _normalize_nfc_lower(meta.get("name", ""))) == norm_target
         ]
         if not stale_ids:
@@ -270,7 +278,7 @@ class DriveLibraryClient:
         return True
 
     @staticmethod
-    def _entry_from_dict(kind: str, raw: dict[str, Any]) -> OnlineFileEntry:
+    def _entry_from_dict(kind: str, raw: dict[str, Any], *, bucket: str = "songs") -> OnlineFileEntry:
         return OnlineFileEntry(
             id=str(raw.get("id") or ""),
             name=str(raw.get("name") or ""),
@@ -279,6 +287,7 @@ class DriveLibraryClient:
             modified_time=str(raw.get("modified_time") or ""),
             download_url=str(raw.get("download_url") or ""),
             thumbnail_url=str(raw.get("thumbnail_url") or ""),
+            bucket=_normalize_bucket(raw.get("bucket") or bucket),
         )
 
     def ping(self) -> OnlinePingResult:
@@ -305,13 +314,14 @@ class DriveLibraryClient:
             message="Kết nối thư viện Online thành công.",
         )
 
-    def list_files(self, kind: str) -> list[OnlineFileEntry]:
-        """Fetch the list of valid files for ``kind`` ('word' or 'ppt')."""
+    def list_files(self, kind: str, *, bucket: str = "songs") -> list[OnlineFileEntry]:
+        """Fetch the list of valid files for ``kind`` ('word' or 'ppt') and ``bucket`` ('songs' or 'list')."""
         norm_kind = str(kind or "").strip().lower()
         if norm_kind not in _KIND_EXT:
             raise ValueError(f"Loại thư viện không hợp lệ: {kind}")
+        norm_bucket = _normalize_bucket(bucket)
 
-        url = self._build_action_url("list", kind=norm_kind)
+        url = self._build_action_url("list", kind=norm_kind, bucket=norm_bucket)
         data = self._get_json(url)
         if not data.get("ok"):
             raise RuntimeError(str(data.get("error") or "Không thể tải danh sách file online."))
@@ -324,7 +334,7 @@ class DriveLibraryClient:
             name = str(item.get("name") or "")
             if not name.lower().endswith(ext):
                 continue
-            entries.append(self._entry_from_dict(norm_kind, item))
+            entries.append(self._entry_from_dict(norm_kind, item, bucket=norm_bucket))
         return entries
 
     def search_files(self, files: list[OnlineFileEntry], query: str) -> list[OnlineFileEntry]:
@@ -397,18 +407,31 @@ class DriveLibraryClient:
                 raise RuntimeError(f"Không thể tải file {entry.name or entry.id}.")
             raw_bytes = self._download_via_script(entry.id)
 
+        norm_bucket = _normalize_bucket(entry.bucket)
         safe_id = _safe_fs_segment(entry.id, "file")
         safe_name = _safe_fs_segment(entry.name, f"file{_KIND_EXT.get(entry.kind, '')}")
-        rel_path = Path("files") / _safe_fs_segment(entry.kind, "other") / f"{safe_id}_{safe_name}"
+        rel_path = (
+            Path("files")
+            / _safe_fs_segment(entry.kind, "other")
+            / _safe_fs_segment(norm_bucket, "songs")
+            / f"{safe_id}_{safe_name}"
+        )
         dest_path = self.cache_root / rel_path
 
         with self._lock:
             _write_bytes_atomic(dest_path, raw_bytes)
             index = self._load_index_locked()
-            self._evict_stale_for_name_locked(index, entry.kind, entry.name, keep_file_id=entry.id)
+            self._evict_stale_for_name_locked(
+                index,
+                entry.kind,
+                entry.name,
+                bucket=norm_bucket,
+                keep_file_id=entry.id,
+            )
             index["files"][entry.id] = {
                 "id": entry.id,
                 "kind": entry.kind,
+                "bucket": norm_bucket,
                 "name": entry.name,
                 "norm_name": _normalize_nfc_lower(entry.name),
                 "modified_time": entry.modified_time,
@@ -516,6 +539,7 @@ class DriveLibraryClient:
         *,
         filename: str | None = None,
         overwrite: bool = False,
+        bucket: str = "songs",
     ) -> OnlineUploadResult:
         """Upload a local .docx or .pptx file to the Online Drive library."""
         norm_kind = str(kind or "").strip().lower()
@@ -525,6 +549,7 @@ class DriveLibraryClient:
                 status="error",
                 message=f"Loại thư viện không hợp lệ: {kind}",
             )
+        norm_bucket = _normalize_bucket(bucket)
 
         path = Path(local_path)
         if not path.is_file():
@@ -555,6 +580,7 @@ class DriveLibraryClient:
             "action": "upload",
             "pin": self.pin,
             "kind": norm_kind,
+            "bucket": norm_bucket,
             "filename": target_name,
             "content_base64": base64.b64encode(path.read_bytes()).decode("ascii"),
             "overwrite": bool(overwrite),
@@ -571,10 +597,16 @@ class DriveLibraryClient:
 
         if data.get("ok"):
             file_raw = data.get("file") if isinstance(data.get("file"), dict) else {}
-            entry = self._entry_from_dict(norm_kind, file_raw)
+            entry = self._entry_from_dict(norm_kind, file_raw, bucket=norm_bucket)
             with self._lock:
                 index = self._load_index_locked()
-                if self._evict_stale_for_name_locked(index, norm_kind, entry.name, keep_file_id=entry.id):
+                if self._evict_stale_for_name_locked(
+                    index,
+                    norm_kind,
+                    entry.name,
+                    bucket=norm_bucket,
+                    keep_file_id=entry.id,
+                ):
                     self._save_index_locked(index)
             return OnlineUploadResult(
                 ok=True,
@@ -593,7 +625,11 @@ class DriveLibraryClient:
 
         if code == "exists":
             existing_raw = data.get("existing") if isinstance(data.get("existing"), dict) else None
-            existing_entry = self._entry_from_dict(norm_kind, existing_raw) if existing_raw else None
+            existing_entry = (
+                self._entry_from_dict(norm_kind, existing_raw, bucket=norm_bucket)
+                if existing_raw
+                else None
+            )
             return OnlineUploadResult(
                 ok=False,
                 status="exists",

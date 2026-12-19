@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from core.updater import AppConfig, load_app_config
 from core.user_settings import UserSettings, load_user_settings, save_user_settings
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -58,5 +59,43 @@ def test_apps_script_file_contains_required_endpoints():
         'action === "download"',
         'action === "thumbnail"',
         "setTrashed(true)",
+        "_getOrCreateSubfolder",
+        "_getBucketFolder",
+        "word_songs_count",
+        "word_list_count",
+        "ppt_songs_count",
+        "ppt_list_count",
+        '"Songs"',
+        '"List"',
+        '"Word"',
+        '"Powerpoint"',
     ):
         assert required in content, f"Expected {required!r} in {APPS_SCRIPT_PATH.name}"
+
+
+def test_app_config_loads_online_library_url_and_defaults_safely(tmp_path: Path):
+    cfg_with_url = tmp_path / "app_config_with_url.json"
+    cfg_with_url.write_text(
+        json.dumps(
+            {
+                "app_name": "Tool Slide",
+                "app_version": "1.2.4",
+                "online_library_url": "  https://script.google.com/macros/s/shared/exec  ",
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_app_config(cfg_with_url)
+    assert loaded.online_library_url == "https://script.google.com/macros/s/shared/exec"
+
+    cfg_legacy = tmp_path / "app_config_legacy.json"
+    cfg_legacy.write_text(
+        json.dumps({"app_name": "Tool Slide", "app_version": "1.2.4"}),
+        encoding="utf-8",
+    )
+    loaded_legacy = load_app_config(cfg_legacy)
+    assert loaded_legacy.online_library_url == ""
+    assert AppConfig().online_library_url == ""
+
+    project_cfg_raw = json.loads((PROJECT_ROOT / "app_config.json").read_text(encoding="utf-8"))
+    assert "online_library_url" in project_cfg_raw

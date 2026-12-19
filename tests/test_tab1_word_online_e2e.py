@@ -280,10 +280,30 @@ def test_tab1_export_individual_local_online_and_both_with_overwrite(tmp_path: P
             local_song2 = import_songs_from_docx(both_local_dir / "Bởi Ân Điển.docx")
             assert "phiên bản mới" in local_song2[0].raw_text
 
-            refreshed_entries = {e.name: e for e in client.list_files("word")}
+            refreshed_entries = {e.name: e for e in client.list_files("word", bucket="songs")}
             downloaded = client.download_file(refreshed_entries["Bởi Ân Điển.docx"])
             remote_song2 = import_songs_from_docx(downloaded)
             assert "phiên bản mới" in remote_song2[0].raw_text
+            assert client.list_files("word", bucket="list") == []
+
+            # 4) Switch export mode to "Ghép 1 file" + Online -> uploads to word/list bucket
+            tab.seg_export_mode.set("Ghép 1 file")
+            tab._on_export_mode_changed("Ghép 1 file")
+            tab.entry_word_name.delete(0, "end")
+            tab.entry_word_name.insert(0, "Chuong_trinh_CN")
+            tab.seg_save_target.set("Online")
+            tab._on_save_target_changed("Online")
+            tab.btn_export_word.invoke()
+            _pump(
+                app,
+                lambda: not tab._is_busy
+                and any(e.name == "Chuong_trinh_CN.docx" for e in client.list_files("word", bucket="list")),
+            )
+            assert [e.name for e in client.list_files("word", bucket="list")] == ["Chuong_trinh_CN.docx"]
+            assert sorted(e.name for e in client.list_files("word", bucket="songs")) == [
+                "Bởi Ân Điển.docx",
+                "Hãy Tôn Vinh Ngài.docx",
+            ]
         finally:
             app.destroy()
 
