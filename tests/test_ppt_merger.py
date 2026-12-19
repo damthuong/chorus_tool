@@ -137,6 +137,7 @@ def test_merge_fails_early_when_output_file_is_locked(tmp_path: Path):
     assert list(tmp_path.glob(".__tmp_merge_*")) == []
 
 
+@pytest.mark.com
 def test_merge_corrupt_source_preserves_existing_output_and_cleans_temp(tmp_path: Path):
     from core.ppt_worker import run_in_ppt_worker
 
@@ -213,6 +214,7 @@ def test_apply_background_image_targets_every_slide_and_disables_master_backgrou
     assert all(slide.Shapes.pictures[0].z_order == 1 for slide in slides)
 
 
+@pytest.mark.com
 def test_merge_preserves_order_and_100_percent_source_themes_and_backgrounds(tmp_path: Path):
     f1 = tmp_path / "deck_navy.pptx"
     f2 = tmp_path / "deck_crimson.pptx"
@@ -315,6 +317,7 @@ def test_merge_preserves_order_and_100_percent_source_themes_and_backgrounds(tmp
         gc.collect()
         pythoncom.CoUninitialize()
 
+@pytest.mark.com
 def test_merge_applies_selected_background_image_to_every_real_slide(tmp_path: Path):
     first = tmp_path / "first_red.pptx"
     second = tmp_path / "second_blue.pptx"

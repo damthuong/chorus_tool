@@ -177,8 +177,12 @@ def test_two_column_export_places_column_break_at_start_of_column_two(tmp_path: 
     assert manual_breaks == ["Dòng 2"]
 
 
+@pytest.mark.com
 def test_estimate_page_fit_matches_real_microsoft_word_pagination(tmp_path: Path):
     """Verify estimate_page_fit matches real Microsoft Word page counts across fonts, columns & sizes."""
+    import faulthandler
+    import gc
+    import pythoncom
     import win32com.client
     from core.chord_cleaner import estimate_page_fit, parse_song_lyrics
 
@@ -223,10 +227,13 @@ def test_estimate_page_fit_matches_real_microsoft_word_pagination(tmp_path: Path
         ("Calibri", 2, 24),
     ]
 
-    word = win32com.client.DispatchEx("Word.Application")
-    word.Visible = False
-    word.DisplayAlerts = 0
+    pythoncom.CoInitialize()
+    word = None
+    doc = None
     try:
+        word = win32com.client.DispatchEx("Word.Application")
+        word.Visible = False
+        word.DisplayAlerts = 0
         for font_name, cols, sz in cases:
             out = tmp_path / f"{font_name}_{cols}_{sz}.docx"
             export_songs_to_word(
@@ -240,6 +247,8 @@ def test_estimate_page_fit_matches_real_microsoft_word_pagination(tmp_path: Path
                 real_pages = doc.ComputeStatistics(2)
             finally:
                 doc.Close(False)
+                doc = None
+                gc.collect()
             _, _, est_overflow = estimate_page_fit(
                 parsed, lyric_font_size=sz, columns=cols, font_name=font_name
             )
@@ -247,4 +256,21 @@ def test_estimate_page_fit_matches_real_microsoft_word_pagination(tmp_path: Path
                 f"Mismatch for {font_name} cols={cols} sz={sz}: Word pages={real_pages}, est_overflow={est_overflow}"
             )
     finally:
-        word.Quit()
+        doc = None
+        gc.collect()
+        if word is not None:
+            fh_was_enabled = faulthandler.is_enabled()
+            if fh_was_enabled:
+                faulthandler.disable()
+            try:
+                try:
+                    word.Quit(0)
+                except Exception:
+                    pass
+                word = None
+                gc.collect()
+            finally:
+                if fh_was_enabled:
+                    faulthandler.enable()
+        gc.collect()
+        pythoncom.CoUninitialize()

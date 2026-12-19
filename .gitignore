@@ -11,11 +11,10 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
-# PyInstaller build outputs & local internal docs
+# PyInstaller build outputs
 build/
 dist/
 *.spec
-docs/
 CODE_REVIEW.md
 
 # Temporary & lock files (PowerPoint / Word / merge staging)

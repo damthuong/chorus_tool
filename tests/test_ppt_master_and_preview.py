@@ -3,6 +3,7 @@
 import gc
 from pathlib import Path
 
+import pytest
 import pythoncom
 import win32com.client
 from PIL import Image
@@ -73,6 +74,7 @@ def _create_deck(
         gc.collect()
 
 
+@pytest.mark.com
 def test_extract_slide_masters_and_apply_override_and_render_dest_previews(tmp_path: Path):
     f1 = tmp_path / "song1.pptx"
     f2 = tmp_path / "song2.pptx"

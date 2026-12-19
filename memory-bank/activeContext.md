@@ -1,7 +1,7 @@
 # Active Context — Trạng Thái Hiện Tại
 
 **Cập nhật lần cuối:** 2026-12-19  
-**Phiên bản hiện hành:** `v1.3.0` (đã gộp lên `main`, đóng gói `dist/ToolSlide.exe` và phát hành GitHub Release `v1.3.0`)
+**Phiên bản hiện hành:** `v1.3.0` (đã hoàn tất Đợt 1A Core/Security, Đợt 1B UI/UX và Đợt 2 Tests & Repo theo kế hoạch review fixes; sẵn sàng Đợt 3 tổng review & chuẩn bị `v1.3.1`)
 
 ## Trạng thái hiện tại
 - Ứng dụng Desktop **Tool Slide & Lời Nhạc** hoạt động ổn định với đầy đủ **3 Tab** theo quy trình:
@@ -9,7 +9,12 @@
   2. **Tab 2 — `Tạo Slide`** (`ui/slide_tab.py`, `core/slide_builder.py`).
   3. **Tab 3 — `Ghép Slide`** (`ui/ppt_tab.py`, `core/ppt_merger.py`, `core/ppt_preview.py`).
 - Hỗ trợ **3 Theme** (`Daylight`, `Stage Dark`, `Midnight Studio`), cấu trúc thư mục Local thống nhất **1 thư mục gốc `Worship`** (`worship_root_dir`, mặc định `D:\Hội thánh\nhạc thánh\Worship`, tự định tuyến `Word/{Songs,List}` & `Powerpoint/{Songs,List}` trùng khớp 1-1 với Google Drive và tự tạo thư mục con khi xuất Local) + thư mục mẫu nền Slide (`slide_template_dir`, mặc định `Powerpoint/Songs`) + cấu hình Kho Online (Google Apps Script Web App URL & PIN) tại `%APPDATA%\ToolSlide\user_settings.json` (có fallback sang `online_library_url` dùng chung trong `app_config.json`), bộ icon riêng (`assets/app_icon.ico` & `assets/app_icon.png`), và tự kiểm tra / tự cập nhật `ToolSlide.exe` từ GitHub Releases (có chứng chỉ SSL `certifi` + fallback Windows `ROOT`).
-- Bộ kiểm thử tự động toàn dự án `.\.venv\Scripts\pytest.exe -v`: **107/107 pass** (0 warning, bao gồm Microsoft Word COM thật, PowerPoint COM thật, `tests/conftest.py` cô lập AppData/Drive cache sang `tmp_path`, toàn bộ E2E Kho Online 2 chiều trên cả 3 Tab, cảnh báo 1 bài lưu List, và kiểm toán 3 theme).
+- Bộ kiểm thử tự động toàn dự án (`pytest.ini` với `testpaths = tests`, `pythonpath = .`, marker `com` tự skip khi máy không có Office): **128 test** (bao gồm Microsoft Word COM thật đã sửa sạch `0x800706be`, PowerPoint COM thật, `tests/conftest.py` cô lập AppData/Drive cache/Worship root sang `tmp_path`, helper dùng chung `make_test_app` & `pump_until`, toàn bộ E2E Kho Online 2 chiều trên cả 3 Tab, cảnh báo 1 bài lưu List, kiểm toán 3 theme, bảo mật Apps Script, timeout COM/upload và hardening Updater).
+
+## Thay đổi gần nhất (Đợt Review Fixes `v1.3.0` → chuẩn bị `v1.3.1`)
+- **Bước 0 & Đợt 1A — Core & Security:** Xóa PIN khỏi lịch sử Git, chuyển Apps Script sang đọc `WRITE_PIN` từ `Script Properties` + rate-limit sai PIN 5 lần/15 phút + khóa `download`/`thumbnail` trong 4 thư mục Kho Online; ghép PPT luôn ghi file tạm rồi `os.replace` + kiểm tra khóa file đích sớm; tách `upload_timeout=150s` cho `DriveLibraryClient`; bổ sung timeout COM + cô lập queue + thu hẹp `_is_rpc_disconnect` ở `PowerPointWorker`; hardening `core/updater.py` (`$appPid`/`$bootPid`, dọn `.exe.new`, chặn Zip Slip).
+- **Đợt 1B — UI & UX:** Đổi theme không reset thư mục tự chọn và không rescan template; nâng cấp update check ở `ToolSlideApp` qua `queue.SimpleQueue` an toàn luồng; tách `plan_individual_docx_stems`, hỏi xác nhận ghi đè file trùng trong `Word/Songs` (C4) và đồng bộ chế độ/tên file ở cảnh báo 1 bài Tab 1; tiền kiểm trùng tên trước khi upload & debounce tìm kiếm 200ms ở `OnlineLibraryDialog`; sửa `total=` ở Tab 2, thêm guard `_is_busy` & tôn trọng thư mục tự chọn ở Tab 3, tách `try/except` upload khỏi xuất Local; hiển thị rõ `Lưu tại: Kho Online (Songs/List)` và thống nhất thuật ngữ `Kho Online`.
+- **Đợt 2 — Tests & Repo:** Bỏ sạch nhánh `PYTEST_CURRENT_TEST` trong `ui/app.py` và `ui/slide_tab.py` (thay bằng tham số constructor keyword-only rõ ràng + helper `make_test_app` trong `tests/conftest.py`); cô lập Worship root qua `TOOL_SLIDE_WORSHIP_ROOT`; gom `pump_until` dùng chung; thêm `pytest.ini` + marker `com` tự skip khi thiếu Office; sửa `0x800706be` ở `tests/test_word_exporter.py`; tạo `requirements-dev.txt`, mở theo dõi `docs/` sau khi quét sạch secret, đồng bộ quy tắc commit trong `.agents/rules/project-conventions.md` với `GEMINI.md`.
 
 ## Thay đổi gần nhất (`feat/online-library`)
 - **Đồng nhất cấu trúc thư mục Local & Online (`Worship/{Word,Powerpoint}/{Songs,List}`) & tối ưu DRY helper dùng chung:**
@@ -33,4 +38,4 @@
 - Đóng gói `.exe`: `.\.venv\Scripts\python.exe build_exe.py`
 
 ## Việc tiếp theo
-- Chờ phản hồi sử dụng thực tế trên bản `v1.2.4` từ người dùng để tiếp tục tinh chỉnh hoặc bổ sung tính năng mới nếu cần.
+- Chạy Đợt 3 (tổng review toàn bộ diff sau Bước 0 đến hết Đợt 2 + chạy full pytest 128 test) và chờ xác nhận từ người dùng trước khi bump `app_version` lên `1.3.1`, build `.exe` và phát hành GitHub Release.

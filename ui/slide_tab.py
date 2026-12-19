@@ -315,9 +315,11 @@ class SongSlideTab(ctk.CTkFrame):
         default_output_dir: Path | None = None,
         template_dir: Path | None = None,
         get_word_songs: Callable[[], list[tuple[str, str]]] | None = None,
+        auto_render_templates: bool = True,
     ) -> None:
         super().__init__(master, fg_color="transparent")
         self._get_word_songs = get_word_songs
+        self._auto_render_templates: bool = bool(auto_render_templates)
         self.songs: list[SlideSongDraft] = [SlideSongDraft()]
         self.active_index: int = 0
         self.output_dir: Path = self._resolve_default_dir(default_output_dir)
@@ -1196,7 +1198,7 @@ class SongSlideTab(ctk.CTkFrame):
             if latest == self._dir_templates:
                 return
         self._template_dir_scanned = True
-        self._scan_template_dir(trigger_render=not bool(os.environ.get("PYTEST_CURRENT_TEST")))
+        self._scan_template_dir(trigger_render=self._auto_render_templates)
 
     def set_template_dir(self, folder: Path | None) -> None:
         resolved = folder.resolve() if folder is not None else None
@@ -1206,7 +1208,7 @@ class SongSlideTab(ctk.CTkFrame):
                 return
         self.template_dir = resolved
         self._template_dir_scanned = True
-        self._scan_template_dir(trigger_render=not bool(os.environ.get("PYTEST_CURRENT_TEST")))
+        self._scan_template_dir(trigger_render=self._auto_render_templates)
 
     def _choose_output_dir(self) -> None:
         initial_dir = (
@@ -2032,7 +2034,7 @@ class SongSlideTab(ctk.CTkFrame):
         self._update_slide_preview()
         if not self._tpl_collapsed:
             self._toggle_template_strip()
-        if not os.environ.get("PYTEST_CURRENT_TEST"):
+        if self._auto_render_templates:
             self._trigger_template_previews([resolved])
 
     def _clear_custom_template(self) -> None:

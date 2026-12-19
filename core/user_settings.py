@@ -73,6 +73,9 @@ def resolve_worship_root(raw_path: str | Path | None = None) -> Path:
     cleaned = str(raw_path or "").strip()
     if cleaned:
         return Path(cleaned).expanduser()
+    env_root = os.environ.get("TOOL_SLIDE_WORSHIP_ROOT", "").strip()
+    if env_root:
+        return Path(env_root).expanduser()
     try:
         if Path("D:/").exists():
             return Path(DEFAULT_WORSHIP_ROOT)

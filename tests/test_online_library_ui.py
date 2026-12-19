@@ -14,8 +14,8 @@ from PIL import Image
 from core.drive_library import DriveLibraryClient
 from core.user_settings import UserSettings
 from core.word_exporter import SongInput, export_songs_to_word
+from tests.conftest import make_test_app, pump_until
 from tests.fake_apps_script_server import FakeAppsScriptServer
-from ui.app import ToolSlideApp
 from ui.online_library_dialog import (
     OnlineLibraryDialog,
     OverwriteConfirmDialog,
@@ -24,20 +24,6 @@ from ui.online_library_dialog import (
     format_online_upload_status,
     upload_files_with_confirmation,
 )
-
-
-def _pump(root: ctk.CTk, predicate, timeout: float = 5.0) -> None:
-    """Process real Tk events until predicate() is truthy or timeout expires."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            root.update()
-        except Exception:
-            break
-        if predicate():
-            return
-        time.sleep(0.01)
-    assert predicate(), f"Condition was not met within {timeout:.1f}s"
 
 
 def _make_pptx_bytes(title_text: str) -> bytes:
@@ -87,14 +73,14 @@ def test_online_dialog_search_preview_and_confirm_download_ppt(tmp_path: Path):
                 client=client,
                 on_confirm=lambda paths: received_paths.extend(paths),
             )
-            _pump(root, lambda: len(dlg._all_entries) == 2 and len(dlg._row_widgets) == 2)
+            pump_until(root, lambda: len(dlg._all_entries) == 2 and len(dlg._row_widgets) == 2)
 
             # Type Vietnamese-normalized search query and trigger real <KeyRelease>
             dlg.entry_search._entry.focus_force()
             dlg.entry_search.delete(0, "end")
             dlg.entry_search.insert(0, "aba cha")
             dlg.entry_search._entry.event_generate("<KeyRelease>")
-            _pump(root, lambda: len(dlg._filtered_entries) == 1)
+            pump_until(root, lambda: len(dlg._filtered_entries) == 1)
 
             assert [e.name for e in dlg._filtered_entries] == ["Aba Cha Yêu Ơi.pptx"]
             assert len(dlg._row_widgets) == 1
@@ -102,7 +88,7 @@ def test_online_dialog_search_preview_and_confirm_download_ppt(tmp_path: Path):
             # Click the filtered row to trigger background thumbnail preview
             row = dlg._row_widgets[0]
             row["lbl_name"]._label.event_generate("<Button-1>")
-            _pump(
+            pump_until(
                 root,
                 lambda: dlg.lbl_preview_image is not None
                 and bool(dlg.lbl_preview_image.cget("image")),
@@ -110,11 +96,11 @@ def test_online_dialog_search_preview_and_confirm_download_ppt(tmp_path: Path):
 
             # Toggle checkbox on the row and click confirm button
             row["checkbox"].toggle()
-            _pump(root, lambda: len(dlg._selected_ids) == 1)
+            pump_until(root, lambda: len(dlg._selected_ids) == 1)
             assert dlg.btn_confirm.cget("state") == "normal"
 
             dlg.btn_confirm.invoke()
-            _pump(root, lambda: len(received_paths) == 1)
+            pump_until(root, lambda: len(received_paths) == 1)
 
             assert received_paths[0].is_file()
             assert received_paths[0].read_bytes() == aba_bytes
@@ -150,10 +136,10 @@ def test_online_dialog_word_preview_displays_lyrics(tmp_path: Path):
                 client=client,
                 on_confirm=lambda _paths: None,
             )
-            _pump(root, lambda: len(dlg._row_widgets) == 1)
+            pump_until(root, lambda: len(dlg._row_widgets) == 1)
 
             dlg._row_widgets[0]["lbl_name"]._label.event_generate("<Button-1>")
-            _pump(
+            pump_until(
                 root,
                 lambda: dlg.txt_preview_word is not None
                 and "Ngợi khen Chúa Giê-xu muôn đời"
@@ -285,7 +271,7 @@ def test_settings_dialog_saves_online_config_and_tests_connection(tmp_path: Path
         server.add_file("ppt", "Slide_1.pptx", _make_pptx_bytes("Slide 1"))
         server.add_file("ppt", "Slide_2.pptx", _make_pptx_bytes("Slide 2"))
 
-        app = ToolSlideApp(initial_settings=UserSettings(worship_root_dir=str(tmp_path)))
+        app = make_test_app(initial_settings=UserSettings(worship_root_dir=str(tmp_path)))
         app.withdraw()
         try:
             app.update_idletasks()
@@ -318,7 +304,7 @@ def test_settings_dialog_saves_online_config_and_tests_connection(tmp_path: Path
             assert dlg.entry_online_pin.cget("show") == "•"
 
             dlg.btn_test_online.invoke()
-            _pump(
+            pump_until(
                 app,
                 lambda: "1" in dlg.lbl_online_status.cget("text")
                 and "2" in dlg.lbl_online_status.cget("text"),
@@ -364,17 +350,17 @@ def test_online_dialog_switches_between_songs_and_list_buckets(tmp_path: Path):
                 client=client,
                 on_confirm=lambda paths: received_paths.extend(paths),
             )
-            _pump(root, lambda: len(dlg._row_widgets) == 1)
+            pump_until(root, lambda: len(dlg._row_widgets) == 1)
             assert dlg.seg_bucket.get() == "Bài lẻ (Songs)"
             assert [e.name for e in dlg._all_entries] == ["Bai_Le_1.pptx"]
 
             # Select a row in Songs, then switch to List -> selection clears and List entries load
             dlg._row_widgets[0]["checkbox"].toggle()
-            _pump(root, lambda: len(dlg._selected_ids) == 1)
+            pump_until(root, lambda: len(dlg._selected_ids) == 1)
 
             dlg.seg_bucket.set("File ghép (List)")
             dlg._on_bucket_changed("File ghép (List)")
-            _pump(
+            pump_until(
                 root,
                 lambda: len(dlg._all_entries) == 1
                 and dlg._all_entries[0].name == "Chuong_Trinh_CN.pptx"
@@ -387,9 +373,9 @@ def test_online_dialog_switches_between_songs_and_list_buckets(tmp_path: Path):
             root.update_idletasks()
 
             dlg._row_widgets[0]["checkbox"].toggle()
-            _pump(root, lambda: len(dlg._selected_ids) == 1)
+            pump_until(root, lambda: len(dlg._selected_ids) == 1)
             dlg.btn_confirm.invoke()
-            _pump(root, lambda: len(received_paths) == 1)
+            pump_until(root, lambda: len(received_paths) == 1)
             assert received_paths[0].read_bytes() == list_bytes
         finally:
             try:
@@ -412,7 +398,7 @@ def test_app_falls_back_to_app_config_online_url_and_allows_override(tmp_path: P
             lambda: AppConfig(online_library_url=shared_server.url),
         )
 
-        app = ToolSlideApp(initial_settings=UserSettings(word_output_dir=str(tmp_path)))
+        app = make_test_app(initial_settings=UserSettings(word_output_dir=str(tmp_path)))
         app.withdraw()
         try:
             app.update_idletasks()
@@ -430,7 +416,7 @@ def test_app_falls_back_to_app_config_online_url_and_allows_override(tmp_path: P
             assert "app_config.json" in str(dlg.entry_online_url.cget("placeholder_text"))
 
             dlg.btn_test_online.invoke()
-            _pump(
+            pump_until(
                 app,
                 lambda: "1 file Word" in dlg.lbl_online_status.cget("text")
                 and "1 file PPT" in dlg.lbl_online_status.cget("text"),
@@ -468,7 +454,7 @@ def test_online_dialog_long_error_does_not_crush_search_entry(tmp_path: Path):
             client=client,
             on_confirm=lambda _paths: None,
         )
-        _pump(root, lambda: dlg.lbl_status.cget("text").startswith("Lỗi:"))
+        pump_until(root, lambda: dlg.lbl_status.cget("text").startswith("Lỗi:"))
         dlg.update_idletasks()
         dlg.update()
 
@@ -491,7 +477,7 @@ def test_settings_dialog_saves_worship_root_and_propagates_all_tabs(tmp_path: Pa
     custom_tpl_dir = tmp_path / "CustomTemplates"
     custom_tpl_dir.mkdir()
 
-    app = ToolSlideApp(initial_settings=UserSettings(worship_root_dir=str(worship_dir)))
+    app = make_test_app(initial_settings=UserSettings(worship_root_dir=str(worship_dir)))
     app.withdraw()
     try:
         app.update_idletasks()
@@ -649,7 +635,7 @@ def test_online_dialog_handles_unreachable_server_and_close_mid_load(tmp_path: P
     root.withdraw()
     try:
         dlg = OnlineLibraryDialog(root, kind="word", client=client, on_confirm=lambda _p: None)
-        _pump(root, lambda: "Lỗi" in dlg.lbl_status.cget("text") and dlg.btn_refresh.cget("state") == "normal")
+        pump_until(root, lambda: "Lỗi" in dlg.lbl_status.cget("text") and dlg.btn_refresh.cget("state") == "normal")
         assert dlg.entry_search.winfo_exists()
         dlg.destroy()
         root.update()
@@ -712,15 +698,15 @@ def test_online_dialog_deleted_file_on_drive_shows_clean_error(tmp_path: Path):
         root.withdraw()
         try:
             dlg = OnlineLibraryDialog(root, kind="ppt", client=client, on_confirm=lambda _p: None)
-            _pump(root, lambda: len(dlg._row_widgets) == 1)
+            pump_until(root, lambda: len(dlg._row_widgets) == 1)
 
             # File is deleted on Drive after the list was already loaded in the dialog
             server.delete_file(file_id)
 
             dlg._row_widgets[0]["checkbox"].toggle()
-            _pump(root, lambda: len(dlg._selected_ids) == 1)
+            pump_until(root, lambda: len(dlg._selected_ids) == 1)
             dlg.btn_confirm.invoke()
-            _pump(
+            pump_until(
                 root,
                 lambda: "Lỗi tải file" in dlg.lbl_status.cget("text")
                 and dlg.btn_confirm.cget("state") == "normal",
@@ -804,7 +790,7 @@ def test_online_dialog_debounces_search_filter_200ms(tmp_path: Path):
                 client=client,
                 on_confirm=lambda _p: None,
             )
-            _pump(root, lambda: len(dlg._row_widgets) == 2)
+            pump_until(root, lambda: len(dlg._row_widgets) == 2)
 
             filter_calls = 0
             orig_apply = dlg._apply_filter
@@ -828,7 +814,7 @@ def test_online_dialog_debounces_search_filter_200ms(tmp_path: Path):
             assert filter_calls == 0
             assert dlg._search_after_id is not None
 
-            _pump(root, lambda: filter_calls == 1 and len(dlg._row_widgets) == 1, timeout=2.0)
+            pump_until(root, lambda: filter_calls == 1 and len(dlg._row_widgets) == 1, timeout=2.0)
             assert dlg._filtered_entries[0].name == "Aba Cha.docx"
             assert dlg._search_after_id is None
             dlg.destroy()

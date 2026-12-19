@@ -25,6 +25,7 @@ def test_is_rpc_disconnect_matches_only_true_com_disconnect_errors():
     assert not _is_rpc_disconnect(PermissionError("file is locked"))
 
 
+@pytest.mark.com
 def test_ppt_worker_timeout_recovers_with_isolated_queue_on_real_com():
     worker = PowerPointWorker()
     release_hang = threading.Event()

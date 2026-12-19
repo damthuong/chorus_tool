@@ -3,16 +3,17 @@
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from PIL import Image
 
 from core.ppt_preview import FirstSlidePreview
+from tests.conftest import make_test_app
 import ui.ppt_tab as ppt_tab_module
-from ui.app import ToolSlideApp
 from ui.ppt_tab import SlidePreviewDialog
 
 
 def test_app_initializes_tabs_and_chord_preview():
-    app = ToolSlideApp()
+    app = make_test_app()
     try:
         app.update_idletasks()
 
@@ -58,7 +59,7 @@ def test_ppt_first_slide_preview_cards_and_destination_dialog(tmp_path: Path):
     for p, color in [(thumb, (20, 83, 45)), (slide1, (20, 83, 45)), (slide2, (16, 42, 67))]:
         Image.new("RGB", (320, 180), color).save(p)
 
-    app = ToolSlideApp()
+    app = make_test_app()
     try:
         app.update_idletasks()
         source = tmp_path / "source.pptx"
@@ -90,7 +91,7 @@ def test_clicking_first_slide_preview_selects_and_deselects_background(tmp_path:
     Image.new("RGB", (960, 540), (20, 83, 45)).save(background)
     source = (tmp_path / "source.pptx").resolve()
 
-    app = ToolSlideApp()
+    app = make_test_app()
     try:
         tab = app.ppt_tab
         tab.file_paths = [source]
@@ -142,7 +143,7 @@ def test_merge_button_forwards_selected_background_and_none_when_deselected(tmp_
         lambda files, output, **kwargs: calls.append((files, output, kwargs)) or output,
     )
 
-    app = ToolSlideApp()
+    app = make_test_app()
     try:
         tab = app.ppt_tab
         tab.file_paths = [source, source_2]
@@ -165,7 +166,7 @@ def test_merge_button_forwards_selected_background_and_none_when_deselected(tmp_
 
 
 def test_chord_tab_two_column_preview_splits_by_line_and_supports_custom_font_inputs():
-    app = ToolSlideApp()
+    app = make_test_app()
     try:
         app._switch_tab("Xóa Hợp Âm & Xuất Word")
         tab = app.chord_tab
@@ -245,7 +246,7 @@ def test_ppt_file_rows_support_inline_move_delete_drag_and_clear_all(tmp_path: P
     f2 = (tmp_path / "b.pptx").resolve()
     f3 = (tmp_path / "c.pptx").resolve()
 
-    app = ToolSlideApp()
+    app = make_test_app()
     try:
         tab = app.ppt_tab
         monkeypatch.setattr(tab, "_trigger_first_slide_preview", lambda: None)
@@ -324,7 +325,7 @@ def test_chord_editor_supports_word_like_undo_redo_and_app_settings(tmp_path: Pa
     for d in (ppt_dir, word_dir, tpl_dir, song_slide_dir):
         d.mkdir()
 
-    app = ToolSlideApp()
+    app = make_test_app()
     try:
         app._switch_tab("Xóa Hợp Âm & Xuất Word")
         tab = app.chord_tab
@@ -409,7 +410,7 @@ def test_external_background_selection_and_silent_update_badge_only(tmp_path: Pa
     monkeypatch.setattr(app_module.messagebox, "askyesno", lambda *a, **k: popup_calls.append(a) or False)
     monkeypatch.setattr(ppt_tab_module.messagebox, "askyesnocancel", lambda *a, **k: False)
 
-    app = ToolSlideApp()
+    app = make_test_app()
     try:
         # Silent update check with newer version highlights badge without popping askyesno
         app._on_update_check_done(
@@ -457,7 +458,7 @@ def test_live_switching_all_three_themes_preserves_both_tabs_state(tmp_path: Pat
     from ui import theme
 
     deck = (tmp_path / "worship_song.pptx").resolve()
-    app = ToolSlideApp()
+    app = make_test_app()
     try:
         assert theme.CURRENT_THEME_ID == "light_blue"
         assert app.opt_theme.get() == "Daylight"
@@ -574,7 +575,7 @@ def test_full_widget_tree_theme_audit_and_autohide_scrollbars_and_clear_external
     Image.new("RGB", (640, 360), (40, 80, 120)).save(slide1)
 
     # Start directly in Stage Dark (reproduces dark -> light transition bug cleanly)
-    app = ToolSlideApp(initial_settings=UserSettings(theme_id="dark_blue"))
+    app = make_test_app(initial_settings=UserSettings(theme_id="dark_blue"))
     try:
         app.update_idletasks()
         assert theme.CURRENT_THEME_ID == "dark_blue"
@@ -680,7 +681,7 @@ def test_three_tab_order_and_slide_tab_import_picker_and_export(tmp_path: Path, 
         lambda slides, out, **kwargs: calls.append((slides, Path(out), kwargs)) or Path(out),
     )
 
-    app = ToolSlideApp()
+    app = make_test_app()
     try:
         # Verify new 3-tab order & default tab
         assert app.tab_switcher.cget("values") == [TAB_WORD, TAB_SLIDE, TAB_MERGE]
@@ -798,6 +799,7 @@ def test_three_tab_order_and_slide_tab_import_picker_and_export(tmp_path: Path, 
         app.destroy()
 
 
+@pytest.mark.com
 def test_slide_tab_keeps_selected_template_after_changing_folder_and_real_com_exports(tmp_path: Path, monkeypatch):
     """End-to-end UI + real PowerPoint COM test (no mock) verifying template is never lost."""
     import os
@@ -850,7 +852,7 @@ def test_slide_tab_keeps_selected_template_after_changing_folder_and_real_com_ex
 
     monkeypatch.setattr(slide_tab_module, "threading", SimpleNamespace(Thread=ImmediateThread))
 
-    app = ToolSlideApp()
+    app = make_test_app()
     try:
         tab = app.slide_tab
         tab.set_template_dir(dir_a)
@@ -928,7 +930,7 @@ def test_slide_tab_keeps_selected_template_after_changing_folder_and_real_com_ex
 def test_lazy_theme_defers_hidden_tabs_and_rethemes_on_tab_switch():
     from ui.app import TAB_MERGE, TAB_SLIDE, TAB_WORD
 
-    app = ToolSlideApp()
+    app = make_test_app()
     try:
         app._lazy_theme_tabs = True
         assert app._current_tab_name == TAB_WORD
@@ -983,7 +985,7 @@ def test_switching_theme_preserves_custom_tab_dirs_and_does_not_rescan_templates
     for d in (worship_dir, custom_word_songs, custom_slide_out, custom_ppt_out):
         d.mkdir(parents=True, exist_ok=True)
 
-    app = ToolSlideApp(initial_settings=UserSettings(worship_root_dir=str(worship_dir)))
+    app = make_test_app(initial_settings=UserSettings(worship_root_dir=str(worship_dir)))
     app.withdraw()
     try:
         app.update_idletasks()
@@ -1038,7 +1040,7 @@ def test_update_check_exception_resets_flag_and_badge_via_ui_queue(tmp_path: Pat
 
     monkeypatch.setattr(app_module, "check_for_updates", _boom)
 
-    app = ToolSlideApp(initial_settings=UserSettings(worship_root_dir=str(tmp_path / "Worship")))
+    app = make_test_app(initial_settings=UserSettings(worship_root_dir=str(tmp_path / "Worship")))
     app.withdraw()
     try:
         app.update_idletasks()

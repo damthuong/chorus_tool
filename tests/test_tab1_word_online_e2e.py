@@ -10,24 +10,11 @@ import customtkinter as ctk
 from core.drive_library import DriveLibraryClient
 from core.user_settings import UserSettings
 from core.word_exporter import SongInput, export_songs_to_word, import_songs_from_docx
+from tests.conftest import make_test_app, pump_until
 from tests.fake_apps_script_server import FakeAppsScriptServer
 import ui.chord_tab as chord_tab_module
 from ui.app import ToolSlideApp
 from ui.online_library_dialog import OnlineLibraryDialog
-
-
-def _pump(root: ctk.CTk, predicate, timeout: float = 5.0) -> None:
-    """Process real Tk events until predicate() is truthy or timeout expires."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            root.update()
-        except Exception:
-            break
-        if predicate():
-            return
-        time.sleep(0.01)
-    assert predicate(), f"Condition was not met within {timeout:.1f}s"
 
 
 def _make_real_docx(path: Path, title: str, lyrics: str, *, columns: int = 1) -> Path:
@@ -67,7 +54,7 @@ def test_tab1_import_multiple_local_docx_replaces_empty_default_and_appends(tmp_
         columns=1,
     )
 
-    app = ToolSlideApp(initial_settings=UserSettings(word_output_dir=str(tmp_path)))
+    app = make_test_app(initial_settings=UserSettings(word_output_dir=str(tmp_path)))
     app.withdraw()
     try:
         app.update_idletasks()
@@ -128,7 +115,7 @@ def test_tab1_import_online_docx_via_dialog(tmp_path: Path):
         server.add_file("word", "Chúa Là Sức Mạnh Con.docx", d1.read_bytes())
         server.add_file("word", "Tình Yêu Thiên Chúa.docx", d2.read_bytes())
 
-        app = ToolSlideApp(
+        app = make_test_app(
             initial_settings=UserSettings(
                 word_output_dir=str(tmp_path),
                 online_library_url=server.url,
@@ -141,18 +128,18 @@ def test_tab1_import_online_docx_via_dialog(tmp_path: Path):
             tab = app.chord_tab
 
             tab.btn_import_online.invoke()
-            _pump(app, lambda: _find_online_dialog(app) is not None)
+            pump_until(app, lambda: _find_online_dialog(app) is not None)
             dlg = _find_online_dialog(app)
             assert dlg is not None
 
-            _pump(app, lambda: len(dlg._row_widgets) == 2)
+            pump_until(app, lambda: len(dlg._row_widgets) == 2)
 
             for row in dlg._row_widgets:
                 row["checkbox"].toggle()
-            _pump(app, lambda: len(dlg._selected_ids) == 2)
+            pump_until(app, lambda: len(dlg._selected_ids) == 2)
 
             dlg.btn_confirm.invoke()
-            _pump(app, lambda: len(tab.songs) == 2 and tab.songs[0].title != "")
+            pump_until(app, lambda: len(tab.songs) == 2 and tab.songs[0].title != "")
 
             titles = [s.title for s in tab.songs]
             assert "Chúa Là Sức Mạnh Con" in titles
@@ -172,7 +159,7 @@ def test_tab1_export_individual_local_online_and_both_with_overwrite(tmp_path: P
     both_local_dir.mkdir()
 
     with FakeAppsScriptServer(pin="123456") as server:
-        app = ToolSlideApp(
+        app = make_test_app(
             initial_settings=UserSettings(
                 word_output_dir=str(local_dir),
                 online_library_url=server.url,
@@ -233,7 +220,7 @@ def test_tab1_export_individual_local_online_and_both_with_overwrite(tmp_path: P
             tab.seg_save_target.set("Online")
             tab.btn_export_word.invoke()
             client = DriveLibraryClient(server.url, pin="123456", cache_root=tmp_path / "verify_cache")
-            _pump(
+            pump_until(
                 app,
                 lambda: not tab._is_busy and len(client.list_files("word")) == 2,
             )
@@ -248,7 +235,7 @@ def test_tab1_export_individual_local_online_and_both_with_overwrite(tmp_path: P
             # 2b) Online-only export with skip_all -> neutral status, NOT green "Đã tải lên Kho Online"
             tab._prompt_online_overwrite = lambda _name, _rem: "skip_all"
             tab.btn_export_word.invoke()
-            _pump(
+            pump_until(
                 app,
                 lambda: not tab._is_busy and "bỏ qua" in tab.lbl_word_status.cget("text").lower(),
             )
@@ -267,7 +254,7 @@ def test_tab1_export_individual_local_online_and_both_with_overwrite(tmp_path: P
             tab.set_default_output_dir(both_local_dir)
             tab.seg_save_target.set("Cả hai")
             tab.btn_export_word.invoke()
-            _pump(
+            pump_until(
                 app,
                 lambda: not tab._is_busy
                 and len(prompts_seen) == 1
@@ -299,7 +286,7 @@ def test_tab1_export_individual_local_online_and_both_with_overwrite(tmp_path: P
             tab.seg_save_target.set("Online")
             tab._on_save_target_changed("Online")
             tab.btn_export_word.invoke()
-            _pump(
+            pump_until(
                 app,
                 lambda: not tab._is_busy
                 and any(e.name == "Chuong_trinh_CN.docx" for e in client.list_files("word", bucket="list")),
@@ -326,7 +313,7 @@ def test_tab1_online_export_without_url_shows_error_cleanly(tmp_path: Path, monk
         lambda title, msg, **_kw: captured.append(("error", title, msg)),
     )
 
-    app = ToolSlideApp(initial_settings=UserSettings(word_output_dir=str(tmp_path)))
+    app = make_test_app(initial_settings=UserSettings(word_output_dir=str(tmp_path)))
     app.withdraw()
     try:
         app.update_idletasks()
@@ -359,7 +346,7 @@ def test_tab1_routes_local_exports_between_word_list_and_word_songs_dirs(tmp_pat
     word_songs_dir.mkdir()
     custom_songs_dir.mkdir()
 
-    app = ToolSlideApp(
+    app = make_test_app(
         initial_settings=UserSettings(
             word_output_dir=str(word_list_dir),
             word_song_output_dir=str(word_songs_dir),
@@ -436,7 +423,7 @@ def test_tab1_auto_creates_worship_word_subfolders_on_local_export(tmp_path: Pat
     worship_dir = tmp_path / "Worship"
     worship_dir.mkdir()
 
-    app = ToolSlideApp(initial_settings=UserSettings(worship_root_dir=str(worship_dir)))
+    app = make_test_app(initial_settings=UserSettings(worship_root_dir=str(worship_dir)))
     app.withdraw()
     try:
         app.update_idletasks()
@@ -478,7 +465,7 @@ def test_tab1_auto_creates_worship_word_subfolders_on_local_export(tmp_path: Pat
 
 def test_tab1_individual_mode_autofills_and_allows_editing_per_song_filename(tmp_path: Path):
     worship_dir = tmp_path / "Worship"
-    app = ToolSlideApp(initial_settings=UserSettings(worship_root_dir=str(worship_dir)))
+    app = make_test_app(initial_settings=UserSettings(worship_root_dir=str(worship_dir)))
     app.withdraw()
     try:
         app.update_idletasks()
@@ -553,7 +540,7 @@ def test_tab1_corrupted_docx_shows_error_and_preserves_existing_songs(tmp_path: 
         lambda title, msg, **_kw: errors_shown.append((title, msg)),
     )
 
-    app = ToolSlideApp(initial_settings=UserSettings(worship_root_dir=str(tmp_path / "Worship")))
+    app = make_test_app(initial_settings=UserSettings(worship_root_dir=str(tmp_path / "Worship")))
     app.withdraw()
     try:
         app.update_idletasks()
@@ -576,7 +563,7 @@ def test_tab1_corrupted_docx_shows_error_and_preserves_existing_songs(tmp_path: 
 
 
 def test_tab1_clearing_custom_filename_reverts_to_auto_title_tracking(tmp_path: Path):
-    app = ToolSlideApp(initial_settings=UserSettings(worship_root_dir=str(tmp_path / "Worship")))
+    app = make_test_app(initial_settings=UserSettings(worship_root_dir=str(tmp_path / "Worship")))
     app.withdraw()
     try:
         app.update_idletasks()
@@ -620,7 +607,7 @@ def test_tab1_individual_local_export_prompts_and_cancels_on_duplicate_files(
     old_doc.add_paragraph("OLD_SENTINEL_CONTENT")
     old_doc.save(str(existing_file))
 
-    app = ToolSlideApp(initial_settings=UserSettings(worship_root_dir=str(worship_dir)))
+    app = make_test_app(initial_settings=UserSettings(worship_root_dir=str(worship_dir)))
     app.withdraw()
     try:
         app.update_idletasks()
@@ -666,7 +653,7 @@ def test_tab1_single_song_warning_yes_syncs_mode_preserves_typed_name_and_checks
     worship_dir = tmp_path / "Worship"
     songs_dir = worship_dir / "Word" / "Songs"
 
-    app = ToolSlideApp(initial_settings=UserSettings(worship_root_dir=str(worship_dir)))
+    app = make_test_app(initial_settings=UserSettings(worship_root_dir=str(worship_dir)))
     app.withdraw()
     try:
         app.update_idletasks()
@@ -729,7 +716,7 @@ def test_tab1_single_song_warning_yes_syncs_mode_preserves_typed_name_and_checks
 
 
 def test_tab1_online_only_folder_label_reflects_songs_and_list(tmp_path: Path):
-    app = ToolSlideApp(initial_settings=UserSettings(worship_root_dir=str(tmp_path / "Worship")))
+    app = make_test_app(initial_settings=UserSettings(worship_root_dir=str(tmp_path / "Worship")))
     app.withdraw()
     try:
         app.update_idletasks()

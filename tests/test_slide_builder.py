@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import pytest
 from PIL import Image
 
 from core.ppt_worker import run_in_ppt_worker
@@ -172,6 +173,7 @@ def _create_sample_template_deck(path: Path) -> None:
     run_in_ppt_worker(_make)
 
 
+@pytest.mark.com
 def test_create_song_presentation_inherits_template_slide1_title_and_slide2_lyric_styles(tmp_path: Path):
     template = tmp_path / "Mau_Bai_Hat.pptx"
     output = tmp_path / "Ngợi Khen Cha.pptx"
@@ -236,6 +238,7 @@ def test_create_song_presentation_inherits_template_slide1_title_and_slide2_lyri
     assert rendered.getpixel((4, 4)) == (16, 48, 88)
 
 
+@pytest.mark.com
 def test_create_song_presentation_with_overrides_and_image_template(tmp_path: Path):
     bg_img = tmp_path / "worship_bg.png"
     Image.new("RGB", (960, 540), (15, 23, 42)).save(bg_img)
@@ -324,6 +327,7 @@ def test_read_pptx_template_preview_styles_resolves_theme_black_text_without_srg
     assert style.lyric_shadow is False
 
 
+@pytest.mark.com
 def test_template_skips_leading_textless_slides_for_xml_and_com_export(tmp_path: Path):
     """When Slide 1 has no text, Slide 2 (first text slide) becomes Title and Slide 3 becomes Lyrics."""
     template = tmp_path / "LeadingBlankTemplate.pptx"
@@ -407,6 +411,7 @@ def test_template_skips_leading_textless_slides_for_xml_and_com_export(tmp_path:
     assert inspected[1][1:] == ("Tahoma", 34.0, black_bgr)
 
 
+@pytest.mark.com
 def test_preview_line_wrapping_and_geometry_match_real_powerpoint(tmp_path: Path):
     """Verify XML reads exact slide/textbox geometry and preview wraps identically to PowerPoint."""
     from PIL import ImageDraw

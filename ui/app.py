@@ -453,19 +453,28 @@ class SettingsDialog(ctk.CTkToplevel):
 class ToolSlideApp(ctk.CTk):
     """Root application window with clean equal-edge layout, 3 themes, and 2-tab switcher."""
 
-    def __init__(self, initial_settings: UserSettings | None = None) -> None:
+    def __init__(
+        self,
+        initial_settings: UserSettings | None = None,
+        *,
+        auto_update: bool = True,
+        persist_settings: bool = True,
+        lazy_tabs: bool = True,
+        apply_os_chrome: bool = True,
+        auto_render_templates: bool = True,
+    ) -> None:
         self._app_config = load_app_config()
+        self._persist_settings: bool = bool(persist_settings)
+        self._apply_os_chrome: bool = bool(apply_os_chrome)
+        self._auto_render_templates: bool = bool(auto_render_templates)
         if initial_settings is not None:
             self._user_settings = initial_settings
         else:
-            self._user_settings = (
-                UserSettings() if os.environ.get("PYTEST_CURRENT_TEST") else load_user_settings()
-            )
+            self._user_settings = load_user_settings() if self._persist_settings else UserSettings()
         theme.apply_theme(self._user_settings.theme_id)
         ctk.set_appearance_mode(theme.APPEARANCE_MODE)
 
-        is_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
-        if sys.platform == "win32" and not is_pytest:
+        if sys.platform == "win32" and self._apply_os_chrome:
             try:
                 ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ToolSlide.DesktopApp")
             except Exception:
@@ -483,7 +492,7 @@ class ToolSlideApp(ctk.CTk):
         self._poll_after_id: str | None = None
         self._current_tab_name = TAB_WORD
         self._dirty_theme_tabs: set[str] = set()
-        self._lazy_theme_tabs: bool = not is_pytest
+        self._lazy_theme_tabs: bool = bool(lazy_tabs)
         self._secondary_tabs_built = False
         self.slide_tab: SongSlideTab | None = None
         self.ppt_tab: PowerPointMergeTab | None = None
@@ -499,15 +508,15 @@ class ToolSlideApp(ctk.CTk):
         self.grid_rowconfigure(1, weight=1)
 
         self._build_header()
-        self._build_content_area(defer_secondary_tabs=not is_pytest)
+        self._build_content_area(defer_secondary_tabs=bool(lazy_tabs))
         self._switch_tab(self._current_tab_name)
         self._apply_windows_titlebar_mode(theme.APPEARANCE_MODE == "dark")
         self._poll_after_id = self.after(25, self._drain_ui_queue)
 
-        if not is_pytest:
+        if lazy_tabs:
             self.after(250, self._ensure_secondary_tabs_built)
 
-        if self._app_config.auto_check_update and not is_pytest:
+        if self._app_config.auto_check_update and auto_update:
             self.after(600, lambda: self._start_update_check(silent=True))
 
     def _apply_app_icon(self) -> None:
@@ -676,6 +685,7 @@ class ToolSlideApp(ctk.CTk):
             default_output_dir=dirs["song_slide"],
             template_dir=dirs["slide_template"],
             get_word_songs=self.chord_tab.get_songs_snapshot,
+            auto_render_templates=self._auto_render_templates,
         )
         self.ppt_tab = PowerPointMergeTab(
             self.container,
@@ -724,11 +734,11 @@ class ToolSlideApp(ctk.CTk):
         updated = replace(self._user_settings, theme_id=chosen_id)
         self._apply_user_settings(
             updated,
-            persist=not bool(os.environ.get("PYTEST_CURRENT_TEST")),
+            persist=self._persist_settings,
         )
 
     def _apply_windows_titlebar_mode(self, is_dark: bool) -> None:
-        if sys.platform != "win32" or os.environ.get("PYTEST_CURRENT_TEST"):
+        if sys.platform != "win32" or not self._apply_os_chrome:
             return
         try:
             hwnd = ctypes.windll.user32.GetParent(self.winfo_id())

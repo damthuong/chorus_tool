@@ -47,4 +47,4 @@ description: Quy chuẩn kỹ thuật và định dạng cho 3 tính năng Lời
   1. Tăng `"app_version"` trong `app_config.json`.
   2. Chạy toàn bộ `.\.venv\Scripts\pytest.exe -v` xác nhận pass 100%.
   3. Chạy `.\.venv\Scripts\python.exe build_exe.py` đóng gói lại `dist/ToolSlide.exe` (tích hợp icon `assets/app_icon.ico` & `certifi`).
-  4. Commit, gắn tag `vX.Y.Z`, push lên nhánh `main` và **tạo GitHub Release đính kèm file `ToolSlide.exe`** (giữ đúng tên `ToolSlide.exe`) để đường dẫn cố định `releases/latest/download/ToolSlide.exe` luôn tự trỏ tới bản mới nhất.
+  4. **Chỉ khi người dùng yêu cầu rõ ràng** (tuân thủ `GEMINI.md`): commit, gắn tag `vX.Y.Z`, push lên nhánh `main` và **tạo GitHub Release đính kèm file `ToolSlide.exe`** (giữ đúng tên `ToolSlide.exe`) để đường dẫn cố định `releases/latest/download/ToolSlide.exe` luôn tự trỏ tới bản mới nhất.

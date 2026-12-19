@@ -6,30 +6,18 @@ import time
 from pathlib import Path
 
 import customtkinter as ctk
+import pytest
 
 from core.drive_library import DriveLibraryClient
 from core.slide_builder import SlideSpec, create_song_presentation
 from core.user_settings import UserSettings
+from tests.conftest import make_test_app, pump_until
 from tests.fake_apps_script_server import FakeAppsScriptServer
 import ui.ppt_tab as ppt_tab_module
 import ui.slide_tab as slide_tab_module
 from ui import theme
 from ui.app import TAB_MERGE, TAB_SLIDE, TAB_WORD, ToolSlideApp
 from ui.online_library_dialog import OnlineLibraryDialog
-
-
-def _pump(root: ctk.CTk, predicate, timeout: float = 6.0) -> None:
-    """Process real Tk events until predicate() is truthy or timeout expires."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            root.update()
-        except Exception:
-            break
-        if predicate():
-            return
-        time.sleep(0.01)
-    assert predicate(), f"Condition was not met within {timeout:.1f}s"
 
 
 def _make_real_pptx(path: Path, title: str, lines: list[str]) -> Path:
@@ -48,6 +36,7 @@ def _find_online_dialog(app: ToolSlideApp) -> OnlineLibraryDialog | None:
     return None
 
 
+@pytest.mark.com
 def test_tab3_pick_online_ppt_adds_to_merge_list_and_reuses_cache(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("TOOL_SLIDE_DRIVE_CACHE_DIR", str(tmp_path / "drive_cache"))
     monkeypatch.setattr(ppt_tab_module, "render_first_slide_previews", lambda *_a, **_kw: [])
@@ -61,7 +50,7 @@ def test_tab3_pick_online_ppt_adds_to_merge_list_and_reuses_cache(tmp_path: Path
 
         worship_dir = tmp_path / "Worship"
         worship_dir.mkdir()
-        app = ToolSlideApp(
+        app = make_test_app(
             initial_settings=UserSettings(
                 worship_root_dir=str(worship_dir),
                 online_library_url=server.url,
@@ -82,22 +71,22 @@ def test_tab3_pick_online_ppt_adds_to_merge_list_and_reuses_cache(tmp_path: Path
 
             # 1st pick from Online Library
             tab.btn_pick_online.invoke()
-            _pump(app, lambda: _find_online_dialog(app) is not None)
+            pump_until(app, lambda: _find_online_dialog(app) is not None)
             dlg = _find_online_dialog(app)
             assert dlg is not None
-            _pump(app, lambda: len(dlg._row_widgets) == 2)
+            pump_until(app, lambda: len(dlg._row_widgets) == 2)
 
             dlg.entry_search._entry.focus_force()
             dlg.entry_search.delete(0, "end")
             dlg.entry_search.insert(0, "aba cha")
             dlg.entry_search._entry.event_generate("<KeyRelease>")
-            _pump(app, lambda: len(dlg._filtered_entries) == 1 and len(dlg._row_widgets) == 1)
+            pump_until(app, lambda: len(dlg._filtered_entries) == 1 and len(dlg._row_widgets) == 1)
 
             dlg._row_widgets[0]["checkbox"].toggle()
-            _pump(app, lambda: len(dlg._selected_ids) == 1)
+            pump_until(app, lambda: len(dlg._selected_ids) == 1)
             dlg.btn_confirm.invoke()
 
-            _pump(app, lambda: len(tab.file_paths) == 1 and _find_online_dialog(app) is None)
+            pump_until(app, lambda: len(tab.file_paths) == 1 and _find_online_dialog(app) is None)
             assert tab.file_paths[0].is_file()
             assert "Aba Cha Yêu Ơi" in tab.file_paths[0].name
             assert len(tab._file_row_widgets) == 1
@@ -115,27 +104,28 @@ def test_tab3_pick_online_ppt_adds_to_merge_list_and_reuses_cache(tmp_path: Path
 
             # 2nd pick of the same file -> must reuse cache without hitting server download again
             tab.btn_pick_online.invoke()
-            _pump(app, lambda: _find_online_dialog(app) is not None)
+            pump_until(app, lambda: _find_online_dialog(app) is not None)
             dlg2 = _find_online_dialog(app)
             assert dlg2 is not None
-            _pump(app, lambda: len(dlg2._row_widgets) == 2)
+            pump_until(app, lambda: len(dlg2._row_widgets) == 2)
 
             dlg2.entry_search._entry.focus_force()
             dlg2.entry_search.delete(0, "end")
             dlg2.entry_search.insert(0, "aba cha")
             dlg2.entry_search._entry.event_generate("<KeyRelease>")
-            _pump(app, lambda: len(dlg2._filtered_entries) == 1 and len(dlg2._row_widgets) == 1)
+            pump_until(app, lambda: len(dlg2._filtered_entries) == 1 and len(dlg2._row_widgets) == 1)
 
             dlg2._row_widgets[0]["checkbox"].toggle()
-            _pump(app, lambda: len(dlg2._selected_ids) == 1)
+            pump_until(app, lambda: len(dlg2._selected_ids) == 1)
             dlg2.btn_confirm.invoke()
 
-            _pump(app, lambda: len(tab.file_paths) == 2 and _find_online_dialog(app) is None)
+            pump_until(app, lambda: len(tab.file_paths) == 2 and _find_online_dialog(app) is None)
             assert server.download_hits == hits_after_first
         finally:
             app.destroy()
 
 
+@pytest.mark.com
 def test_tab3_online_save_target_uploads_and_confirms_overwrite(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("TOOL_SLIDE_DRIVE_CACHE_DIR", str(tmp_path / "drive_cache"))
     monkeypatch.setattr(ppt_tab_module, "render_first_slide_previews", lambda *_a, **_kw: [])
@@ -162,7 +152,7 @@ def test_tab3_online_save_target_uploads_and_confirms_overwrite(tmp_path: Path, 
     )
 
     with FakeAppsScriptServer(pin="123456") as server:
-        app = ToolSlideApp(
+        app = make_test_app(
             initial_settings=UserSettings(
                 ppt_output_dir=str(local_dir),
                 online_library_url=server.url,
@@ -198,7 +188,7 @@ def test_tab3_online_save_target_uploads_and_confirms_overwrite(tmp_path: Path, 
             tab.set_online_config(server.url, "123456")
             tab.btn_merge.invoke()
             client = DriveLibraryClient(server.url, pin="123456", cache_root=tmp_path / "verify_cache")
-            _pump(
+            pump_until(
                 app,
                 lambda: not tab._is_busy
                 and any(e.name == "Chuong_trinh_CN.pptx" for e in client.list_files("ppt", bucket="list")),
@@ -212,7 +202,7 @@ def test_tab3_online_save_target_uploads_and_confirms_overwrite(tmp_path: Path, 
                 skip_prompts.append((name, rem)) or "skip"
             )
             tab.btn_merge.invoke()
-            _pump(app, lambda: not tab._is_busy and len(skip_prompts) == 1)
+            pump_until(app, lambda: not tab._is_busy and len(skip_prompts) == 1)
             assert tab._status_kind == "neutral"
             assert "Đã tải lên Kho Online" not in tab.lbl_status.cget("text")
             assert "bỏ qua" in tab.lbl_status.cget("text").lower()
@@ -223,7 +213,7 @@ def test_tab3_online_save_target_uploads_and_confirms_overwrite(tmp_path: Path, 
                 prompts_seen.append((name, rem)) or "overwrite"
             )
             tab.btn_merge.invoke()
-            _pump(
+            pump_until(
                 app,
                 lambda: not tab._is_busy
                 and len(prompts_seen) == 1
@@ -235,6 +225,7 @@ def test_tab3_online_save_target_uploads_and_confirms_overwrite(tmp_path: Path, 
             app.destroy()
 
 
+@pytest.mark.com
 def test_tab2_online_save_target_validates_config_and_uploads(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("TOOL_SLIDE_DRIVE_CACHE_DIR", str(tmp_path / "drive_cache"))
     local_dir = tmp_path / "local_slide_out"
@@ -253,7 +244,7 @@ def test_tab2_online_save_target_validates_config_and_uploads(tmp_path: Path, mo
     )
 
     with FakeAppsScriptServer(pin="123456") as server:
-        app = ToolSlideApp(
+        app = make_test_app(
             initial_settings=UserSettings(
                 song_slide_output_dir=str(local_dir),
                 online_library_url=server.url,
@@ -290,7 +281,7 @@ def test_tab2_online_save_target_validates_config_and_uploads(tmp_path: Path, mo
             tab.set_online_config(server.url, "123456")
             tab.btn_create_ppt.invoke()
             client = DriveLibraryClient(server.url, pin="123456", cache_root=tmp_path / "verify_cache")
-            _pump(
+            pump_until(
                 app,
                 lambda: not tab._is_busy
                 and any(e.name == "Aba Cha Yêu Ơi.pptx" for e in client.list_files("ppt", bucket="songs")),
@@ -304,7 +295,7 @@ def test_tab2_online_save_target_validates_config_and_uploads(tmp_path: Path, mo
                 cancel_prompts.append((name, rem)) or "cancel"
             )
             tab.btn_create_ppt.invoke()
-            _pump(app, lambda: not tab._is_busy and len(cancel_prompts) == 1)
+            pump_until(app, lambda: not tab._is_busy and len(cancel_prompts) == 1)
             assert tab._status_kind == "neutral"
             assert "Đã tải lên Kho Online" not in tab.lbl_status.cget("text")
             assert "hủy" in tab.lbl_status.cget("text").lower()
@@ -317,7 +308,7 @@ def test_tab2_online_save_target_validates_config_and_uploads(tmp_path: Path, mo
             tab.seg_save_target.set("Cả hai")
             tab._on_save_target_changed("Cả hai")
             tab.btn_create_ppt.invoke()
-            _pump(
+            pump_until(
                 app,
                 lambda: not tab._is_busy
                 and len(prompts_seen) == 1
@@ -330,7 +321,7 @@ def test_tab2_online_save_target_validates_config_and_uploads(tmp_path: Path, mo
 
 
 def test_three_theme_audit_on_new_online_widgets(tmp_path: Path):
-    app = ToolSlideApp(
+    app = make_test_app(
         initial_settings=UserSettings(
             theme_id="light_blue",
             word_output_dir=str(tmp_path),
@@ -385,6 +376,7 @@ def test_three_theme_audit_on_new_online_widgets(tmp_path: Path):
         app.destroy()
 
 
+@pytest.mark.com
 def test_tab3_single_ppt_warns_and_can_route_to_songs(tmp_path: Path, monkeypatch):
     worship_dir = tmp_path / "Worship"
     worship_dir.mkdir()
@@ -399,7 +391,7 @@ def test_tab3_single_ppt_warns_and_can_route_to_songs(tmp_path: Path, monkeypatc
     monkeypatch.setattr(ppt_tab_module, "merge_presentations", _fake_merge)
 
     with FakeAppsScriptServer(pin="123456") as server:
-        app = ToolSlideApp(
+        app = make_test_app(
             initial_settings=UserSettings(
                 worship_root_dir=str(worship_dir),
                 online_library_url=server.url,
@@ -431,7 +423,7 @@ def test_tab3_single_ppt_warns_and_can_route_to_songs(tmp_path: Path, monkeypatc
             monkeypatch.setattr(ppt_tab_module.messagebox, "askyesnocancel", lambda *_a, **_kw: True)
             tab.btn_merge.invoke()
             client = DriveLibraryClient(server.url, pin="123456", cache_root=tmp_path / "verify_cache")
-            _pump(
+            pump_until(
                 app,
                 lambda: not tab._is_busy
                 and any(e.name == "Aba Cha Yêu Ơi.pptx" for e in client.list_files("ppt", bucket="songs")),
@@ -443,12 +435,13 @@ def test_tab3_single_ppt_warns_and_can_route_to_songs(tmp_path: Path, monkeypatc
             app.destroy()
 
 
+@pytest.mark.com
 def test_tab2_rescans_template_dir_when_files_added_after_first_visit(tmp_path: Path):
     worship_dir = tmp_path / "Worship"
     songs_dir = worship_dir / "Powerpoint" / "Songs"
     songs_dir.mkdir(parents=True)
 
-    app = ToolSlideApp(initial_settings=UserSettings(worship_root_dir=str(worship_dir)))
+    app = make_test_app(initial_settings=UserSettings(worship_root_dir=str(worship_dir)))
     app.withdraw()
     try:
         app._switch_tab(TAB_SLIDE)
@@ -469,6 +462,7 @@ def test_tab2_rescans_template_dir_when_files_added_after_first_visit(tmp_path: 
         app.destroy()
 
 
+@pytest.mark.com
 def test_tab3_online_preview_all_slides_releases_and_restores_dialog_grab(tmp_path: Path, monkeypatch):
     from PIL import Image
 
@@ -480,7 +474,7 @@ def test_tab3_online_preview_all_slides_releases_and_restores_dialog_grab(tmp_pa
         ppt_bytes = _make_real_pptx(tmp_path / "seed.pptx", "Aba Cha", ["Aba Cha"]).read_bytes()
         server.add_file("ppt", "Aba Cha Yêu Ơi.pptx", ppt_bytes, bucket="songs")
 
-        app = ToolSlideApp(
+        app = make_test_app(
             initial_settings=UserSettings(
                 worship_root_dir=str(tmp_path / "Worship"),
                 online_library_url=server.url,
@@ -497,17 +491,17 @@ def test_tab3_online_preview_all_slides_releases_and_restores_dialog_grab(tmp_pa
             tab.btn_pick_online.invoke()
             dlg = tab._online_dialog
             assert dlg is not None
-            _pump(app, lambda: len(dlg._row_widgets) == 1)
+            pump_until(app, lambda: len(dlg._row_widgets) == 1)
 
             dlg._row_widgets[0]["lbl_name"].event_generate("<Button-1>")
-            _pump(
+            pump_until(
                 app,
                 lambda: dlg.btn_preview_all_slides is not None
                 and dlg.btn_preview_all_slides.cget("state") == "normal",
             )
 
             dlg.btn_preview_all_slides.invoke()
-            _pump(
+            pump_until(
                 app,
                 lambda: tab._dest_preview_dialog is not None
                 and tab._dest_preview_dialog.winfo_exists(),
@@ -525,13 +519,14 @@ def test_tab3_online_preview_all_slides_releases_and_restores_dialog_grab(tmp_pa
             app.destroy()
 
 
+@pytest.mark.com
 def test_tab2_online_upload_cancel_midway_shows_exact_total(tmp_path: Path):
     with FakeAppsScriptServer(pin="123456") as server:
         seed_bytes = _make_real_pptx(tmp_path / "seed.pptx", "Seed", ["Seed"]).read_bytes()
         server.add_file("ppt", "Bài Một.pptx", seed_bytes, bucket="songs")
         server.add_file("ppt", "Bài Hai.pptx", seed_bytes, bucket="songs")
 
-        app = ToolSlideApp(
+        app = make_test_app(
             initial_settings=UserSettings(
                 worship_root_dir=str(tmp_path / "Worship"),
                 online_library_url=server.url,
@@ -553,12 +548,13 @@ def test_tab2_online_upload_cancel_midway_shows_exact_total(tmp_path: Path):
             tab._prompt_online_overwrite = lambda _name, _rem: next(choices)
 
             tab.btn_create_ppt.invoke()
-            _pump(app, lambda: not tab._is_busy and "1/2" in tab.lbl_status.cget("text"), timeout=25.0)
+            pump_until(app, lambda: not tab._is_busy and "1/2" in tab.lbl_status.cget("text"), timeout=25.0)
             assert "1/2" in tab.lbl_status.cget("text")
         finally:
             app.destroy()
 
 
+@pytest.mark.com
 def test_tab2_upload_exception_preserves_local_export_and_reports_upload_error(
     tmp_path: Path, monkeypatch
 ):
@@ -575,7 +571,7 @@ def test_tab2_upload_exception_preserves_local_export_and_reports_upload_error(
         lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("drive boom")),
     )
 
-    app = ToolSlideApp(
+    app = make_test_app(
         initial_settings=UserSettings(
             worship_root_dir=str(worship_dir),
             online_library_url="http://127.0.0.1:9/fake",
@@ -594,7 +590,7 @@ def test_tab2_upload_exception_preserves_local_export_and_reports_upload_error(
         tab._on_save_target_changed("Cả hai")
         tab.btn_create_ppt.invoke()
 
-        _pump(app, lambda: not tab._is_busy and len(errors_shown) == 1, timeout=25.0)
+        pump_until(app, lambda: not tab._is_busy and len(errors_shown) == 1, timeout=25.0)
         assert (worship_dir / "Powerpoint" / "Songs" / "Bài Lỗi Upload.pptx").is_file()
         assert tab.last_output_path == worship_dir / "Powerpoint" / "Songs" / "Bài Lỗi Upload.pptx"
         assert errors_shown[0][0] == "Lỗi tải lên Kho Online"
@@ -603,6 +599,7 @@ def test_tab2_upload_exception_preserves_local_export_and_reports_upload_error(
         app.destroy()
 
 
+@pytest.mark.com
 def test_tab3_busy_guard_custom_dir_on_single_song_yes_and_upload_error_isolation(
     tmp_path: Path, monkeypatch
 ):
@@ -611,7 +608,7 @@ def test_tab3_busy_guard_custom_dir_on_single_song_yes_and_upload_error_isolatio
     custom_dir.mkdir()
     src_ppt = _make_real_pptx(tmp_path / "single.pptx", "Bài Lẻ", ["Dòng 1"])
 
-    app = ToolSlideApp(
+    app = make_test_app(
         initial_settings=UserSettings(
             worship_root_dir=str(worship_dir),
             online_library_url="http://127.0.0.1:9/fake",
@@ -652,7 +649,7 @@ def test_tab3_busy_guard_custom_dir_on_single_song_yes_and_upload_error_isolatio
 
         monkeypatch.setattr(ppt_tab_module.messagebox, "askyesnocancel", lambda *_a, **_kw: True)
         tab._start_merge()
-        _pump(
+        pump_until(
             app,
             lambda: not tab._is_busy and (custom_dir / "Bai_Le_Custom.pptx").is_file(),
             timeout=25.0,
@@ -678,7 +675,7 @@ def test_tab3_busy_guard_custom_dir_on_single_song_yes_and_upload_error_isolatio
         tab._on_save_target_changed("Cả hai")
         tab._start_merge()
 
-        _pump(app, lambda: not tab._is_busy and len(errors_shown) == 1, timeout=25.0)
+        pump_until(app, lambda: not tab._is_busy and len(errors_shown) == 1, timeout=25.0)
         assert (custom_dir / "Bai_Le_Upload_Err.pptx").is_file()
         assert tab.last_output_path == custom_dir / "Bai_Le_Upload_Err.pptx"
         assert errors_shown[0][0] == "Lỗi tải lên Kho Online"
@@ -688,7 +685,7 @@ def test_tab3_busy_guard_custom_dir_on_single_song_yes_and_upload_error_isolatio
 
 
 def test_tabs23_online_only_folder_labels(tmp_path: Path):
-    app = ToolSlideApp(initial_settings=UserSettings(worship_root_dir=str(tmp_path / "Worship")))
+    app = make_test_app(initial_settings=UserSettings(worship_root_dir=str(tmp_path / "Worship")))
     app.withdraw()
     try:
         app._switch_tab(TAB_SLIDE)

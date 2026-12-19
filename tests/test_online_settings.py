@@ -154,6 +154,7 @@ def test_app_config_loads_online_library_url_and_defaults_safely(tmp_path: Path)
 def test_resolve_worship_root_falls_back_to_documents_when_d_drive_missing(tmp_path: Path, monkeypatch):
     import core.user_settings as us_module
 
+    monkeypatch.delenv("TOOL_SLIDE_WORSHIP_ROOT", raising=False)
     orig_exists = Path.exists
 
     def _fake_exists(self: Path) -> bool:
