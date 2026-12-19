@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import queue
 import sys
 import threading
 import webbrowser
@@ -15,6 +16,7 @@ from typing import Callable
 
 import customtkinter as ctk
 
+from core.drive_library import DriveLibraryClient, OnlinePingResult
 from core.ppt_worker import shutdown_ppt_worker
 from core.updater import (
     UpdateApplyResult,
@@ -24,9 +26,12 @@ from core.updater import (
     update_to_latest,
 )
 from core.user_settings import (
+    DEFAULT_WORSHIP_ROOT,
     UserSettings,
     load_user_settings,
     resolve_existing_dir,
+    resolve_local_bucket_dir,
+    resolve_worship_root,
     save_user_settings,
 )
 from ui import theme
@@ -53,24 +58,33 @@ def _resolve_asset_path(filename: str) -> Path | None:
 
 
 class SettingsDialog(ctk.CTkToplevel):
-    """Compact settings dialog separating folders for Word, Slide templates, Song slides, and Merged PPT."""
+    """Compact settings dialog for Worship root folder, Slide templates, and Online Drive library."""
 
     def __init__(
         self,
         master,
         current: UserSettings,
         on_save: Callable[[UserSettings], None],
+        *,
+        default_online_url: str = "",
     ) -> None:
         super().__init__(master)
         self.title("Cài đặt thư mục mặc định")
         self.resizable(False, False)
         self.configure(fg_color=theme.BG_APP)
         self.transient(master.winfo_toplevel())
-        theme.center_toplevel_on_parent(self, master, 640, 466)
+        theme.center_toplevel_on_parent(self, master, 640, 470)
         self.grab_set()
 
         self._current = current
         self._on_save = on_save
+        self._default_online_url = str(default_online_url or "").strip()
+        self._closed = False
+        self._ui_queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
+        self._poll_after_id: str | None = None
+        self._ping_gen = 0
+        self._pin_visible = False
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
 
         card = ctk.CTkFrame(
             self,
@@ -79,8 +93,9 @@ class SettingsDialog(ctk.CTkToplevel):
             border_color=theme.BORDER_LIGHT,
             corner_radius=theme.RADIUS,
         )
-        card.pack(fill="both", expand=True, padx=18, pady=16)
+        card.pack(fill="both", expand=True, padx=16, pady=14)
         card.grid_columnconfigure(0, weight=1)
+        card.grid_rowconfigure(8, weight=1)
 
         self._btn_cfg = {
             "font": (theme.FONT_UI, 12),
@@ -93,48 +108,115 @@ class SettingsDialog(ctk.CTkToplevel):
             "corner_radius": 6,
         }
 
-        self.entry_word_dir = self._add_dir_row(
+        self.entry_worship_dir = self._add_dir_row(
             card,
             row_start=0,
-            label="1. Thư mục lưu Word (.docx) — Tab Lời Nhạc:",
-            placeholder="Mặc định (thư mục Documents)",
-            initial_value=current.word_output_dir,
-            browse_title="Chọn thư mục lưu mặc định Word",
+            label="1. Thư mục gốc (Worship) — chứa Word/{Songs,List} & Powerpoint/{Songs,List}:",
+            placeholder=f"Mặc định ({DEFAULT_WORSHIP_ROOT})",
+            initial_value=current.worship_root_dir,
+            browse_title="Chọn thư mục gốc Worship",
         )
         self.entry_tpl_dir = self._add_dir_row(
             card,
             row_start=2,
             label="2. Thư mục chứa mẫu nền Slide — Tab Tạo Slide:",
-            placeholder="Chưa đặt (chỉ dùng khi bấm '+ Chọn mẫu khác')",
+            placeholder="Mặc định (theo Powerpoint/Songs trong thư mục Worship)",
             initial_value=current.slide_template_dir,
             browse_title="Chọn thư mục chứa các file PowerPoint mẫu nền",
-        )
-        self.entry_song_slide_dir = self._add_dir_row(
-            card,
-            row_start=4,
-            label="3. Thư mục lưu Slide bài hát — Tab Tạo Slide:",
-            placeholder="Mặc định (dùng thư mục PowerPoint ghép hoặc Documents)",
-            initial_value=current.song_slide_output_dir,
-            browse_title="Chọn thư mục lưu mặc định Slide bài hát",
-        )
-        self.entry_ppt_dir = self._add_dir_row(
-            card,
-            row_start=6,
-            label="4. Thư mục lưu PowerPoint ghép — Tab Ghép Slide:",
-            placeholder="Mặc định (lưu cùng thư mục file PowerPoint đầu tiên)",
-            initial_value=current.ppt_output_dir,
-            browse_title="Chọn thư mục lưu mặc định PowerPoint ghép",
         )
 
         ctk.CTkLabel(
             card,
-            text="Cài đặt được lưu trong AppData nên sẽ không bị mất khi bạn cập nhật phiên bản mới.",
+            text="3. Kho Online (Google Drive — tùy chọn):",
+            font=(theme.FONT_UI, 12, "bold"),
+            text_color=theme.TEXT_PRIMARY,
+        ).grid(row=4, column=0, sticky="w", padx=16, pady=(4, 4))
+
+        url_row = ctk.CTkFrame(card, fg_color="transparent")
+        url_row.grid(row=5, column=0, sticky="ew", padx=16, pady=(0, 6))
+        url_row.grid_columnconfigure(0, weight=1)
+
+        url_placeholder = (
+            "Mặc định từ app_config.json (để trống để dùng kho chung)"
+            if self._default_online_url
+            else "Link Google Apps Script Web App (https://script.google.com/...)"
+        )
+        self.entry_online_url = ctk.CTkEntry(
+            url_row,
+            placeholder_text=url_placeholder,
+            placeholder_text_color=theme.TEXT_MUTED,
+            font=(theme.FONT_UI, 12),
+            fg_color=theme.BG_EDITOR,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT_PRIMARY,
+            height=34,
+            corner_radius=6,
+        )
+        if current.online_library_url:
+            self.entry_online_url.insert(0, current.online_library_url)
+        self.entry_online_url.grid(row=0, column=0, sticky="ew")
+
+        pin_row = ctk.CTkFrame(card, fg_color="transparent")
+        pin_row.grid(row=6, column=0, sticky="ew", padx=16, pady=(0, 6))
+        pin_row.grid_columnconfigure(0, weight=1)
+
+        self.entry_online_pin = ctk.CTkEntry(
+            pin_row,
+            show="•",
+            placeholder_text="Mã ghi file (PIN)",
+            placeholder_text_color=theme.TEXT_MUTED,
+            font=(theme.FONT_UI, 12),
+            fg_color=theme.BG_EDITOR,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT_PRIMARY,
+            height=34,
+            corner_radius=6,
+        )
+        if current.online_library_pin:
+            self.entry_online_pin.insert(0, current.online_library_pin)
+        self.entry_online_pin.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+
+        self.btn_toggle_pin = ctk.CTkButton(
+            pin_row,
+            text="Hiện",
+            width=64,
+            command=self._toggle_pin_visibility,
+            **self._btn_cfg,
+        )
+        self.btn_toggle_pin.grid(row=0, column=1, padx=(0, 6))
+
+        self.btn_test_online = ctk.CTkButton(
+            pin_row,
+            text="Kiểm tra kết nối",
+            width=130,
+            command=self._test_online_connection,
+            **self._btn_cfg,
+        )
+        self.btn_test_online.grid(row=0, column=2)
+
+        self.lbl_online_status = ctk.CTkLabel(
+            card,
+            text="",
+            font=(theme.FONT_UI, 11),
+            text_color=theme.TEXT_SECONDARY,
+            anchor="w",
+            justify="left",
+            wraplength=568,
+        )
+        self.lbl_online_status.grid(row=7, column=0, sticky="ew", padx=16, pady=(0, 4))
+
+        ctk.CTkLabel(
+            card,
+            text="Cài đặt và mã PIN được lưu cục bộ trong AppData (không bị mất khi cập nhật phiên bản mới).",
             font=(theme.FONT_UI, 11),
             text_color=theme.TEXT_MUTED,
-        ).grid(row=8, column=0, sticky="w", padx=16, pady=(2, 12))
+            anchor="w",
+            justify="left",
+            wraplength=568,
+        ).grid(row=8, column=0, sticky="sw", padx=16, pady=(2, 6))
 
         footer = ctk.CTkFrame(card, fg_color="transparent")
-        footer.grid(row=9, column=0, sticky="e", padx=16, pady=(0, 14))
+        footer.grid(row=9, column=0, sticky="e", padx=16, pady=(4, 14))
 
         ctk.CTkButton(footer, text="Hủy", width=80, command=self.destroy, **self._btn_cfg).pack(
             side="left", padx=(0, 8)
@@ -155,6 +237,7 @@ class SettingsDialog(ctk.CTkToplevel):
         self.bind("<Escape>", lambda _e: self.destroy())
         self.bind("<Return>", lambda _e: self._save())
         self.focus_set()
+        self._poll_after_id = self.after(20, self._drain_ui_queue)
 
     def _add_dir_row(
         self,
@@ -166,7 +249,7 @@ class SettingsDialog(ctk.CTkToplevel):
         initial_value: str,
         browse_title: str,
     ) -> ctk.CTkEntry:
-        top_pad = 14 if row_start == 0 else 2
+        top_pad = 14 if row_start == 0 else 4
         ctk.CTkLabel(
             parent,
             text=label,
@@ -175,7 +258,7 @@ class SettingsDialog(ctk.CTkToplevel):
         ).grid(row=row_start, column=0, sticky="w", padx=16, pady=(top_pad, 4))
 
         row = ctk.CTkFrame(parent, fg_color="transparent")
-        row.grid(row=row_start + 1, column=0, sticky="ew", padx=16, pady=(0, 10))
+        row.grid(row=row_start + 1, column=0, sticky="ew", padx=16, pady=(0, 8))
         row.grid_columnconfigure(0, weight=1)
 
         entry = ctk.CTkEntry(
@@ -241,26 +324,127 @@ class SettingsDialog(ctk.CTkToplevel):
             messagebox.showerror("Không thể tạo thư mục", str(exc), parent=self)
             return None
 
+    def _safe_after(self, callback: Callable[[], None]) -> None:
+        """Enqueue a UI callback from a worker thread for the Tk main-thread poller."""
+        if self._closed:
+            return
+        self._ui_queue.put(callback)
+
+    def _drain_ui_queue(self) -> None:
+        """Drain queued UI callbacks on the Tk main thread."""
+        self._poll_after_id = None
+        if self._closed:
+            return
+        try:
+            if not self.winfo_exists():
+                self._closed = True
+                return
+        except tk.TclError:
+            self._closed = True
+            return
+
+        while not self._closed:
+            try:
+                callback = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                if self.winfo_exists():
+                    callback()
+            except tk.TclError:
+                self._closed = True
+                break
+
+        if not self._closed:
+            try:
+                if self.winfo_exists():
+                    self._poll_after_id = self.after(20, self._drain_ui_queue)
+            except tk.TclError:
+                self._closed = True
+
+    def destroy(self) -> None:
+        """Cancel the UI queue poller and close the settings dialog cleanly."""
+        self._closed = True
+        if self._poll_after_id is not None:
+            after_id = self._poll_after_id
+            self._poll_after_id = None
+            try:
+                self.after_cancel(after_id)
+            except Exception:
+                pass
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        super().destroy()
+
+    def _toggle_pin_visibility(self) -> None:
+        self._pin_visible = not self._pin_visible
+        self.entry_online_pin.configure(show="" if self._pin_visible else "•")
+        self.btn_toggle_pin.configure(text="Ẩn" if self._pin_visible else "Hiện")
+
+    def _test_online_connection(self) -> None:
+        url = self.entry_online_url.get().strip() or self._default_online_url
+        pin = self.entry_online_pin.get().strip()
+        if not url:
+            self.lbl_online_status.configure(
+                text="Vui lòng nhập đường dẫn Web App (URL).",
+                text_color=theme.WARNING,
+            )
+            return
+
+        self._ping_gen += 1
+        gen = self._ping_gen
+        self.btn_test_online.configure(state="disabled", text="Đang kiểm tra...")
+        self.lbl_online_status.configure(
+            text="Đang kết nối tới thư viện Online...",
+            text_color=theme.TEXT_SECONDARY,
+        )
+
+        def _worker() -> None:
+            try:
+                result = DriveLibraryClient(url, pin).ping()
+            except Exception as exc:
+                result = OnlinePingResult(
+                    ok=False,
+                    message=f"Không thể kết nối tới thư viện Online ({exc}).",
+                )
+            self._safe_after(lambda: self._on_ping_done(gen, result))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_ping_done(self, gen: int, result: OnlinePingResult) -> None:
+        if gen != self._ping_gen or self._closed:
+            return
+        self.btn_test_online.configure(state="normal", text="Kiểm tra kết nối")
+        if result.ok:
+            self.lbl_online_status.configure(
+                text=(
+                    f"Kết nối thành công! Hiện có {result.word_count} file Word "
+                    f"và {result.ppt_count} file PPT."
+                ),
+                text_color=theme.SUCCESS,
+            )
+        else:
+            self.lbl_online_status.configure(
+                text=result.message or "Kết nối thất bại.",
+                text_color=theme.DANGER,
+            )
+
     def _save(self) -> None:
-        word_dir = self._validate_dir_input(self.entry_word_dir.get(), "lưu Word")
-        if word_dir is None:
+        worship_dir = self._validate_dir_input(self.entry_worship_dir.get(), "gốc Worship")
+        if worship_dir is None:
             return
         tpl_dir = self._validate_dir_input(self.entry_tpl_dir.get(), "chứa mẫu nền Slide")
         if tpl_dir is None:
             return
-        song_slide_dir = self._validate_dir_input(self.entry_song_slide_dir.get(), "lưu Slide bài hát")
-        if song_slide_dir is None:
-            return
-        ppt_dir = self._validate_dir_input(self.entry_ppt_dir.get(), "lưu PowerPoint ghép")
-        if ppt_dir is None:
-            return
         self._on_save(
             UserSettings(
-                ppt_output_dir=ppt_dir,
-                word_output_dir=word_dir,
+                worship_root_dir=worship_dir,
                 slide_template_dir=tpl_dir,
-                song_slide_output_dir=song_slide_dir,
                 theme_id=self._current.theme_id,
+                online_library_url=self.entry_online_url.get().strip(),
+                online_library_pin=self.entry_online_pin.get().strip(),
             )
         )
         self.destroy()
@@ -425,6 +609,37 @@ class ToolSlideApp(ctk.CTk):
         self.tab_switcher.set(self._current_tab_name)
         self.tab_switcher.grid(row=0, column=1, sticky="e")
 
+    def _resolve_tab_dirs(self, settings: UserSettings) -> dict[str, Path | None]:
+        """Resolve all 5 tab directories from worship_root_dir (honoring legacy overrides when worship_root_dir is empty)."""
+        has_worship_root = bool(settings.worship_root_dir.strip())
+        worship_root = resolve_worship_root(settings.worship_root_dir)
+
+        legacy_word_list = None if has_worship_root else resolve_existing_dir(settings.word_output_dir)
+        legacy_word_songs = None if has_worship_root else resolve_existing_dir(settings.word_song_output_dir)
+        legacy_song_slide = None if has_worship_root else resolve_existing_dir(settings.song_slide_output_dir)
+        legacy_ppt_list = None if has_worship_root else resolve_existing_dir(settings.ppt_output_dir)
+
+        word_list_dir = legacy_word_list or resolve_local_bucket_dir(worship_root, "word", "list")
+        if legacy_word_songs is not None:
+            word_songs_dir: Path | None = legacy_word_songs
+        elif legacy_word_list is not None:
+            word_songs_dir = None
+        else:
+            word_songs_dir = resolve_local_bucket_dir(worship_root, "word", "songs")
+
+        ppt_songs_dir = legacy_song_slide or resolve_local_bucket_dir(worship_root, "ppt", "songs")
+        ppt_list_dir = legacy_ppt_list or resolve_local_bucket_dir(worship_root, "ppt", "list")
+        tpl_dir = resolve_existing_dir(settings.slide_template_dir) or resolve_local_bucket_dir(
+            worship_root, "ppt", "songs"
+        )
+        return {
+            "word_list": word_list_dir,
+            "word_songs": word_songs_dir,
+            "slide_template": tpl_dir,
+            "song_slide": ppt_songs_dir,
+            "ppt_list": ppt_list_dir,
+        }
+
     def _build_content_area(self, *, defer_secondary_tabs: bool = False) -> None:
         self.container = ctk.CTkFrame(self, fg_color=theme.BG_APP, corner_radius=0)
         self.container.grid(
@@ -437,11 +652,13 @@ class ToolSlideApp(ctk.CTk):
         self.container.grid_columnconfigure(0, weight=1)
         self.container.grid_rowconfigure(0, weight=1)
 
-        word_default_dir = resolve_existing_dir(self._user_settings.word_output_dir)
+        dirs = self._resolve_tab_dirs(self._user_settings)
         self.chord_tab = ChordWordTab(
             self.container,
-            default_output_dir=word_default_dir,
+            default_output_dir=dirs["word_list"],
+            default_song_output_dir=dirs["word_songs"],
         )
+        self._sync_online_config_to_tabs()
         if not defer_secondary_tabs:
             self._ensure_secondary_tabs_built()
 
@@ -449,21 +666,19 @@ class ToolSlideApp(ctk.CTk):
         if self._secondary_tabs_built or not self.winfo_exists():
             return
         self._secondary_tabs_built = True
-        ppt_default_dir = resolve_existing_dir(self._user_settings.ppt_output_dir)
-        tpl_default_dir = resolve_existing_dir(self._user_settings.slide_template_dir)
-        song_slide_default_dir = (
-            resolve_existing_dir(self._user_settings.song_slide_output_dir) or ppt_default_dir
-        )
+        dirs = self._resolve_tab_dirs(self._user_settings)
         self.slide_tab = SongSlideTab(
             self.container,
-            default_output_dir=song_slide_default_dir,
-            template_dir=tpl_default_dir,
+            default_output_dir=dirs["song_slide"],
+            template_dir=dirs["slide_template"],
             get_word_songs=self.chord_tab.get_songs_snapshot,
         )
         self.ppt_tab = PowerPointMergeTab(
             self.container,
-            default_output_dir=ppt_default_dir,
+            default_output_dir=dirs["ppt_list"],
+            default_song_output_dir=dirs["song_slide"],
         )
+        self._sync_online_config_to_tabs()
         self._dirty_theme_tabs.discard(TAB_SLIDE)
         self._dirty_theme_tabs.discard(TAB_MERGE)
 
@@ -600,6 +815,7 @@ class ToolSlideApp(ctk.CTk):
             self,
             current=self._user_settings,
             on_save=self._apply_user_settings,
+            default_online_url=self._app_config.online_library_url,
         )
 
     def _apply_user_settings(self, new_settings: UserSettings, *, persist: bool = True) -> None:
@@ -613,16 +829,31 @@ class ToolSlideApp(ctk.CTk):
                 return
         if theme_changed:
             self._apply_theme_in_place(new_settings.theme_id)
-        ppt_dir = resolve_existing_dir(new_settings.ppt_output_dir)
-        word_dir = resolve_existing_dir(new_settings.word_output_dir)
-        tpl_dir = resolve_existing_dir(new_settings.slide_template_dir)
-        song_slide_dir = resolve_existing_dir(new_settings.song_slide_output_dir) or ppt_dir
-        self.chord_tab.set_default_output_dir(word_dir)
+        dirs = self._resolve_tab_dirs(new_settings)
+        self.chord_tab.set_default_output_dir(dirs["word_list"])
+        self.chord_tab.set_default_song_output_dir(dirs["word_songs"])
         if self.slide_tab is not None:
-            self.slide_tab.set_default_output_dir(song_slide_dir)
-            self.slide_tab.set_template_dir(tpl_dir)
+            self.slide_tab.set_default_output_dir(dirs["song_slide"])
+            self.slide_tab.set_template_dir(dirs["slide_template"])
         if self.ppt_tab is not None:
-            self.ppt_tab.set_default_output_dir(ppt_dir)
+            self.ppt_tab.set_default_output_dir(dirs["ppt_list"])
+            self.ppt_tab.set_default_song_output_dir(dirs["song_slide"])
+        self._sync_online_config_to_tabs()
+
+    def _effective_online_url(self) -> str:
+        """Return user-configured Online Library URL, falling back to shared app_config.json URL."""
+        return (
+            self._user_settings.online_library_url.strip()
+            or self._app_config.online_library_url.strip()
+        )
+
+    def _sync_online_config_to_tabs(self) -> None:
+        """Propagate Online Drive URL and PIN to tabs that implement set_online_config."""
+        url = self._effective_online_url()
+        pin = self._user_settings.online_library_pin
+        for tab in (getattr(self, "chord_tab", None), self.slide_tab, self.ppt_tab):
+            if tab is not None and hasattr(tab, "set_online_config"):
+                tab.set_online_config(url, pin)
 
     def _safe_after(self, callback) -> None:
         try:

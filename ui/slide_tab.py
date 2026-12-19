@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import queue
 import re
 import tempfile
 import threading
@@ -16,6 +17,7 @@ import customtkinter as ctk
 from PIL import Image
 
 from core.chord_cleaner import trim_edge_markers
+from core.drive_library import DriveLibraryClient
 from core.ppt_preview import (
     FirstSlidePreview,
     render_first_slide_previews,
@@ -37,9 +39,19 @@ from core.slide_builder import (
     render_slide_preview_image,
 )
 from ui import theme
+from ui.online_library_dialog import (
+    build_drive_client,
+    format_online_upload_status,
+    make_threadsafe_overwrite_prompt,
+    upload_files_with_confirmation,
+)
 from ui.ppt_tab import SlidePreviewDialog, _configure_preview_card_image, _load_ctk_image
 
 _INVALID_FILENAME_RE = re.compile(r'[\\/:*?"<>|]')
+
+SAVE_TARGET_LOCAL = "Local"
+SAVE_TARGET_ONLINE = "Online"
+SAVE_TARGET_BOTH = "Cả hai"
 
 _LINES_MODE_LABELS = {
     "2–3 dòng": "balanced_2_3",
@@ -309,9 +321,7 @@ class SongSlideTab(ctk.CTkFrame):
         self.songs: list[SlideSongDraft] = [SlideSongDraft()]
         self.active_index: int = 0
         self.output_dir: Path = self._resolve_default_dir(default_output_dir)
-        self.template_dir: Path | None = (
-            template_dir.resolve() if (template_dir is not None and template_dir.is_dir()) else None
-        )
+        self.template_dir: Path | None = template_dir.resolve() if template_dir is not None else None
         self.last_output_path: Path | None = None
         self._is_busy = False
         self._loading_song = False
@@ -346,6 +356,13 @@ class SongSlideTab(ctk.CTkFrame):
         self._tpl_preview_gen = 0
         self._tpl_collapsed = False
         self._dest_preview_dialog: SlidePreviewDialog | None = None
+        self._online_url: str = ""
+        self._online_pin: str = ""
+        self._online_cache_root: Path | None = None
+        self._prompt_online_overwrite: Callable[[str, int], str] | None = None
+        self._ui_queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
+        self._closed = False
+        self._poll_after_id: str | None = None
 
         self._cache_root = Path(tempfile.gettempdir()) / "tool_slide_cache"
         self._first_slide_cache_dir = self._cache_root / "first_slide_preview"
@@ -365,10 +382,11 @@ class SongSlideTab(ctk.CTkFrame):
         self._refresh_song_pills()
         self._update_slide_preview()
         self._refresh_template_cards()
+        self._poll_after_id = self.after(20, self._drain_ui_queue)
 
     @staticmethod
     def _resolve_default_dir(default_output_dir: Path | None) -> Path:
-        if default_output_dir is not None and default_output_dir.is_dir():
+        if default_output_dir is not None:
             return default_output_dir
         docs = Path.home() / "Documents"
         return docs if docs.exists() else Path.cwd()
@@ -942,8 +960,36 @@ class SongSlideTab(ctk.CTkFrame):
         self.entry_output_name.grid(row=0, column=1, sticky="ew", padx=(0, 10), pady=(10, 6))
         self.entry_output_name.bind("<KeyRelease>", lambda _e: self._on_filename_typed())
 
+        save_target_box = ctk.CTkFrame(bottom, fg_color="transparent")
+        save_target_box.grid(row=0, column=2, sticky="e", padx=(0, 10), pady=(10, 6))
+
+        self._lbl_save_target = ctk.CTkLabel(
+            save_target_box,
+            text="Nơi lưu:",
+            font=(theme.FONT_UI, 12, "bold"),
+            text_color=theme.TEXT_SECONDARY,
+        )
+        self._lbl_save_target.pack(side="left", padx=(0, 6))
+
+        self.seg_save_target = ctk.CTkSegmentedButton(
+            save_target_box,
+            values=[SAVE_TARGET_LOCAL, SAVE_TARGET_ONLINE, SAVE_TARGET_BOTH],
+            font=(theme.FONT_UI, 12, "bold"),
+            fg_color=theme.BG_SUBTLE,
+            selected_color=theme.BG_SURFACE,
+            selected_hover_color=theme.BG_SURFACE,
+            unselected_color=theme.BG_SUBTLE,
+            unselected_hover_color=theme.BG_HOVER,
+            text_color=theme.TEXT_PRIMARY,
+            border_width=2,
+            height=28,
+            command=self._on_save_target_changed,
+        )
+        self.seg_save_target.set(SAVE_TARGET_LOCAL)
+        self.seg_save_target.pack(side="left")
+
         folder_box = ctk.CTkFrame(bottom, fg_color="transparent")
-        folder_box.grid(row=0, column=2, sticky="e", padx=(0, 14), pady=(10, 6))
+        folder_box.grid(row=0, column=3, sticky="e", padx=(0, 14), pady=(10, 6))
 
         self.lbl_folder = ctk.CTkLabel(
             folder_box,
@@ -971,7 +1017,7 @@ class SongSlideTab(ctk.CTkFrame):
         self.btn_folder.pack(side="left")
 
         status_row = ctk.CTkFrame(bottom, fg_color="transparent")
-        status_row.grid(row=1, column=0, columnspan=3, sticky="ew", padx=14, pady=(2, 10))
+        status_row.grid(row=1, column=0, columnspan=4, sticky="ew", padx=14, pady=(2, 10))
         status_row.grid_columnconfigure(0, weight=1)
 
         left_status = ctk.CTkFrame(status_row, fg_color="transparent")
@@ -1056,11 +1102,65 @@ class SongSlideTab(ctk.CTkFrame):
     # ── Status & helper utilities ─────────────────────────────────────────────
 
     def _safe_after(self, callback) -> None:
+        if self._closed:
+            return
+        self._ui_queue.put(callback)
+
+    def _drain_ui_queue(self) -> None:
+        self._poll_after_id = None
+        if self._closed:
+            return
         try:
-            if self.winfo_exists():
-                self.after(0, callback)
-        except Exception:
-            pass
+            if not self.winfo_exists():
+                self._closed = True
+                return
+        except tk.TclError:
+            self._closed = True
+            return
+
+        while not self._closed:
+            try:
+                callback = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                if self.winfo_exists():
+                    callback()
+            except tk.TclError:
+                self._closed = True
+                break
+
+        if not self._closed:
+            try:
+                if self.winfo_exists():
+                    self._poll_after_id = self.after(20, self._drain_ui_queue)
+            except tk.TclError:
+                self._closed = True
+
+    def destroy(self) -> None:
+        self._closed = True
+        if self._poll_after_id is not None:
+            try:
+                self.after_cancel(self._poll_after_id)
+            except Exception:
+                pass
+            self._poll_after_id = None
+        super().destroy()
+
+    def set_online_config(self, url: str, pin: str) -> None:
+        """Update Google Apps Script Web App URL and PIN for Online Drive operations."""
+        self._online_url = str(url or "").strip()
+        self._online_pin = str(pin or "").strip()
+
+    def _get_drive_client(self) -> DriveLibraryClient | None:
+        return build_drive_client(
+            self._online_url,
+            self._online_pin,
+            cache_root=self._online_cache_root,
+        )
+
+    def _on_save_target_changed(self, _value: str) -> None:
+        self._update_controls_state()
 
     def _set_status(self, text: str, kind: str = "neutral") -> None:
         self._status_kind = kind
@@ -1086,25 +1186,34 @@ class SongSlideTab(ctk.CTkFrame):
         self._update_folder_label()
 
     def ensure_templates_scanned(self) -> None:
-        """Scan template_dir lazily on first visit to Tab 2 so startup never launches PowerPoint COM."""
+        """Scan template_dir lazily on first visit and auto-refresh if new files were copied in."""
         if self._template_dir_scanned:
-            return
+            latest = discover_templates_in_dir(self.template_dir, limit=4)
+            if latest == self._dir_templates:
+                return
         self._template_dir_scanned = True
         self._scan_template_dir(trigger_render=not bool(os.environ.get("PYTEST_CURRENT_TEST")))
 
     def set_template_dir(self, folder: Path | None) -> None:
-        resolved = folder.resolve() if (folder is not None and folder.is_dir()) else None
+        resolved = folder.resolve() if folder is not None else None
         if resolved == self.template_dir:
-            return
+            latest = discover_templates_in_dir(self.template_dir, limit=4)
+            if self._template_dir_scanned and latest == self._dir_templates:
+                return
         self.template_dir = resolved
         self._template_dir_scanned = True
         self._scan_template_dir(trigger_render=not bool(os.environ.get("PYTEST_CURRENT_TEST")))
 
     def _choose_output_dir(self) -> None:
+        initial_dir = (
+            self.output_dir
+            if self.output_dir.is_dir()
+            else (self.output_dir.parent if self.output_dir.parent.is_dir() else Path.home())
+        )
         chosen = filedialog.askdirectory(
             parent=self,
             title="Chọn thư mục lưu file PowerPoint bài hát",
-            initialdir=str(self.output_dir),
+            initialdir=str(initial_dir),
         )
         if chosen:
             self.output_dir = Path(chosen).resolve()
@@ -2137,7 +2246,8 @@ class SongSlideTab(ctk.CTkFrame):
         self._set_btn_state("del", self.btn_delete_song, "normal" if (total > 1 and not disabled) else "disabled")
         self._set_btn_state("tpl", self.btn_pick_custom_tpl, "disabled" if disabled else "normal")
         self._set_btn_state("clear_tpl", self.btn_clear_custom_tpl, "disabled" if disabled else "normal")
-        self._set_btn_state("folder", self.btn_folder, "disabled" if disabled else "normal")
+        is_online_only = hasattr(self, "seg_save_target") and self.seg_save_target.get() == SAVE_TARGET_ONLINE
+        self._set_btn_state("folder", self.btn_folder, "disabled" if (disabled or is_online_only) else "normal")
         self._set_btn_state("create", self.btn_create_ppt, "disabled" if disabled else "normal")
 
         dest_state = "normal" if (has_output and not disabled) else "disabled"
@@ -2156,6 +2266,33 @@ class SongSlideTab(ctk.CTkFrame):
         self._save_current_song_fields()
         opts = self._collect_options()
 
+        save_target = self.seg_save_target.get()
+        save_local = save_target in (SAVE_TARGET_LOCAL, SAVE_TARGET_BOTH)
+        save_online = save_target in (SAVE_TARGET_ONLINE, SAVE_TARGET_BOTH)
+
+        if save_online and not self._online_url:
+            self._set_status("Chưa cấu hình Link Kho Online trong Cài đặt.", "warning")
+            messagebox.showwarning(
+                "Chưa cấu hình Kho Online",
+                "Vui lòng mở Cài đặt và nhập Link Google Apps Script Web App trước khi lưu lên Kho Online.",
+                parent=self,
+            )
+            return
+
+        temp_dir_obj: tempfile.TemporaryDirectory[str] | None = None
+        if save_local:
+            target_dir = self.output_dir
+            try:
+                target_dir.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                friendly = theme.format_file_save_error(exc, target_dir, "PowerPoint")
+                self._set_status(f"Lỗi: {friendly.splitlines()[0]}", "danger")
+                messagebox.showerror("Không thể tạo thư mục lưu", friendly, parent=self)
+                return
+        else:
+            temp_dir_obj = tempfile.TemporaryDirectory(prefix="tool_slide_ppt_online_")
+            target_dir = Path(temp_dir_obj.name)
+
         export_jobs: list[tuple[list[SlideSpec], Path]] = []
         used_names: set[str] = set()
         for idx, draft in enumerate(self.songs):
@@ -2166,13 +2303,15 @@ class SongSlideTab(ctk.CTkFrame):
                 draft.title, fallback=f"Bài Hát {idx + 1}"
             )
             if _INVALID_FILENAME_RE.search(raw_name):
+                if temp_dir_obj is not None:
+                    temp_dir_obj.cleanup()
                 messagebox.showwarning(
                     "Tên file không hợp lệ",
                     f"Tên file của Bài {idx + 1} ('{raw_name}') chứa ký tự không hợp lệ: \\ / : * ? \" < > |",
                     parent=self,
                 )
                 return
-            out_path = self.output_dir / raw_name
+            out_path = target_dir / raw_name
             if out_path.suffix.lower() != ".pptx":
                 out_path = out_path.with_suffix(".pptx")
             # Avoid silently colliding two songs in the same batch onto the same filename
@@ -2185,6 +2324,8 @@ class SongSlideTab(ctk.CTkFrame):
             export_jobs.append((slides, dedup_path))
 
         if not export_jobs:
+            if temp_dir_obj is not None:
+                temp_dir_obj.cleanup()
             messagebox.showwarning(
                 "Chưa có nội dung",
                 "Vui lòng nhập lời bài hát (hoặc lấy từ Tab Word) trước khi tạo PowerPoint.",
@@ -2192,20 +2333,32 @@ class SongSlideTab(ctk.CTkFrame):
             )
             return
 
-        existing = [path.name for _, path in export_jobs if path.exists()]
-        if existing:
-            preview_names = "\n".join(f"• {name}" for name in existing[:5])
-            if len(existing) > 5:
-                preview_names += f"\n... và {len(existing) - 5} file khác"
-            overwrite = messagebox.askyesno(
-                "File đã tồn tại",
-                f"File sau đã tồn tại trong thư mục đích:\n{preview_names}\n\nBạn có muốn ghi đè không?",
-                parent=self,
-            )
-            if not overwrite:
-                return
+        if save_local:
+            existing = [path.name for _, path in export_jobs if path.exists()]
+            if existing:
+                preview_names = "\n".join(f"• {name}" for name in existing[:5])
+                if len(existing) > 5:
+                    preview_names += f"\n... và {len(existing) - 5} file khác"
+                overwrite = messagebox.askyesno(
+                    "File đã tồn tại",
+                    f"File sau đã tồn tại trong thư mục đích:\n{preview_names}\n\nBạn có muốn ghi đè không?",
+                    parent=self,
+                )
+                if not overwrite:
+                    return
 
         tpl_path = self._selected_template_source
+        drive_client = self._get_drive_client() if save_online else None
+        marshaled_prompt = (
+            make_threadsafe_overwrite_prompt(
+                self,
+                self._safe_after,
+                self._prompt_online_overwrite,
+                is_closed=lambda: self._closed,
+            )
+            if save_online
+            else None
+        )
         self._is_busy = True
         self.progress.set(0)
         self._set_status(f"Đang tạo {len(export_jobs)} file PowerPoint...", "neutral")
@@ -2231,10 +2384,36 @@ class SongSlideTab(ctk.CTkFrame):
                         progress_callback=_on_progress,
                     )
                     saved_paths.append(saved)
-                self._safe_after(lambda: self._on_export_success(saved_paths))
+
+                upload_result: tuple[int, int, list[str]] | None = None
+                if save_online and saved_paths and drive_client is not None:
+                    self._safe_after(
+                        lambda: self._on_progress_ui(1.0, "Đang tải lên Kho Online...")
+                    )
+                    upload_items = [(p, p.name) for p in saved_paths]
+                    upload_result = upload_files_with_confirmation(
+                        self,
+                        drive_client,
+                        "ppt",
+                        upload_items,
+                        prompt_fn=marshaled_prompt,
+                        bucket="songs",
+                    )
+
+                self._safe_after(
+                    lambda: self._on_export_success(
+                        saved_paths,
+                        save_local=save_local,
+                        save_online=save_online,
+                        upload_result=upload_result,
+                    )
+                )
             except Exception as exc:
                 friendly = theme.format_file_save_error(exc, current_target, "PowerPoint")
                 self._safe_after(lambda err=friendly: self._on_export_error(err))
+            finally:
+                if temp_dir_obj is not None:
+                    temp_dir_obj.cleanup()
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -2244,12 +2423,40 @@ class SongSlideTab(ctk.CTkFrame):
         self.progress.set(ratio)
         self._set_status(msg, "neutral")
 
-    def _on_export_success(self, saved_paths: list[Path]) -> None:
+    def _on_export_success(
+        self,
+        saved_paths: list[Path],
+        *,
+        save_local: bool = True,
+        save_online: bool = False,
+        upload_result: tuple[int, int, list[str]] | None = None,
+    ) -> None:
         if not self.winfo_exists():
             return
-        self._is_busy = False
         self.progress.set(1.0)
-        self.last_output_path = saved_paths[-1] if saved_paths else None
+        if save_local:
+            self.last_output_path = saved_paths[-1] if saved_paths else None
+        self._is_busy = False
+
+        if save_online and saved_paths:
+            if upload_result is None:
+                self._set_status("Chưa cấu hình Link Kho Online trong Cài đặt.", "warning")
+                self._update_controls_state()
+                return
+            uploaded, skipped, errors = upload_result
+            status_text, status_kind = format_online_upload_status(
+                uploaded,
+                skipped,
+                errors,
+                local_saved_label=f"{len(saved_paths)} file" if save_local else "",
+                item_label="file PowerPoint",
+            )
+            self._set_status(status_text, status_kind)
+            self._update_controls_state()
+            if errors:
+                messagebox.showerror("Lỗi tải lên Kho Online", "\n".join(errors), parent=self)
+            return
+
         if len(saved_paths) == 1:
             self._set_status(f"Hoàn tất! Đã tạo: {saved_paths[0].name}", "success")
         else:
@@ -2395,9 +2602,12 @@ class SongSlideTab(ctk.CTkFrame):
             self._lbl_font,
             self._lbl_font_size,
             self._lbl_color,
+            self._lbl_save_target,
             self.lbl_folder,
         ):
             lbl.configure(text_color=theme.TEXT_SECONDARY)
+
+        theme.sync_segmented_button_theme(self.seg_save_target)
 
         self.lbl_tpl_status.configure(text_color=theme.status_color(self._tpl_status_kind))
         self.lbl_status.configure(text_color=theme.status_color(self._status_kind))
