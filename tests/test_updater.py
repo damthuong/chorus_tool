@@ -260,3 +260,37 @@ def test_safe_extract_zip_blocks_zip_slip_real_archive(tmp_path: Path):
 
     assert not (tmp_path / "evil.txt").exists()
     assert not (extract_dir.parent / "evil.txt").exists()
+
+
+def test_spawn_exe_replacer_runs_real_powershell_and_replaces_target(tmp_path: Path):
+    """End-to-end Windows check: real PowerShell waits for PID, replaces target, and relaunches it."""
+    import sys
+    import time
+
+    if sys.platform != "win32":
+        pytest.skip("Windows-only PowerShell self-replace test")
+
+    marker = tmp_path / "relaunched.txt"
+    target = tmp_path / "fake_app.cmd"
+    staged = tmp_path / "fake_app.cmd.new"
+    target.write_text("@echo OLD\r\n", encoding="utf-8")
+    staged.write_text(f'@echo LAUNCHED>"{marker}"\r\n', encoding="utf-8")
+
+    # Spawn a short-lived dummy process so Wait-Process genuinely waits for it to exit
+    dummy = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(0.25)"],
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    updater._spawn_exe_replacer(dummy.pid, staged, target)
+
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        if not staged.exists() and marker.is_file():
+            break
+        time.sleep(0.1)
+
+    dummy.wait(timeout=5)
+    assert not staged.exists(), "Staged .new file was not moved onto target (PowerShell failed to run)"
+    assert target.is_file()
+    assert "LAUNCHED" in target.read_text(encoding="utf-8")
+    assert marker.is_file(), "Target was replaced but Start-Process did not relaunch it"

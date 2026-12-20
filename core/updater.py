@@ -210,7 +210,9 @@ def _spawn_exe_replacer(
     parent_pid: int | None = None,
 ) -> None:
     encoded = _build_exe_replace_ps_command(pid, staged_exe, target_exe, parent_pid=parent_pid)
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+        subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+    )
     subprocess.Popen(
         [
             "powershell",
