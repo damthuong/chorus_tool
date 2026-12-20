@@ -1,17 +1,174 @@
-"""Unit tests for core.updater (version config, remote checks, Git pull & ZIP fallback)."""
+"""Real end-to-end tests for core.updater (HTTP server, Git repo, ZIP, PowerShell self-replace & UI)."""
 
 from __future__ import annotations
 
+import base64
+import http.server
 import io
 import json
+import os
 import re
 import subprocess
+import sys
+import threading
+import time
 import zipfile
 from pathlib import Path
 
 import pytest
 
 import core.updater as updater
+
+
+class _LocalUpdateHttpServer:
+    """Real localhost HTTP server serving app_config.json, ZIP archive, and EXE binary."""
+
+    def __init__(self) -> None:
+        self.config_payload: dict | None = {"app_version": "1.1.0"}
+        self.config_status: int = 200
+        self.zip_bytes: bytes = b""
+        self.exe_bytes: bytes = b""
+        self.exe_status: int = 200
+        self.exe_truncate_after: int | None = None
+        self.requests: list[str] = []
+        self._server: http.server.ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def url(self) -> str:
+        assert self._server is not None
+        host, port = self._server.server_address
+        return f"http://{host}:{port}"
+
+    def __enter__(self) -> "_LocalUpdateHttpServer":
+        outer = self
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _format, *_args):
+                return
+
+            def do_GET(self):
+                path = self.path.split("?", 1)[0]
+                outer.requests.append(path)
+                if path == "/app_config.json":
+                    if outer.config_status != 200 or outer.config_payload is None:
+                        self.send_response(outer.config_status)
+                        self.end_headers()
+                        self.wfile.write(b"error")
+                        return
+                    body = json.dumps(outer.config_payload).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if path == "/archive.zip":
+                    body = outer.zip_bytes
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/zip")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if path == "/ToolSlide.exe":
+                    if outer.exe_status != 200:
+                        body = b"<html>404 Not Found</html>"
+                        self.send_response(outer.exe_status)
+                        self.send_header("Content-Type", "text/html")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    body = outer.exe_bytes
+                    if outer.exe_truncate_after is not None:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Content-Length", str(len(body) + 4096))
+                        self.end_headers()
+                        self.wfile.write(body[: outer.exe_truncate_after])
+                        self.wfile.flush()
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                self.send_response(404)
+                self.end_headers()
+
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_args) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+
+
+def _git(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        timeout=20.0,
+    )
+    assert proc.returncode == 0, f"git {' '.join(args)} failed: {proc.stderr or proc.stdout}"
+    return proc
+
+
+def _init_real_git_remote_and_clone(tmp_path: Path, initial_ver: str = "1.0.0", remote_ver: str = "1.2.0") -> tuple[Path, Path]:
+    """Create a real bare Git remote and a real cloned local repo with a newer commit on origin/main."""
+    remote = tmp_path / "remote.git"
+    publisher = tmp_path / "publisher"
+    local_app = tmp_path / "local_app"
+    remote.mkdir()
+    publisher.mkdir()
+
+    _git(["init", "--bare", "--initial-branch=main"], cwd=remote)
+    _git(["init", "--initial-branch=main"], cwd=publisher)
+    _git(["config", "user.email", "test@toolslide.local"], cwd=publisher)
+    _git(["config", "user.name", "ToolSlide Test"], cwd=publisher)
+    _git(["remote", "add", "origin", str(remote)], cwd=publisher)
+
+    (publisher / "app_config.json").write_text(
+        json.dumps({"app_version": initial_ver, "repo_url": str(remote), "git_remote": "origin", "git_branch": "main"}),
+        encoding="utf-8",
+    )
+    (publisher / "main.py").write_text(f"# version {initial_ver}\n", encoding="utf-8")
+    _git(["add", "."], cwd=publisher)
+    _git(["commit", "-m", f"release {initial_ver}"], cwd=publisher)
+    _git(["push", "-u", "origin", "main"], cwd=publisher)
+
+    # Clone into local_app at initial_ver
+    _git(["clone", "--branch", "main", str(remote), str(local_app)], cwd=tmp_path)
+
+    # Publish a newer commit to remote.git
+    (publisher / "app_config.json").write_text(
+        json.dumps({"app_version": remote_ver, "repo_url": str(remote), "git_remote": "origin", "git_branch": "main"}),
+        encoding="utf-8",
+    )
+    (publisher / "main.py").write_text(f"# version {remote_ver}\n", encoding="utf-8")
+    _git(["add", "."], cwd=publisher)
+    _git(["commit", "-m", f"release {remote_ver}"], cwd=publisher)
+    _git(["push", "origin", "main"], cwd=publisher)
+
+    return remote, local_app
 
 
 def test_parse_and_compare_semver_versions():
@@ -32,168 +189,187 @@ def test_load_app_config_reads_project_json():
     assert "github.com/damthuong/chorus_tool" in cfg.repo_url
 
 
-def test_check_for_updates_detects_newer_and_up_to_date(tmp_path: Path, monkeypatch):
+def test_check_for_updates_via_real_local_http_server(tmp_path: Path, monkeypatch):
     (tmp_path / "app_config.json").write_text(
         json.dumps({"app_version": "1.0.0", "repo_url": "https://github.com/damthuong/chorus_tool.git"}),
         encoding="utf-8",
     )
 
-    monkeypatch.setattr(updater, "_fetch_remote_config_via_http", lambda _cfg, timeout=8.0: {"app_version": "1.1.0"})
-    res_new = updater.check_for_updates(tmp_path)
-    assert res_new.has_update is True
-    assert res_new.status == "update_available"
-    assert res_new.latest_version == "1.1.0"
+    with _LocalUpdateHttpServer() as srv:
+        monkeypatch.setattr(updater, "_github_raw_config_url", lambda _cfg: f"{srv.url}/app_config.json")
 
-    monkeypatch.setattr(updater, "_fetch_remote_config_via_http", lambda _cfg, timeout=8.0: {"app_version": "1.0.0"})
-    res_same = updater.check_for_updates(tmp_path)
-    assert res_same.has_update is False
-    assert res_same.status == "up_to_date"
+        srv.config_payload = {"app_version": "1.1.0"}
+        res_new = updater.check_for_updates(tmp_path)
+        assert res_new.has_update is True
+        assert res_new.status == "update_available"
+        assert res_new.latest_version == "1.1.0"
+        assert res_new.source == "github_raw"
+
+        srv.config_payload = {"app_version": "1.0.0"}
+        res_same = updater.check_for_updates(tmp_path)
+        assert res_same.has_update is False
+        assert res_same.status == "up_to_date"
+
+        srv.config_status = 500
+        res_err = updater.check_for_updates(tmp_path)
+        assert res_err.has_update is False
+        assert res_err.status == "error"
+        assert len(srv.requests) == 3
 
 
-def test_update_to_latest_uses_git_pull_and_blocks_dirty_tree(tmp_path: Path, monkeypatch):
-    (tmp_path / ".git").mkdir()
-    (tmp_path / "app_config.json").write_text(json.dumps({"app_version": "1.0.0"}), encoding="utf-8")
-    monkeypatch.setattr(updater.shutil, "which", lambda _name: "git")
+def test_update_to_latest_uses_real_git_fetch_status_and_pull(tmp_path: Path):
+    if updater.shutil.which("git") is None:
+        pytest.skip("git CLI not installed")
 
-    # Dirty working tree should refuse automatic pull
-    monkeypatch.setattr(
-        updater,
-        "_run_git",
-        lambda args, cwd, timeout=15.0: subprocess.CompletedProcess(args, 0, stdout=" M main.py\n", stderr=""),
-    )
-    dirty_res = updater.update_to_latest(tmp_path)
+    _remote, local_app = _init_real_git_remote_and_clone(tmp_path, initial_ver="1.0.0", remote_ver="1.2.0")
+
+    # Non-github repo_url skips github_raw and checks remote via real `git fetch` + `git show`
+    check_res = updater.check_for_updates(local_app)
+    assert check_res.has_update is True
+    assert check_res.source == "git"
+    assert check_res.latest_version == "1.2.0"
+
+    # Dirty working tree blocks real `git pull`
+    (local_app / "main.py").write_text("# uncommitted edit\n", encoding="utf-8")
+    dirty_res = updater.update_to_latest(local_app)
     assert dirty_res.ok is False
     assert dirty_res.method == "git"
+    assert "chưa commit" in dirty_res.message
 
-    # Clean working tree runs git pull --ff-only
-    calls: list[list[str]] = []
-
-    def fake_git(args, cwd, timeout=15.0):
-        calls.append(args)
-        if args[0] == "pull":
-            (tmp_path / "app_config.json").write_text(json.dumps({"app_version": "1.2.0"}), encoding="utf-8")
-        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(updater, "_run_git", fake_git)
-    ok_res = updater.update_to_latest(tmp_path)
+    # Clean working tree runs real `git pull --ff-only origin main`
+    (local_app / "main.py").write_text("# version 1.0.0\n", encoding="utf-8")
+    ok_res = updater.update_to_latest(local_app)
     assert ok_res.ok is True
     assert ok_res.method == "git"
     assert ok_res.new_version == "1.2.0"
-    assert ["pull", "--ff-only", "origin", "main"] in calls
+    assert (local_app / "main.py").read_text(encoding="utf-8").strip() == "# version 1.2.0"
 
 
-def test_update_to_latest_falls_back_to_github_zip_without_git(tmp_path: Path, monkeypatch):
-    (tmp_path / "app_config.json").write_text(
+def test_update_to_latest_downloads_real_zip_over_http_without_git(tmp_path: Path, monkeypatch):
+    app_dir = tmp_path / "no_git_app"
+    app_dir.mkdir()
+    (app_dir / "app_config.json").write_text(
         json.dumps({"app_version": "1.0.0", "repo_url": "https://github.com/damthuong/chorus_tool.git"}),
         encoding="utf-8",
     )
-    venv_marker = tmp_path / ".venv" / "keep.txt"
+    venv_marker = app_dir / ".venv" / "keep.txt"
     venv_marker.parent.mkdir()
     venv_marker.write_text("keep-me", encoding="utf-8")
 
-    # Build an in-memory GitHub archive zip
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         zf.writestr("chorus_tool-main/app_config.json", json.dumps({"app_version": "1.3.0"}))
-        zf.writestr("chorus_tool-main/main.py", "# updated main")
+        zf.writestr("chorus_tool-main/main.py", "# updated via real http zip\n")
         zf.writestr("chorus_tool-main/.venv/keep.txt", "should-not-overwrite")
-    zip_bytes = buf.getvalue()
 
-    class _FakeResp:
-        def __enter__(self):
-            return self
+    with _LocalUpdateHttpServer() as srv:
+        srv.zip_bytes = buf.getvalue()
+        monkeypatch.setattr(updater, "_github_zip_url", lambda _cfg: f"{srv.url}/archive.zip")
 
-        def __exit__(self, *_args):
-            return False
-
-        def read(self):
-            return zip_bytes
-
-    monkeypatch.setattr(updater.shutil, "which", lambda _name: None)
-    monkeypatch.setattr(updater.urllib.request, "urlopen", lambda _req, timeout=30.0, **_kw: _FakeResp())
-
-    res = updater.update_to_latest(tmp_path)
-    assert res.ok is True
-    assert res.method == "zip"
-    assert res.new_version == "1.3.0"
-    assert (tmp_path / "main.py").read_text(encoding="utf-8") == "# updated main"
-    assert venv_marker.read_text(encoding="utf-8") == "keep-me"
+        # No .git folder in app_dir naturally triggers real HTTP ZIP download & extraction
+        res = updater.update_to_latest(app_dir)
+        assert res.ok is True
+        assert res.method == "zip"
+        assert res.new_version == "1.3.0"
+        assert (app_dir / "main.py").read_text(encoding="utf-8") == "# updated via real http zip\n"
+        assert venv_marker.read_text(encoding="utf-8") == "keep-me"
+        assert "/archive.zip" in srv.requests
 
 
-def test_frozen_exe_prefers_meipass_config_and_self_replaces_with_unicode_path(tmp_path: Path, monkeypatch):
-    import base64
+def test_frozen_exe_real_http_download_rejects_bad_and_replaces_via_real_powershell(tmp_path: Path, monkeypatch):
+    """Real HTTP download + real PowerShell self-replace in a Unicode directory with spaces."""
+    if sys.platform != "win32":
+        pytest.skip("Windows-only PowerShell self-replace test")
 
+    real_python = sys.executable
     meipass_dir = tmp_path / "meipass"
     app_dir = tmp_path / "Thư mục Tiếng Việt"
     meipass_dir.mkdir()
     app_dir.mkdir()
-    (meipass_dir / "app_config.json").write_text(json.dumps({"app_version": "2.0.0"}), encoding="utf-8")
-    (app_dir / "app_config.json").write_text(json.dumps({"app_version": "1.0.0"}), encoding="utf-8")
 
-    fake_exe = app_dir / "ToolSlide.exe"
-    fake_exe.write_bytes(b"MZ" + b"0" * 64)
+    target_cmd = app_dir / "ToolSlide.cmd"
+    target_cmd.write_text("@echo OLD\n", encoding="utf-8")
+    marker = tmp_path / "relaunched_ok.txt"
 
-    monkeypatch.setattr(updater.sys, "frozen", True, raising=False)
-    monkeypatch.setattr(updater.sys, "_MEIPASS", str(meipass_dir), raising=False)
-    monkeypatch.setattr(updater.sys, "executable", str(fake_exe))
+    with _LocalUpdateHttpServer() as srv:
+        exe_url = f"{srv.url}/ToolSlide.exe"
+        (meipass_dir / "app_config.json").write_text(
+            json.dumps({"app_version": "2.0.0", "exe_download_url": exe_url}),
+            encoding="utf-8",
+        )
+        (app_dir / "app_config.json").write_text(
+            json.dumps({"app_version": "1.0.0", "exe_download_url": exe_url}),
+            encoding="utf-8",
+        )
 
-    cfg = updater.load_app_config()
-    assert cfg.app_version == "2.0.0"
+        # Verify frozen config resolution prefers _MEIPASS over stale external app_config.json
+        monkeypatch.setattr(updater.sys, "frozen", True, raising=False)
+        monkeypatch.setattr(updater.sys, "_MEIPASS", str(meipass_dir), raising=False)
+        monkeypatch.setattr(updater.sys, "executable", str(target_cmd))
+        cfg = updater.load_app_config()
+        assert cfg.app_version == "2.0.0"
+        assert cfg.exe_download_url == exe_url
 
-    # Reject non-PE HTML payload and remove staged .new file
-    class _HtmlResp:
-        def __enter__(self):
-            return self
+        # 1. HTTP 404 HTML payload is rejected and .new file is cleaned up
+        srv.exe_status = 404
+        res_404 = updater._apply_frozen_exe_update(cfg, current_exe=target_cmd, min_exe_bytes=16)
+        assert res_404.ok is False
+        assert res_404.method == "frozen_exe"
+        assert not (app_dir / "ToolSlide.cmd.new").exists()
 
-        def __exit__(self, *_args):
-            return False
+        # 2. HTTP 200 with non-PE HTML content is rejected and .new file is cleaned up
+        srv.exe_status = 200
+        srv.exe_bytes = b"<html>not an exe</html>" * 10
+        res_html = updater._apply_frozen_exe_update(cfg, current_exe=target_cmd, min_exe_bytes=16)
+        assert res_html.ok is False
+        assert res_html.method == "frozen_exe"
+        assert not (app_dir / "ToolSlide.cmd.new").exists()
 
-        def read(self, _n=-1):
-            return b"<html>404</html>"
+        # 3. Truncated stream (simulated mid-download disconnect) is rejected cleanly
+        srv.exe_bytes = b"MZ" + b"X" * 100
+        srv.exe_truncate_after = 12
+        res_trunc = updater._apply_frozen_exe_update(cfg, current_exe=target_cmd, min_exe_bytes=64)
+        assert res_trunc.ok is False
+        assert not (app_dir / "ToolSlide.cmd.new").exists()
+        assert target_cmd.read_text(encoding="utf-8").strip() == "@echo OLD"
 
-    bad_payload = io.BytesIO(b"<html>404</html>")
-    monkeypatch.setattr(updater.urllib.request, "urlopen", lambda _req, timeout=60.0, **_kw: bad_payload)
-    bad_res = updater._apply_frozen_exe_update(cfg, current_exe=fake_exe, min_exe_bytes=16)
-    assert bad_res.ok is False
-    assert bad_res.method == "frozen_exe"
-    assert not (app_dir / "ToolSlide.exe.new").exists()
+        # 4. Valid real Windows PE executable downloaded over real HTTP in a real child Python process
+        # that exits, letting real PowerShell move .new onto target in a Unicode folder and launch it.
+        srv.exe_truncate_after = None
+        real_pe_path = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "hostname.exe"
+        assert real_pe_path.is_file(), f"Missing system PE binary for test: {real_pe_path}"
+        real_pe_bytes = real_pe_path.read_bytes()
+        srv.exe_bytes = real_pe_bytes
 
-    # Valid PE binary spawns UTF-16LE encoded PowerShell replacer with Unicode path intact
-    spawned: list[tuple[int, Path, Path, int | None]] = []
-    valid_pe = io.BytesIO(b"MZ" + b"\x90" * 128)
-    captured_contexts: list[object] = []
+        target_exe = app_dir / "ToolSlide.exe"
+        target_exe.write_bytes(b"MZ" + b"OLD_BINARY" * 8)
 
-    def _fake_urlopen(_req, timeout=60.0, context=None):
-        captured_contexts.append(context)
-        return valid_pe
+        child_code = (
+            "from pathlib import Path\n"
+            "import core.updater as u\n"
+            f"cfg = u.AppConfig(app_version='2.0.0', exe_download_url={exe_url!r})\n"
+            f"res = u._apply_frozen_exe_update(cfg, current_exe=Path({str(target_exe)!r}), min_exe_bytes=1024)\n"
+            "assert res.ok and res.method == 'exe_replace' and res.requires_exit, res\n"
+        )
+        project_root = Path(__file__).resolve().parent.parent
+        proc = subprocess.run(
+            [real_python, "-c", child_code],
+            cwd=str(project_root),
+            capture_output=True,
+            text=True,
+            timeout=20.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        assert proc.returncode == 0, f"Child update runner failed: {proc.stderr or proc.stdout}"
 
-    monkeypatch.setattr(updater.urllib.request, "urlopen", _fake_urlopen)
-    monkeypatch.setattr(
-        updater,
-        "_spawn_exe_replacer",
-        lambda pid, src, dst, *, parent_pid=None: spawned.append((pid, src, dst, parent_pid)),
-    )
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if not (app_dir / "ToolSlide.exe.new").exists() and target_exe.read_bytes() == real_pe_bytes:
+                break
+            time.sleep(0.1)
 
-    ok_res = updater._apply_frozen_exe_update(cfg, current_exe=fake_exe, min_exe_bytes=32)
-    assert ok_res.ok is True
-    assert ok_res.method == "exe_replace"
-    assert ok_res.requires_exit is True
-    assert len(spawned) == 1
-    assert spawned[0][1] == app_dir / "ToolSlide.exe.new"
-    assert spawned[0][2] == fake_exe
-    assert spawned[0][3] is not None
-
-    assert len(captured_contexts) == 1
-    assert isinstance(captured_contexts[0], updater.ssl.SSLContext)
-    assert captured_contexts[0].verify_mode == updater.ssl.CERT_REQUIRED
-    assert captured_contexts[0].check_hostname is True
-
-    encoded_ps = updater._build_exe_replace_ps_command(1234, spawned[0][1], spawned[0][2])
-    decoded_ps = base64.b64decode(encoded_ps).decode("utf-16le")
-    assert "Thư mục Tiếng Việt" in decoded_ps
-    assert "$appPid = 1234" in decoded_ps
-    assert "Wait-Process -Id $appPid" in decoded_ps
-    assert re.search(r"\$pid\b", decoded_ps, re.IGNORECASE) is None
+        assert not (app_dir / "ToolSlide.exe.new").exists(), "Staged .new file was not moved onto target"
+        assert target_exe.read_bytes() == real_pe_bytes
 
 
 def test_create_ssl_context_loads_verified_ca_bundle(monkeypatch):
@@ -222,8 +398,6 @@ def test_create_ssl_context_loads_verified_ca_bundle(monkeypatch):
 
 
 def test_build_exe_replace_ps_command_uses_app_and_boot_pid_after_dst(tmp_path: Path):
-    import base64
-
     staged = tmp_path / "ToolSlide.exe.new"
     target = tmp_path / "ToolSlide.exe"
     encoded = updater._build_exe_replace_ps_command(1111, staged, target, parent_pid=2222)
@@ -263,20 +437,18 @@ def test_safe_extract_zip_blocks_zip_slip_real_archive(tmp_path: Path):
 
 
 def test_spawn_exe_replacer_runs_real_powershell_and_replaces_target(tmp_path: Path):
-    """End-to-end Windows check: real PowerShell waits for PID, replaces target, and relaunches it."""
-    import sys
-    import time
-
+    """End-to-end Windows check: real PowerShell waits for PID, replaces target in Unicode path, and relaunches it."""
     if sys.platform != "win32":
         pytest.skip("Windows-only PowerShell self-replace test")
 
+    unicode_dir = tmp_path / "Thư mục Cập Nhật"
+    unicode_dir.mkdir()
     marker = tmp_path / "relaunched.txt"
-    target = tmp_path / "fake_app.cmd"
-    staged = tmp_path / "fake_app.cmd.new"
-    target.write_text("@echo OLD\r\n", encoding="utf-8")
-    staged.write_text(f'@echo LAUNCHED>"{marker}"\r\n', encoding="utf-8")
+    target = unicode_dir / "fake_app.cmd"
+    staged = unicode_dir / "fake_app.cmd.new"
+    target.write_text("@echo OLD\n", encoding="utf-8")
+    staged.write_text(f'@echo LAUNCHED>"{marker}"\n', encoding="utf-8")
 
-    # Spawn a short-lived dummy process so Wait-Process genuinely waits for it to exit
     dummy = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(0.25)"],
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -294,3 +466,44 @@ def test_spawn_exe_replacer_runs_real_powershell_and_replaces_target(tmp_path: P
     assert target.is_file()
     assert "LAUNCHED" in target.read_text(encoding="utf-8")
     assert marker.is_file(), "Target was replaced but Start-Process did not relaunch it"
+
+
+def test_app_ui_update_badge_real_http_check_and_real_git_apply(tmp_path: Path, monkeypatch):
+    """Real UI flow: click version badge on ToolSlideApp, check via real HTTP, apply via real git pull."""
+    if updater.shutil.which("git") is None:
+        pytest.skip("git CLI not installed")
+
+    import ui.app as app_module
+    from core.user_settings import UserSettings
+    from tests.conftest import make_test_app, pump_until
+
+    _remote, local_app = _init_real_git_remote_and_clone(tmp_path, initial_ver="1.0.0", remote_ver="9.9.9")
+
+    # Point project root to local_app so ToolSlideApp checks & updates that real Git repo
+    monkeypatch.setattr(updater, "get_project_root", lambda: local_app)
+    info_messages: list[str] = []
+    monkeypatch.setattr(app_module.messagebox, "askyesno", lambda *_a, **_kw: True)
+    monkeypatch.setattr(app_module.messagebox, "showinfo", lambda _t, m, **_kw: info_messages.append(m))
+
+    with _LocalUpdateHttpServer() as srv:
+        srv.config_payload = {"app_version": "9.9.9"}
+        monkeypatch.setattr(updater, "_github_raw_config_url", lambda _cfg: f"{srv.url}/app_config.json")
+
+        app = make_test_app(initial_settings=UserSettings(worship_root_dir=str(tmp_path / "Worship")))
+        app.withdraw()
+        try:
+            app._start_update_check(silent=True)
+            pump_until(app, lambda: not app._checking_update, timeout=10.0)
+            assert app._latest_update_result is not None
+            assert app._latest_update_result.has_update is True
+            assert "9.9.9" in app.btn_version_badge.cget("text")
+
+            # User clicks the version badge -> confirms -> real background thread runs real git pull
+            app.btn_version_badge.invoke()
+            pump_until(app, lambda: not app._applying_update and len(info_messages) == 1, timeout=15.0)
+
+            assert "9.9.9" in app.btn_version_badge.cget("text")
+            assert "Đã cập nhật" in app.btn_version_badge.cget("text")
+            assert (local_app / "main.py").read_text(encoding="utf-8").strip() == "# version 9.9.9"
+        finally:
+            app.destroy()

@@ -6,8 +6,9 @@ from types import SimpleNamespace
 import pytest
 from PIL import Image
 
-from core.ppt_preview import FirstSlidePreview
-from tests.conftest import make_test_app
+from core.ppt_preview import FirstSlidePreview, render_presentation_previews
+from core.slide_builder import SlideSpec, create_song_presentation
+from tests.conftest import make_test_app, pump_until
 import ui.ppt_tab as ppt_tab_module
 from ui.ppt_tab import SlidePreviewDialog
 
@@ -120,28 +121,20 @@ def test_clicking_first_slide_preview_selects_and_deselects_background(tmp_path:
         app.destroy()
 
 
-def test_merge_button_forwards_selected_background_and_none_when_deselected(tmp_path: Path, monkeypatch):
-    source = (tmp_path / "source.pptx").resolve()
-    source.write_bytes(b"ppt")
-    source_2 = (tmp_path / "source_2.pptx").resolve()
-    source_2.write_bytes(b"ppt")
+@pytest.mark.com
+def test_merge_button_forwards_selected_background_and_none_when_deselected(tmp_path: Path):
+    source = create_song_presentation(
+        [SlideSpec(kind="lyric", lines=("Slide nguồn 1",))],
+        (tmp_path / "source.pptx").resolve(),
+        template_path=None,
+    )
+    source_2 = create_song_presentation(
+        [SlideSpec(kind="lyric", lines=("Slide nguồn 2",))],
+        (tmp_path / "source_2.pptx").resolve(),
+        template_path=None,
+    )
     background = tmp_path / "background.png"
     Image.new("RGB", (960, 540), (20, 83, 45)).save(background)
-    calls = []
-
-    class ImmediateThread:
-        def __init__(self, *, target, **_kwargs):
-            self.target = target
-
-        def start(self):
-            self.target()
-
-    monkeypatch.setattr(ppt_tab_module, "threading", SimpleNamespace(Thread=ImmediateThread))
-    monkeypatch.setattr(
-        ppt_tab_module,
-        "merge_presentations",
-        lambda files, output, **kwargs: calls.append((files, output, kwargs)) or output,
-    )
 
     app = make_test_app()
     try:
@@ -153,14 +146,32 @@ def test_merge_button_forwards_selected_background_and_none_when_deselected(tmp_
             source, None, background_path=background
         )
 
+        # 1. Merge with selected green background -> real background thread & real PowerPoint COM
+        tab.entry_output_name.delete(0, "end")
+        tab.entry_output_name.insert(0, "Merged_With_Bg")
+        out_with_bg = tmp_path / "Merged_With_Bg.pptx"
         tab._start_merge()
-        app.update()
-        assert calls[-1][2]["background_image_path"] == background
+        pump_until(app, lambda: not tab._is_busy and out_with_bg.is_file(), timeout=25.0)
+        assert tab._status_kind == "success"
 
+        rendered_bg = render_presentation_previews(out_with_bg, tmp_path / "preview_bg", width=320)
+        with Image.open(rendered_bg[0]) as img:
+            r, g, b = img.convert("RGB").getpixel((5, 5))
+            assert abs(r - 20) <= 15 and abs(g - 83) <= 15 and abs(b - 45) <= 15
+
+        # 2. Deselect background -> merged file retains original dark slide background (#0F172A)
         tab._selected_background_source = None
+        tab.entry_output_name.delete(0, "end")
+        tab.entry_output_name.insert(0, "Merged_No_Bg")
+        out_no_bg = tmp_path / "Merged_No_Bg.pptx"
         tab._start_merge()
-        app.update()
-        assert calls[-1][2]["background_image_path"] is None
+        pump_until(app, lambda: not tab._is_busy and out_no_bg.is_file(), timeout=25.0)
+        assert tab._status_kind == "success"
+
+        rendered_no_bg = render_presentation_previews(out_no_bg, tmp_path / "preview_no_bg", width=320)
+        with Image.open(rendered_no_bg[0]) as img:
+            r2, g2, b2 = img.convert("RGB").getpixel((5, 5))
+            assert not (abs(r2 - 20) <= 15 and abs(g2 - 83) <= 15 and abs(b2 - 45) <= 15)
     finally:
         app.destroy()
 
@@ -241,15 +252,15 @@ def test_chord_tab_two_column_preview_splits_by_line_and_supports_custom_font_in
         app.destroy()
 
 
-def test_ppt_file_rows_support_inline_move_delete_drag_and_clear_all(tmp_path: Path, monkeypatch):
-    f1 = (tmp_path / "a.pptx").resolve()
-    f2 = (tmp_path / "b.pptx").resolve()
-    f3 = (tmp_path / "c.pptx").resolve()
+@pytest.mark.com
+def test_ppt_file_rows_support_inline_move_delete_drag_and_clear_all(tmp_path: Path):
+    f1 = create_song_presentation([SlideSpec(kind="lyric", lines=("Bài A",))], (tmp_path / "a.pptx").resolve())
+    f2 = create_song_presentation([SlideSpec(kind="lyric", lines=("Bài B",))], (tmp_path / "b.pptx").resolve())
+    f3 = create_song_presentation([SlideSpec(kind="lyric", lines=("Bài C",))], (tmp_path / "c.pptx").resolve())
 
     app = make_test_app()
     try:
         tab = app.ppt_tab
-        monkeypatch.setattr(tab, "_trigger_first_slide_preview", lambda: None)
 
         tab.file_paths = [f1, f2, f3]
         tab.selected_index = 0
@@ -382,31 +393,20 @@ def test_chord_editor_supports_word_like_undo_redo_and_app_settings(tmp_path: Pa
         app.destroy()
 
 
+@pytest.mark.com
 def test_external_background_selection_and_silent_update_badge_only(tmp_path: Path, monkeypatch):
     from core.updater import UpdateCheckResult
     import ui.app as app_module
 
-    deck = (tmp_path / "song.pptx").resolve()
-    deck.write_bytes(b"ppt")
+    deck = create_song_presentation(
+        [SlideSpec(kind="lyric", lines=("Bài hát mẫu",))],
+        (tmp_path / "song.pptx").resolve(),
+        template_path=None,
+    )
     ext_bg = (tmp_path / "custom_bg.png").resolve()
     Image.new("RGB", (960, 540), (15, 94, 89)).save(ext_bg)
 
-    calls = []
     popup_calls = []
-
-    class ImmediateThread:
-        def __init__(self, *, target, **_kwargs):
-            self.target = target
-
-        def start(self):
-            self.target()
-
-    monkeypatch.setattr(ppt_tab_module, "threading", SimpleNamespace(Thread=ImmediateThread))
-    monkeypatch.setattr(
-        ppt_tab_module,
-        "merge_presentations",
-        lambda files, output, **kwargs: calls.append((files, output, kwargs)) or output,
-    )
     monkeypatch.setattr(app_module.messagebox, "askyesno", lambda *a, **k: popup_calls.append(a) or False)
     monkeypatch.setattr(ppt_tab_module.messagebox, "askyesnocancel", lambda *a, **k: False)
 
@@ -426,7 +426,7 @@ def test_external_background_selection_and_silent_update_badge_only(tmp_path: Pa
         assert "1.2.0" in app.btn_version_badge.cget("text")
         assert popup_calls == []
 
-        # Picking an external background image keeps file_paths untouched and forwards background on merge
+        # Picking an external background image keeps file_paths untouched and applies it via real COM merge
         tab = app.ppt_tab
         tab.file_paths = [deck]
         tab.output_dir = tmp_path
@@ -437,10 +437,15 @@ def test_external_background_selection_and_silent_update_badge_only(tmp_path: Pa
         assert tab._selected_background_source == ext_bg
         assert len(tab._first_slide_cards) == 2
 
+        out_path = tmp_path / "Slide_tong_hop.pptx"
         tab._start_merge()
-        app.update()
-        assert calls[-1][0] == [deck]
-        assert calls[-1][2]["background_image_path"] == ext_bg
+        pump_until(app, lambda: not tab._is_busy and out_path.is_file(), timeout=25.0)
+        assert tab._status_kind == "success"
+
+        rendered = render_presentation_previews(out_path, tmp_path / "preview_ext_bg", width=320)
+        with Image.open(rendered[0]) as img:
+            r, g, b = img.convert("RGB").getpixel((5, 5))
+            assert abs(r - 15) <= 15 and abs(g - 94) <= 15 and abs(b - 89) <= 15
 
         # Tab 2 Live Preview font tag scales dynamically when lyric_font_size changes
         app.chord_tab.songs[0].lyric_font_size = 14
@@ -661,25 +666,11 @@ def test_full_widget_tree_theme_audit_and_autohide_scrollbars_and_clear_external
         app.destroy()
 
 
-def test_three_tab_order_and_slide_tab_import_picker_and_export(tmp_path: Path, monkeypatch):
+@pytest.mark.com
+def test_three_tab_order_and_slide_tab_import_picker_and_export(tmp_path: Path):
+    import zipfile
     import ui.slide_tab as slide_tab_module
     from ui.app import TAB_MERGE, TAB_SLIDE, TAB_WORD
-
-    calls = []
-
-    class ImmediateThread:
-        def __init__(self, *, target, **_kwargs):
-            self.target = target
-
-        def start(self):
-            self.target()
-
-    monkeypatch.setattr(slide_tab_module, "threading", SimpleNamespace(Thread=ImmediateThread))
-    monkeypatch.setattr(
-        slide_tab_module,
-        "create_song_presentation",
-        lambda slides, out, **kwargs: calls.append((slides, Path(out), kwargs)) or Path(out),
-    )
 
     app = make_test_app()
     try:
@@ -758,14 +749,24 @@ def test_three_tab_order_and_slide_tab_import_picker_and_export(tmp_path: Path, 
         assert "2 file" in app.slide_tab.btn_create_ppt.cget("text")
 
         app.slide_tab.output_dir = tmp_path
+        out_song_1 = tmp_path / "Ngợi Khen Cha (Bản Mới).pptx"
+        out_song_2 = tmp_path / "Cùng Đến Dâng Lên Lời Suy Tôn.pptx"
         app.slide_tab._start_export()
-        app.update()
-        assert len(calls) == 2
-        assert calls[0][1] == tmp_path / "Ngợi Khen Cha (Bản Mới).pptx"
-        # Song 1 exported exactly 3 slides matching the user's Enter x2 manual split
-        assert len(calls[0][0]) == 3
-        assert calls[0][0][1].lines == ("Ngợi khen Cha nhân từ",)
-        assert calls[0][0][2].lines == ("Ngợi khen danh Ngài",)
+        pump_until(
+            app,
+            lambda: not app.slide_tab._is_busy and out_song_1.is_file() and out_song_2.is_file(),
+            timeout=30.0,
+        )
+        assert app.slide_tab._status_kind == "success"
+
+        # Song 1 exported exactly 3 real slides matching the user's Enter x2 manual split
+        with zipfile.ZipFile(out_song_1, "r") as zf:
+            slide_xmls = sorted(n for n in zf.namelist() if n.startswith("ppt/slides/slide") and n.endswith(".xml"))
+            assert len(slide_xmls) == 3
+            s2_xml = zf.read("ppt/slides/slide2.xml").decode("utf-8")
+            s3_xml = zf.read("ppt/slides/slide3.xml").decode("utf-8")
+            assert "Ngợi khen Cha nhân từ" in s2_xml
+            assert "Ngợi khen danh Ngài" in s3_xml
         # Default typography controls show concrete values (never 'Theo mẫu')
         assert app.slide_tab.opt_font_name.get() == "Segoe UI"
         assert app.slide_tab.opt_font_size.get() == "36"
@@ -800,10 +801,9 @@ def test_three_tab_order_and_slide_tab_import_picker_and_export(tmp_path: Path, 
 
 
 @pytest.mark.com
-def test_slide_tab_keeps_selected_template_after_changing_folder_and_real_com_exports(tmp_path: Path, monkeypatch):
-    """End-to-end UI + real PowerPoint COM test (no mock) verifying template is never lost."""
+def test_slide_tab_keeps_selected_template_after_changing_folder_and_real_com_exports(tmp_path: Path):
+    """End-to-end UI + real PowerPoint COM + real background thread test verifying template is never lost."""
     import os
-    import ui.slide_tab as slide_tab_module
     from core.ppt_worker import run_in_ppt_worker
     from core.slide_builder import _hex_to_bgr_int
 
@@ -843,15 +843,6 @@ def test_slide_tab_keeps_selected_template_after_changing_folder_and_real_com_ex
         other.write_bytes(mau_sang.read_bytes())
         os.utime(other, (2000 + i * 100, 2000 + i * 100))
 
-    class ImmediateThread:
-        def __init__(self, *, target, **_kwargs):
-            self.target = target
-
-        def start(self):
-            self.target()
-
-    monkeypatch.setattr(slide_tab_module, "threading", SimpleNamespace(Thread=ImmediateThread))
-
     app = make_test_app()
     try:
         tab = app.slide_tab
@@ -883,12 +874,11 @@ def test_slide_tab_keeps_selected_template_after_changing_folder_and_real_com_ex
         assert tab.template_dir == dir_a
         assert tab._selected_template_source == mau_sang
 
-        # Populate song and export for real via PowerPoint COM
+        # Populate song and export for real via real background thread + PowerPoint COM
         tab.import_songs([("Bởi Thần Ta", "Có núi ngăn trở\nNúi nhọn và cao trước mặt")])
-        tab._start_export()
-        app.update()
-
         out_file_1 = dir_b / "Bởi Thần Ta.pptx"
+        tab._start_export()
+        pump_until(app, lambda: not tab._is_busy and out_file_1.is_file(), timeout=25.0)
         assert out_file_1.is_file()
 
         # Verify exported file has template's light background & black Tahoma text (NOT #0F172A dark fallback)
@@ -914,13 +904,13 @@ def test_slide_tab_keeps_selected_template_after_changing_folder_and_real_com_ex
         tab.entry_output_name.delete(0, "end")
         tab.entry_output_name.insert(0, "Bài Mới Đẩy Top 4")
         tab._on_filename_typed()
+        out_file_2 = dir_a / "Bài Mới Đẩy Top 4.pptx"
         tab._start_export()
-        app.update()
+        pump_until(app, lambda: not tab._is_busy and out_file_2.is_file(), timeout=25.0)
         tab._scan_template_dir(trigger_render=False)
 
         # Selected template must STILL remain Mau_Sang.pptx even after pushing it past top-4 newest files
         assert tab._selected_template_source == mau_sang
-        out_file_2 = dir_a / "Bài Mới Đẩy Top 4.pptx"
         info_2 = run_in_ppt_worker(lambda ppt: _inspect(ppt, out_file_2))
         assert info_2 == (light_bg_bgr, "Tahoma", 34.0, black_bgr)
     finally:

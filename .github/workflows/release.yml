@@ -2,12 +2,24 @@ name: Build & Publish Windows Release
 
 on:
   push:
-    tags:
-      - "v*"
+    branches:
+      - main
+    paths:
+      - "app_config.json"
   workflow_dispatch:
+    inputs:
+      force_release:
+        description: "Force rebuild & overwrite Release even if tag already exists"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-and-release:
@@ -16,21 +28,50 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version and check if tag already exists
+        id: meta
+        shell: pwsh
+        run: |
+          $cfg = Get-Content -Raw -Encoding UTF8 "app_config.json" | ConvertFrom-Json
+          $ver = [string]$cfg.app_version
+          $ver = $ver.Trim()
+          if ([string]::IsNullOrWhiteSpace($ver)) {
+            throw "app_config.json is missing app_version"
+          }
+          $tag = if ($ver.StartsWith("v")) { $ver } else { "v$ver" }
+          $existing = git ls-remote --tags origin "refs/tags/$tag"
+          $force = "${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.force_release }}" -eq "true"
+
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          if (-not [string]::IsNullOrWhiteSpace($existing) -and -not $force) {
+            Write-Host "Tag $tag already exists on origin; skipping build & release."
+            "should_release=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            Write-Host "Preparing build & release for $tag (force=$force)."
+            "should_release=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
 
       - name: Set up Python 3.10
+        if: steps.meta.outputs.should_release == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.10"
 
       - name: Install dependencies
+        if: steps.meta.outputs.should_release == 'true'
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
 
       - name: Build ToolSlide.exe
+        if: steps.meta.outputs.should_release == 'true'
         run: python build_exe.py
 
       - name: Verify executable
+        if: steps.meta.outputs.should_release == 'true'
         shell: pwsh
         run: |
           if (-not (Test-Path "dist\ToolSlide.exe")) {
@@ -39,9 +80,11 @@ jobs:
           Get-Item "dist\ToolSlide.exe" | Select-Object Name, Length
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: steps.meta.outputs.should_release == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          name: "ToolSlide ${{ github.ref_name }}"
+          tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: "ToolSlide ${{ steps.meta.outputs.tag }}"
           generate_release_notes: true
           files: dist/ToolSlide.exe

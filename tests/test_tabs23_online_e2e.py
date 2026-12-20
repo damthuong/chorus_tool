@@ -39,7 +39,6 @@ def _find_online_dialog(app: ToolSlideApp) -> OnlineLibraryDialog | None:
 @pytest.mark.com
 def test_tab3_pick_online_ppt_adds_to_merge_list_and_reuses_cache(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("TOOL_SLIDE_DRIVE_CACHE_DIR", str(tmp_path / "drive_cache"))
-    monkeypatch.setattr(ppt_tab_module, "render_first_slide_previews", lambda *_a, **_kw: [])
 
     p1 = _make_real_pptx(tmp_path / "aba.pptx", "Aba Cha Yêu Ơi", ["Aba Cha yêu ơi", "Lòng con tôn vinh Ngài"])
     p2 = _make_real_pptx(tmp_path / "an_dien.pptx", "Bởi Ân Điển", ["Bởi ân điển Chúa ban"])
@@ -121,6 +120,15 @@ def test_tab3_pick_online_ppt_adds_to_merge_list_and_reuses_cache(tmp_path: Path
 
             pump_until(app, lambda: len(tab.file_paths) == 2 and _find_online_dialog(app) is None)
             assert server.download_hits == hits_after_first
+            # Real PowerPoint COM first-slide preview renders a valid thumbnail for the online file
+            pump_until(
+                app,
+                lambda: (
+                    tab._first_slide_previews.get(tab.file_paths[0].resolve()) is not None
+                    and tab._first_slide_previews[tab.file_paths[0].resolve()].thumbnail_path is not None
+                ),
+                timeout=20.0,
+            )
         finally:
             app.destroy()
 
@@ -128,16 +136,10 @@ def test_tab3_pick_online_ppt_adds_to_merge_list_and_reuses_cache(tmp_path: Path
 @pytest.mark.com
 def test_tab3_online_save_target_uploads_and_confirms_overwrite(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("TOOL_SLIDE_DRIVE_CACHE_DIR", str(tmp_path / "drive_cache"))
-    monkeypatch.setattr(ppt_tab_module, "render_first_slide_previews", lambda *_a, **_kw: [])
 
     local_dir = tmp_path / "local_merge_out"
     local_dir.mkdir()
     src_ppt = _make_real_pptx(tmp_path / "source.pptx", "Bài 1", ["Dòng 1", "Dòng 2"])
-
-    def _fake_merge(_files, out_path: Path, **_kw) -> Path:
-        return _make_real_pptx(out_path, "Merged", ["Slide ghép 1", "Slide ghép 2"])
-
-    monkeypatch.setattr(ppt_tab_module, "merge_presentations", _fake_merge)
 
     captured_alerts: list[tuple[str, str, str]] = []
     monkeypatch.setattr(
@@ -192,6 +194,7 @@ def test_tab3_online_save_target_uploads_and_confirms_overwrite(tmp_path: Path, 
                 app,
                 lambda: not tab._is_busy
                 and any(e.name == "Chuong_trinh_CN.pptx" for e in client.list_files("ppt", bucket="list")),
+                timeout=25.0,
             )
             assert client.list_files("ppt", bucket="songs") == []
             assert list(local_dir.iterdir()) == []
@@ -202,7 +205,7 @@ def test_tab3_online_save_target_uploads_and_confirms_overwrite(tmp_path: Path, 
                 skip_prompts.append((name, rem)) or "skip"
             )
             tab.btn_merge.invoke()
-            pump_until(app, lambda: not tab._is_busy and len(skip_prompts) == 1)
+            pump_until(app, lambda: not tab._is_busy and len(skip_prompts) == 1, timeout=25.0)
             assert tab._status_kind == "neutral"
             assert "Đã tải lên Kho Online" not in tab.lbl_status.cget("text")
             assert "bỏ qua" in tab.lbl_status.cget("text").lower()
@@ -218,6 +221,7 @@ def test_tab3_online_save_target_uploads_and_confirms_overwrite(tmp_path: Path, 
                 lambda: not tab._is_busy
                 and len(prompts_seen) == 1
                 and tab._status_kind == "success",
+                timeout=25.0,
             )
             assert prompts_seen[0][0] == "Chuong_trinh_CN.pptx"
             assert list(local_dir.iterdir()) == []
@@ -285,6 +289,7 @@ def test_tab2_online_save_target_validates_config_and_uploads(tmp_path: Path, mo
                 app,
                 lambda: not tab._is_busy
                 and any(e.name == "Aba Cha Yêu Ơi.pptx" for e in client.list_files("ppt", bucket="songs")),
+                timeout=25.0,
             )
             assert client.list_files("ppt", bucket="list") == []
             assert list(local_dir.iterdir()) == []
@@ -382,14 +387,6 @@ def test_tab3_single_ppt_warns_and_can_route_to_songs(tmp_path: Path, monkeypatc
     worship_dir.mkdir()
     src_ppt = _make_real_pptx(tmp_path / "Aba Cha Yêu Ơi.pptx", "Aba Cha Yêu Ơi", ["Aba Cha"])
 
-    def _fake_merge(files, out_path, progress_callback=None, background_image_path=None):
-        out = _make_real_pptx(Path(out_path), "Single", ["Aba Cha"])
-        if progress_callback:
-            progress_callback(1, 1, "done")
-        return out
-
-    monkeypatch.setattr(ppt_tab_module, "merge_presentations", _fake_merge)
-
     with FakeAppsScriptServer(pin="123456") as server:
         app = make_test_app(
             initial_settings=UserSettings(
@@ -427,6 +424,7 @@ def test_tab3_single_ppt_warns_and_can_route_to_songs(tmp_path: Path, monkeypatc
                 app,
                 lambda: not tab._is_busy
                 and any(e.name == "Aba Cha Yêu Ơi.pptx" for e in client.list_files("ppt", bucket="songs")),
+                timeout=25.0,
             )
             assert (worship_dir / "Powerpoint" / "Songs" / "Aba Cha Yêu Ơi.pptx").is_file()
             assert not (worship_dir / "Powerpoint" / "List").exists()
@@ -463,13 +461,7 @@ def test_tab2_rescans_template_dir_when_files_added_after_first_visit(tmp_path: 
 
 
 @pytest.mark.com
-def test_tab3_online_preview_all_slides_releases_and_restores_dialog_grab(tmp_path: Path, monkeypatch):
-    from PIL import Image
-
-    slide_png = tmp_path / "slide_1.png"
-    Image.new("RGB", (320, 180), (30, 64, 175)).save(slide_png, format="PNG")
-    monkeypatch.setattr(ppt_tab_module, "render_presentation_previews", lambda *_a, **_kw: [slide_png])
-
+def test_tab3_online_preview_all_slides_releases_and_restores_dialog_grab(tmp_path: Path):
     with FakeAppsScriptServer(pin="123456") as server:
         ppt_bytes = _make_real_pptx(tmp_path / "seed.pptx", "Aba Cha", ["Aba Cha"]).read_bytes()
         server.add_file("ppt", "Aba Cha Yêu Ơi.pptx", ppt_bytes, bucket="songs")
@@ -505,6 +497,7 @@ def test_tab3_online_preview_all_slides_releases_and_restores_dialog_grab(tmp_pa
                 app,
                 lambda: tab._dest_preview_dialog is not None
                 and tab._dest_preview_dialog.winfo_exists(),
+                timeout=25.0,
             )
             preview_dlg = tab._dest_preview_dialog
             assert preview_dlg is not None
