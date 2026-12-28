@@ -109,6 +109,10 @@ def test_apps_script_file_contains_required_endpoints():
         'action === "list"',
         'action === "download"',
         'action === "thumbnail"',
+        'action === "verify_pin"',
+        "function _verifyWritePin",
+        "pin_not_configured",
+        "PIN_FAIL_MAX_ATTEMPTS = 20",
         "setTrashed(true)",
         "_getOrCreateSubfolder",
         "_getBucketFolder",
@@ -169,3 +173,79 @@ def test_resolve_worship_root_falls_back_to_documents_when_d_drive_missing(tmp_p
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     resolved = us_module.resolve_worship_root("")
     assert resolved == tmp_path / "Documents" / "Worship"
+
+
+def test_settings_dialog_test_connection_checks_read_and_pin() -> None:
+    from tests.conftest import make_test_app, pump_until
+    from tests.fake_apps_script_server import FakeAppsScriptServer
+    from ui import theme
+
+    app = make_test_app(
+        UserSettings(),
+        auto_update=False,
+        persist_settings=False,
+        lazy_tabs=False,
+        apply_os_chrome=False,
+    )
+    dlg = None
+    try:
+        with FakeAppsScriptServer(pin="my-pin-2026", max_pin_failures=1) as server:
+            server.add_file("word", "Bai 1.docx", b"word-1")
+            server.add_file("ppt", "Slide 1.pptx", b"ppt-1")
+
+            app._open_settings_dialog()
+            dlg = app._settings_dialog
+            assert dlg is not None
+
+            def _run_check(url: str, pin: str) -> tuple[str, str]:
+                dlg.entry_online_url.delete(0, "end")
+                dlg.entry_online_url.insert(0, url)
+                dlg.entry_online_pin.delete(0, "end")
+                if pin:
+                    dlg.entry_online_pin.insert(0, pin)
+                dlg.btn_test_online.invoke()
+                pump_until(
+                    app,
+                    lambda: dlg.btn_test_online.cget("state") == "normal"
+                    and dlg.btn_test_online.cget("text") == "Kiểm tra kết nối",
+                    timeout=5.0,
+                )
+                return str(dlg.lbl_online_status.cget("text")), str(
+                    dlg.lbl_online_status.cget("text_color")
+                )
+
+            # 1. Empty PIN -> read OK, warns that PIN wasn't checked
+            text, color = _run_check(server.url, "")
+            assert "Kết nối đọc OK" in text and "chưa nhập mã PIN" in text
+            assert "1 file Word và 1 file PPT" in text
+            assert color == theme.WARNING
+
+            # 2. Valid PIN -> read & PIN valid
+            text, color = _run_check(server.url, "my-pin-2026")
+            assert "Kết nối & mã PIN hợp lệ" in text
+            assert "1 file Word và 1 file PPT" in text
+            assert color == theme.SUCCESS
+
+            # 3. Wrong PIN -> read OK, reports invalid_pin in DANGER color
+            text, color = _run_check(server.url, "wrong-pin")
+            assert "Kết nối đọc OK" in text and "Sai mã ghi file (PIN)" in text
+            assert color == theme.DANGER
+
+            # 4. Rate limited -> read OK, reports 15-minute lock in DANGER color
+            text, color = _run_check(server.url, "my-pin-2026")
+            assert "Kết nối đọc OK" in text and "15 phút" in text
+            assert color == theme.DANGER
+
+        with FakeAppsScriptServer(pin_not_configured=True) as no_pin_server:
+            text, color = _run_check(no_pin_server.url, "my-pin-2026")
+            assert "Kết nối đọc OK" in text and "WRITE_PIN" in text
+            assert color == theme.DANGER
+
+        with FakeAppsScriptServer(pin="my-pin-2026", support_verify_pin=False) as legacy_server:
+            text, color = _run_check(legacy_server.url, "my-pin-2026")
+            assert "Kết nối đọc OK" in text and "verify_pin" in text
+            assert color == theme.WARNING
+    finally:
+        if dlg is not None and dlg.winfo_exists():
+            dlg.destroy()
+        app.destroy()

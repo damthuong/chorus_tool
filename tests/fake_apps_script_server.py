@@ -68,12 +68,16 @@ class FakeAppsScriptServer:
         upload_delay: float = 0.0,
         ping_delay: float = 0.0,
         max_pin_failures: int = 0,
+        support_verify_pin: bool = True,
+        pin_not_configured: bool = False,
     ) -> None:
         self.pin = str(pin)
         self.private_mode = bool(private_mode)
         self.upload_delay = float(upload_delay)
         self.ping_delay = float(ping_delay)
         self.max_pin_failures = int(max_pin_failures)
+        self.support_verify_pin = bool(support_verify_pin)
+        self.pin_not_configured = bool(pin_not_configured)
         self.force_rate_limited = False
         self.forbidden_file_ids: set[str] = set()
 
@@ -392,8 +396,44 @@ class FakeAppsScriptServer:
 
             return {"ok": False, "error": f"Action không hợp lệ: {action}"}
 
+    def _verify_write_pin(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.force_rate_limited or (
+            self.max_pin_failures > 0 and self._pin_fail_count >= self.max_pin_failures
+        ):
+            return {
+                "ok": False,
+                "code": "rate_limited",
+                "error": "Nhập sai mã PIN quá nhiều lần. Vui lòng thử lại sau 15 phút.",
+            }
+
+        if self.pin_not_configured or not self.pin:
+            return {
+                "ok": False,
+                "code": "pin_not_configured",
+                "error": "Chưa cấu hình WRITE_PIN trong Script Properties trên Google Apps Script.",
+            }
+
+        pin = str(payload.get("pin") or "")
+        if pin != self.pin:
+            if self.max_pin_failures > 0:
+                self._pin_fail_count += 1
+            return {
+                "ok": False,
+                "code": "invalid_pin",
+                "error": "Sai mã ghi file (PIN).",
+            }
+        self._pin_fail_count = 0
+        return {"ok": True}
+
     def _handle_exec_post(self, payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action") or "").strip()
+        if action == "verify_pin" and self.support_verify_pin:
+            with self._lock:
+                pin_check = self._verify_write_pin(payload)
+                if not pin_check.get("ok"):
+                    return pin_check
+                return {"ok": True, "pin_ok": True}
+
         if action != "upload":
             return {"ok": False, "error": f"Action không hợp lệ: {action}"}
 
@@ -403,25 +443,9 @@ class FakeAppsScriptServer:
         with self._lock:
             self.upload_requests += 1
 
-            if self.force_rate_limited or (
-                self.max_pin_failures > 0 and self._pin_fail_count >= self.max_pin_failures
-            ):
-                return {
-                    "ok": False,
-                    "code": "rate_limited",
-                    "error": "Nhập sai mã PIN quá nhiều lần. Vui lòng thử lại sau 15 phút.",
-                }
-
-            pin = str(payload.get("pin") or "")
-            if not self.pin or pin != self.pin:
-                if self.max_pin_failures > 0:
-                    self._pin_fail_count += 1
-                return {
-                    "ok": False,
-                    "code": "invalid_pin",
-                    "error": "Sai mã ghi file (PIN).",
-                }
-            self._pin_fail_count = 0
+            pin_check = self._verify_write_pin(payload)
+            if not pin_check.get("ok"):
+                return pin_check
 
             kind = str(payload.get("kind") or "").strip().lower()
             cfg = _KIND_CONFIG.get(kind)

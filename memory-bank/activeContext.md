@@ -1,7 +1,7 @@
 # Active Context — Trạng Thái Hiện Tại
 
-**Cập nhật lần cuối:** 2026-12-20  
-**Phiên bản hiện hành:** `v1.3.1` (đã hoàn tất Đợt 1A Core/Security, Đợt 1B UI/UX, Đợt 2 Tests & Repo, Đợt 3 tổng review 128/128 pass, gỡ `scripts/` khỏi Git, và đóng gói `dist/ToolSlide.exe` `v1.3.1`)
+**Cập nhật lần cuối:** 2026-12-26  
+**Phiên bản hiện hành:** `v1.3.2` (bổ sung kiểm tra mã PIN thực tế `verify_pin` trong `SettingsDialog`, tách lỗi `pin_not_configured`, nâng giới hạn sai PIN lên 20 lần; giữ nguyên các cải tiến `v1.3.1`)
 
 ## Trạng thái hiện tại
 - Ứng dụng Desktop **Tool Slide & Lời Nhạc** hoạt động ổn định với đầy đủ **3 Tab** theo quy trình:
@@ -15,6 +15,11 @@
 - **Bước 0 & Đợt 1A — Core & Security:** Xóa PIN khỏi lịch sử Git, chuyển Apps Script sang đọc `WRITE_PIN` từ `Script Properties` + rate-limit sai PIN 5 lần/15 phút + khóa `download`/`thumbnail` trong 4 thư mục Kho Online; ghép PPT luôn ghi file tạm rồi `os.replace` + kiểm tra khóa file đích sớm; tách `upload_timeout=150s` cho `DriveLibraryClient`; bổ sung timeout COM + cô lập queue + thu hẹp `_is_rpc_disconnect` ở `PowerPointWorker`; hardening `core/updater.py` (`$appPid`/`$bootPid`, dọn `.exe.new`, chặn Zip Slip).
 - **Đợt 1B — UI & UX:** Đổi theme không reset thư mục tự chọn và không rescan template; nâng cấp update check ở `ToolSlideApp` qua `queue.SimpleQueue` an toàn luồng; tách `plan_individual_docx_stems`, hỏi xác nhận ghi đè file trùng trong `Word/Songs` (C4) và đồng bộ chế độ/tên file ở cảnh báo 1 bài Tab 1; tiền kiểm trùng tên trước khi upload & debounce tìm kiếm 200ms ở `OnlineLibraryDialog`; sửa `total=` ở Tab 2, thêm guard `_is_busy` & tôn trọng thư mục tự chọn ở Tab 3, tách `try/except` upload khỏi xuất Local; hiển thị rõ `Lưu tại: Kho Online (Songs/List)` và thống nhất thuật ngữ `Kho Online`.
 - **Đợt 2 — Tests & Repo:** Bỏ sạch nhánh `PYTEST_CURRENT_TEST` trong `ui/app.py` và `ui/slide_tab.py` (thay bằng tham số constructor keyword-only rõ ràng + helper `make_test_app` trong `tests/conftest.py`); cô lập Worship root qua `TOOL_SLIDE_WORSHIP_ROOT`; gom `pump_until` dùng chung; thêm `pytest.ini` + marker `com` tự skip khi thiếu Office; sửa `0x800706be` ở `tests/test_word_exporter.py`; tạo `requirements-dev.txt`, mở theo dõi `docs/` sau khi quét sạch secret, đồng bộ quy tắc commit trong `.agents/rules/project-conventions.md` với `GEMINI.md`.
+- **Kiểm tra kết nối Kho Online thực tế (Đọc + PIN) & nâng giới hạn sai PIN (`scripts/google_apps_script_library.gs`, `core/drive_library.py`, `ui/app.py`, `ui/online_library_dialog.py`):**
+  - Tách `_verifyWritePin(payload)` trong Apps Script, thêm endpoint `action === "verify_pin"`, tách mã lỗi `pin_not_configured` khỏi `invalid_pin`, nâng `PIN_FAIL_MAX_ATTEMPTS` từ `5` lên `20` (chưa thêm `resetPinLock()`, để sau).
+  - Thêm `OnlinePinCheckResult` và `DriveLibraryClient.verify_pin()`; mở rộng `OnlinePingResult.pin_status`; `upload_file()` và `upload_files_with_confirmation()` xử lý dừng sớm với `pin_not_configured`.
+  - Nút **`Kiểm tra kết nối`** trong `SettingsDialog` kiểm tra tuần tự `ping()` rồi `verify_pin()` (nếu có nhập PIN) và phân biệt rõ các trạng thái: hợp lệ (xanh), chưa nhập PIN / Apps Script cũ thiếu `verify_pin` (vàng), sai PIN / chưa cấu hình `WRITE_PIN` / đang khóa 15 phút (đỏ).
+  - Bổ sung test thực tế HTTP server cục bộ + thao tác nút bấm thật trên `SettingsDialog` (`tests/test_drive_library.py`, `tests/test_online_settings.py`, `tests/fake_apps_script_server.py`: 20/20 pass, không mock cốt lõi).
 - **Sửa lỗi tự cập nhật `.exe`, nâng cấp GitHub Actions Release & loại bỏ mock cốt lõi trong bộ test:**
   - Sửa `core/updater.py` (`CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` thay `DETACHED_PROCESS`).
   - Nâng cấp `.github/workflows/release.yml`: tự kích hoạt khi `push` vào `main` có thay đổi `app_config.json` (và `workflow_dispatch`), tự đọc `app_version`, bỏ qua nếu tag `v<app_version>` đã tồn tại, ngược lại tự build `dist/ToolSlide.exe`, tự tạo tag và phát hành GitHub Release (người dùng chỉ cần đổi `app_version` và `git push origin main`).

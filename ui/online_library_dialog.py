@@ -336,6 +336,10 @@ def _format_upload_error(target_filename: str, res: OnlineUploadResult) -> str:
     msg = (res.message or "").strip()
     if res.status == "invalid_pin":
         return msg or "Sai mã ghi file (PIN)."
+    if res.status == "pin_not_configured":
+        return msg or "Chưa cấu hình WRITE_PIN trong Script Properties trên Google Apps Script."
+    if res.status == "rate_limited":
+        return msg or "Nhập sai mã PIN quá nhiều lần. Vui lòng thử lại sau 15 phút."
     if res.status == "too_large":
         return f"{target_filename}: {msg or 'File vượt quá giới hạn dung lượng tối đa.'}"
     return f"{target_filename}: {msg or 'Không thể tải file lên Kho Online.'}"
@@ -437,7 +441,7 @@ def upload_files_with_confirmation(
                 )
                 if retry_res.ok or retry_res.status == "uploaded":
                     uploaded_count += 1
-                elif retry_res.status in ("invalid_pin", "rate_limited"):
+                elif retry_res.status in ("invalid_pin", "pin_not_configured", "rate_limited"):
                     errors.append(_format_upload_error(target_filename, retry_res))
                     break
                 else:
@@ -455,7 +459,7 @@ def upload_files_with_confirmation(
                 )
                 if retry_res.ok or retry_res.status == "uploaded":
                     uploaded_count += 1
-                elif retry_res.status in ("invalid_pin", "rate_limited"):
+                elif retry_res.status in ("invalid_pin", "pin_not_configured", "rate_limited"):
                     errors.append(_format_upload_error(target_filename, retry_res))
                     break
                 else:
@@ -474,7 +478,7 @@ def upload_files_with_confirmation(
             # "cancel" or any unrecognized choice stops remaining uploads.
             break
 
-        if res.status in ("invalid_pin", "rate_limited"):
+        if res.status in ("invalid_pin", "pin_not_configured", "rate_limited"):
             errors.append(_format_upload_error(target_filename, res))
             break
 

@@ -338,3 +338,49 @@ def test_upload_handles_rate_limited_response_from_server(tmp_path: Path) -> Non
         assert r3.ok is False
         assert r3.status == "rate_limited"
         assert "15 phút" in r3.message
+
+
+def test_verify_pin_statuses_and_pin_not_configured_upload(tmp_path: Path) -> None:
+    local_file = tmp_path / "NoPin.docx"
+    local_file.write_bytes(b"docx-content")
+
+    with FakeAppsScriptServer(pin="secret2026", max_pin_failures=2) as server:
+        empty_client = DriveLibraryClient(server.url, pin="", cache_root=tmp_path / "c1")
+        empty_res = empty_client.verify_pin()
+        assert empty_res.ok is False
+        assert empty_res.status == "empty"
+
+        ok_client = DriveLibraryClient(server.url, pin="secret2026", cache_root=tmp_path / "c2")
+        ok_res = ok_client.verify_pin()
+        assert ok_res.ok is True
+        assert ok_res.status == "ok"
+
+        wrong_client = DriveLibraryClient(server.url, pin="bad", cache_root=tmp_path / "c3")
+        w1 = wrong_client.verify_pin()
+        assert w1.ok is False
+        assert w1.status == "invalid_pin"
+
+        w2 = wrong_client.verify_pin()
+        assert w2.ok is False
+        assert w2.status == "invalid_pin"
+
+        w3 = wrong_client.verify_pin()
+        assert w3.ok is False
+        assert w3.status == "rate_limited"
+
+    with FakeAppsScriptServer(pin_not_configured=True) as server:
+        client = DriveLibraryClient(server.url, pin="anything", cache_root=tmp_path / "c4")
+        pin_res = client.verify_pin()
+        assert pin_res.ok is False
+        assert pin_res.status == "pin_not_configured"
+        assert "WRITE_PIN" in pin_res.message
+
+        up_res = client.upload_file("word", local_file)
+        assert up_res.ok is False
+        assert up_res.status == "pin_not_configured"
+
+    with FakeAppsScriptServer(pin="secret2026", support_verify_pin=False) as server:
+        legacy_client = DriveLibraryClient(server.url, pin="secret2026", cache_root=tmp_path / "c5")
+        legacy_res = legacy_client.verify_pin()
+        assert legacy_res.ok is False
+        assert legacy_res.status == "unsupported"

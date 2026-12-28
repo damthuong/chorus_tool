@@ -34,6 +34,7 @@ __all__ = [
     "KIND_FOLDER_NAMES",
     "MAX_UPLOAD_BYTES",
     "OnlineFileEntry",
+    "OnlinePinCheckResult",
     "OnlinePingResult",
     "OnlineUploadResult",
     "DriveLibraryClient",
@@ -60,6 +61,15 @@ class OnlineFileEntry:
 
 
 @dataclass(frozen=True)
+class OnlinePinCheckResult:
+    """Result of verifying the write PIN against the Apps Script Web App."""
+
+    ok: bool
+    status: str  # "ok" | "invalid_pin" | "pin_not_configured" | "rate_limited" | "empty" | "unsupported" | "error"
+    message: str = ""
+
+
+@dataclass(frozen=True)
 class OnlinePingResult:
     """Result of testing connectivity to the Online Drive Apps Script Web App."""
 
@@ -67,6 +77,7 @@ class OnlinePingResult:
     word_count: int = 0
     ppt_count: int = 0
     message: str = ""
+    pin_status: str = ""
 
 
 @dataclass(frozen=True)
@@ -74,7 +85,7 @@ class OnlineUploadResult:
     """Result of uploading a local file to the Online Drive library."""
 
     ok: bool
-    status: str  # "uploaded" | "exists" | "invalid_pin" | "rate_limited" | "too_large" | "error"
+    status: str  # "uploaded" | "exists" | "invalid_pin" | "pin_not_configured" | "rate_limited" | "too_large" | "error"
     message: str = ""
     file_entry: OnlineFileEntry | None = None
     existing_entry: OnlineFileEntry | None = None
@@ -336,6 +347,74 @@ class DriveLibraryClient:
             word_count=int(data.get("word_count") or 0),
             ppt_count=int(data.get("ppt_count") or 0),
             message="Kết nối thư viện Online thành công.",
+        )
+
+    def verify_pin(self) -> OnlinePinCheckResult:
+        """Verify the configured write PIN against the Apps Script Web App."""
+        if not self.base_url:
+            return OnlinePinCheckResult(
+                ok=False,
+                status="error",
+                message="Chưa cấu hình đường dẫn Web App (URL) cho thư viện Online.",
+            )
+        if not self.pin:
+            return OnlinePinCheckResult(
+                ok=False,
+                status="empty",
+                message="Chưa nhập mã ghi file (PIN).",
+            )
+
+        try:
+            data = self._post_json(
+                self.base_url,
+                {"action": "verify_pin", "pin": self.pin},
+                timeout=self.timeout,
+            )
+        except Exception as exc:
+            return OnlinePinCheckResult(
+                ok=False,
+                status="error",
+                message=f"Không thể kiểm tra mã PIN ({exc}).",
+            )
+
+        if data.get("ok"):
+            return OnlinePinCheckResult(
+                ok=True,
+                status="ok",
+                message="Mã ghi file (PIN) hợp lệ.",
+            )
+
+        code = str(data.get("code") or "").strip().lower()
+        err_msg = str(data.get("error") or "").strip()
+        if code == "rate_limited":
+            return OnlinePinCheckResult(
+                ok=False,
+                status="rate_limited",
+                message=err_msg or "Nhập sai mã PIN quá nhiều lần. Vui lòng thử lại sau 15 phút.",
+            )
+        if code == "pin_not_configured":
+            return OnlinePinCheckResult(
+                ok=False,
+                status="pin_not_configured",
+                message=err_msg
+                or "Chưa cấu hình WRITE_PIN trong Script Properties trên Google Apps Script.",
+            )
+        if code == "invalid_pin":
+            return OnlinePinCheckResult(
+                ok=False,
+                status="invalid_pin",
+                message=err_msg or "Sai mã ghi file (PIN).",
+            )
+        if "action không hợp lệ" in err_msg.lower() and "verify_pin" in err_msg.lower():
+            return OnlinePinCheckResult(
+                ok=False,
+                status="unsupported",
+                message="Apps Script chưa cập nhật hỗ trợ kiểm tra mã PIN (verify_pin).",
+            )
+        return OnlinePinCheckResult(
+            ok=False,
+            status="error",
+            message=err_msg or "Không thể kiểm tra mã PIN.",
         )
 
     def list_files(self, kind: str, *, bucket: str = "songs") -> list[OnlineFileEntry]:
@@ -647,6 +726,16 @@ class DriveLibraryClient:
                 message=str(
                     data.get("error")
                     or "Nhập sai mã PIN quá nhiều lần. Vui lòng thử lại sau 15 phút."
+                ),
+            )
+
+        if code == "pin_not_configured":
+            return OnlineUploadResult(
+                ok=False,
+                status="pin_not_configured",
+                message=str(
+                    data.get("error")
+                    or "Chưa cấu hình WRITE_PIN trong Script Properties trên Google Apps Script."
                 ),
             )
 

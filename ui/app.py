@@ -403,7 +403,27 @@ class SettingsDialog(ctk.CTkToplevel):
 
         def _worker() -> None:
             try:
-                result = DriveLibraryClient(url, pin).ping()
+                client = DriveLibraryClient(url, pin)
+                ping_res = client.ping()
+                if not ping_res.ok:
+                    result = ping_res
+                elif not pin:
+                    result = OnlinePingResult(
+                        ok=True,
+                        word_count=ping_res.word_count,
+                        ppt_count=ping_res.ppt_count,
+                        message="Chưa nhập mã PIN nên chưa kiểm tra quyền ghi.",
+                        pin_status="empty",
+                    )
+                else:
+                    pin_res = client.verify_pin()
+                    result = OnlinePingResult(
+                        ok=True,
+                        word_count=ping_res.word_count,
+                        ppt_count=ping_res.ppt_count,
+                        message=pin_res.message,
+                        pin_status=pin_res.status,
+                    )
             except Exception as exc:
                 result = OnlinePingResult(
                     ok=False,
@@ -417,18 +437,42 @@ class SettingsDialog(ctk.CTkToplevel):
         if gen != self._ping_gen or self._closed:
             return
         self.btn_test_online.configure(state="normal", text="Kiểm tra kết nối")
-        if result.ok:
-            self.lbl_online_status.configure(
-                text=(
-                    f"Kết nối thành công! Hiện có {result.word_count} file Word "
-                    f"và {result.ppt_count} file PPT."
-                ),
-                text_color=theme.SUCCESS,
-            )
-        else:
+        if not result.ok:
             self.lbl_online_status.configure(
                 text=result.message or "Kết nối thất bại.",
                 text_color=theme.DANGER,
+            )
+            return
+
+        counts_text = f"{result.word_count} file Word và {result.ppt_count} file PPT"
+        if result.pin_status == "ok":
+            self.lbl_online_status.configure(
+                text=f"Kết nối & mã PIN hợp lệ! Hiện có {counts_text} (sẵn sàng tải lên).",
+                text_color=theme.SUCCESS,
+            )
+        elif result.pin_status == "empty":
+            self.lbl_online_status.configure(
+                text=f"Kết nối đọc OK ({counts_text}) — chưa nhập mã PIN nên chưa kiểm tra quyền ghi.",
+                text_color=theme.WARNING,
+            )
+        elif result.pin_status == "unsupported":
+            self.lbl_online_status.configure(
+                text=(
+                    f"Kết nối đọc OK ({counts_text}), nhưng Apps Script chưa cập nhật "
+                    "hỗ trợ kiểm tra mã PIN (verify_pin)."
+                ),
+                text_color=theme.WARNING,
+            )
+        elif result.pin_status in ("invalid_pin", "pin_not_configured", "rate_limited", "error"):
+            detail = result.message or "Mã ghi file (PIN) không hợp lệ."
+            self.lbl_online_status.configure(
+                text=f"Kết nối đọc OK ({counts_text}), nhưng lỗi quyền ghi: {detail}",
+                text_color=theme.DANGER,
+            )
+        else:
+            self.lbl_online_status.configure(
+                text=f"Kết nối thành công! Hiện có {counts_text}.",
+                text_color=theme.SUCCESS,
             )
 
     def _save(self) -> None:
