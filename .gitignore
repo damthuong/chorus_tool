@@ -1,15 +1,8 @@
-# Virtual environment
+# Virtual environment & Python caches
 .venv/
-venv/
-env/
-
-# Python bytecode & caches
 __pycache__/
 *.py[cod]
-*$py.class
 .pytest_cache/
-.mypy_cache/
-.ruff_cache/
 
 # PyInstaller build outputs & local scripts/docs/agent notes
 build/
@@ -20,7 +13,7 @@ docs/
 memory-bank/
 .agents/
 GEMINI.md
-CODE_REVIEW.md
+.worktrees/
 
 # Temporary & lock files (PowerPoint / Word / merge staging)
 ~$*.pptx
@@ -30,9 +23,5 @@ CODE_REVIEW.md
 
 # IDE & OS artifacts
 .vscode/
-.idea/
-.worktrees/
-.superpowers/
 Thumbs.db
-Desktop.ini
 *.log

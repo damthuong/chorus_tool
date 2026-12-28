@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import threading
 import time
 import unicodedata
@@ -84,7 +85,7 @@ class FakeAppsScriptServer:
         self._lock = threading.RLock()
         self._id_seq = 0
         self._files: dict[str, _StoredFile] = {}
-        self._pin_fail_count = 0
+        self._pin_fail_counts: dict[str, int] = {}
 
         self.download_hits = 0
         self.download_fallback_hits = 0
@@ -396,14 +397,24 @@ class FakeAppsScriptServer:
 
             return {"ok": False, "error": f"Action không hợp lệ: {action}"}
 
+    @staticmethod
+    def _resolve_client_key(payload: dict[str, Any]) -> str:
+        raw = str(payload.get("client_id") or "").strip()
+        safe = re.sub(r"[^a-zA-Z0-9_-]", "", raw)
+        if 8 <= len(safe) <= 64:
+            return safe
+        return "legacy_default"
+
     def _verify_write_pin(self, payload: dict[str, Any]) -> dict[str, Any]:
+        client_key = self._resolve_client_key(payload)
+        fail_count = self._pin_fail_counts.get(client_key, 0)
         if self.force_rate_limited or (
-            self.max_pin_failures > 0 and self._pin_fail_count >= self.max_pin_failures
+            self.max_pin_failures > 0 and fail_count >= self.max_pin_failures
         ):
             return {
                 "ok": False,
                 "code": "rate_limited",
-                "error": "Nhập sai mã PIN quá nhiều lần. Vui lòng thử lại sau 15 phút.",
+                "error": "Nhập sai mã PIN quá nhiều lần trên máy này. Vui lòng thử lại sau 15 phút.",
             }
 
         if self.pin_not_configured or not self.pin:
@@ -416,13 +427,13 @@ class FakeAppsScriptServer:
         pin = str(payload.get("pin") or "")
         if pin != self.pin:
             if self.max_pin_failures > 0:
-                self._pin_fail_count += 1
+                self._pin_fail_counts[client_key] = fail_count + 1
             return {
                 "ok": False,
                 "code": "invalid_pin",
                 "error": "Sai mã ghi file (PIN).",
             }
-        self._pin_fail_count = 0
+        self._pin_fail_counts.pop(client_key, None)
         return {"ok": True}
 
     def _handle_exec_post(self, payload: dict[str, Any]) -> dict[str, Any]:

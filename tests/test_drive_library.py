@@ -384,3 +384,38 @@ def test_verify_pin_statuses_and_pin_not_configured_upload(tmp_path: Path) -> No
         legacy_res = legacy_client.verify_pin()
         assert legacy_res.ok is False
         assert legacy_res.status == "unsupported"
+
+
+def test_pin_rate_limit_is_isolated_per_client_id(tmp_path: Path) -> None:
+    local_file = tmp_path / "MachineB.docx"
+    local_file.write_bytes(b"docx-from-machine-b")
+
+    with FakeAppsScriptServer(pin="secret2026", max_pin_failures=2) as server:
+        machine_a = DriveLibraryClient(
+            server.url,
+            pin="wrong-pin",
+            cache_root=tmp_path / "cache_a",
+            client_id="machine_alpha_001",
+        )
+        machine_b = DriveLibraryClient(
+            server.url,
+            pin="secret2026",
+            cache_root=tmp_path / "cache_b",
+            client_id="machine_beta_002",
+        )
+
+        # Machine A exhausts its own 2-attempt limit
+        assert machine_a.verify_pin().status == "invalid_pin"
+        assert machine_a.verify_pin().status == "invalid_pin"
+        locked_res = machine_a.verify_pin()
+        assert locked_res.ok is False
+        assert locked_res.status == "rate_limited"
+
+        # Machine B with a different client_id must remain completely unaffected
+        b_verify = machine_b.verify_pin()
+        assert b_verify.ok is True
+        assert b_verify.status == "ok"
+
+        b_upload = machine_b.upload_file("word", local_file)
+        assert b_upload.ok is True
+        assert b_upload.status == "uploaded"

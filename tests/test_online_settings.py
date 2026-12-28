@@ -11,6 +11,7 @@ from core.user_settings import (
     DEFAULT_WORSHIP_ROOT,
     KIND_FOLDER_NAMES,
     UserSettings,
+    get_or_create_client_id,
     load_user_settings,
     resolve_local_bucket_dir,
     resolve_worship_root,
@@ -111,6 +112,9 @@ def test_apps_script_file_contains_required_endpoints():
         'action === "thumbnail"',
         'action === "verify_pin"',
         "function _verifyWritePin",
+        "function _resolvePinFailCacheKey",
+        "PIN_FAIL_CACHE_PREFIX",
+        "client_id",
         "pin_not_configured",
         "PIN_FAIL_MAX_ATTEMPTS = 20",
         "setTrashed(true)",
@@ -249,3 +253,15 @@ def test_settings_dialog_test_connection_checks_read_and_pin() -> None:
         if dlg is not None and dlg.winfo_exists():
             dlg.destroy()
         app.destroy()
+
+
+def test_get_or_create_client_id_persists_across_settings_saves(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "user_settings.json"
+    cid1 = get_or_create_client_id(cfg_file)
+    assert len(cid1) == 32
+    assert (tmp_path / "client_id.txt").is_file()
+
+    # Saving user settings must never overwrite or clear client_id
+    save_user_settings(UserSettings(online_library_pin="654321"), settings_path=cfg_file)
+    cid2 = get_or_create_client_id(cfg_file)
+    assert cid2 == cid1

@@ -18,7 +18,11 @@ from pathlib import Path
 from typing import Any
 
 from core.updater import _create_ssl_context
-from core.user_settings import BUCKET_FOLDER_NAMES, KIND_FOLDER_NAMES
+from core.user_settings import (
+    BUCKET_FOLDER_NAMES,
+    KIND_FOLDER_NAMES,
+    get_or_create_client_id,
+)
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 DEFAULT_UPLOAD_TIMEOUT = 150.0
@@ -183,12 +187,15 @@ class DriveLibraryClient:
         cache_root: Path | None = None,
         timeout: float = 20.0,
         upload_timeout: float = DEFAULT_UPLOAD_TIMEOUT,
+        client_id: str | None = None,
     ) -> None:
         self.base_url = str(base_url or "").strip().rstrip("/")
         self.pin = str(pin or "")
         self.cache_root = Path(cache_root) if cache_root is not None else get_drive_cache_root()
         self.timeout = float(timeout)
         self.upload_timeout = float(upload_timeout)
+        cleaned_cid = str(client_id).strip() if client_id is not None else ""
+        self.client_id = cleaned_cid or get_or_create_client_id()
 
         self._lock = threading.RLock()
         self._files_dir = self.cache_root / "files"
@@ -367,7 +374,7 @@ class DriveLibraryClient:
         try:
             data = self._post_json(
                 self.base_url,
-                {"action": "verify_pin", "pin": self.pin},
+                {"action": "verify_pin", "pin": self.pin, "client_id": self.client_id},
                 timeout=self.timeout,
             )
         except Exception as exc:
@@ -682,6 +689,7 @@ class DriveLibraryClient:
         payload = {
             "action": "upload",
             "pin": self.pin,
+            "client_id": self.client_id,
             "kind": norm_kind,
             "bucket": norm_bucket,
             "filename": target_name,

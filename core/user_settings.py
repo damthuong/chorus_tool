@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 VALID_THEME_IDS = ("light_blue", "dark_blue", "dark_indigo")
+_VALID_CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
 DEFAULT_WORSHIP_ROOT = r"D:\Hội thánh\nhạc thánh\Worship"
 
@@ -52,6 +55,27 @@ def get_user_settings_path() -> Path:
     if appdata:
         return Path(appdata) / "ToolSlide" / "user_settings.json"
     return Path.home() / ".tool_slide_settings.json"
+
+
+def get_or_create_client_id(settings_path: str | Path | None = None) -> str:
+    """Return a persistent per-machine random client_id stored next to user_settings.json."""
+    base_settings = Path(settings_path) if settings_path is not None else get_user_settings_path()
+    id_path = base_settings.with_name("client_id.txt")
+    try:
+        if id_path.is_file():
+            existing = id_path.read_text(encoding="utf-8").strip()
+            if _VALID_CLIENT_ID_RE.match(existing):
+                return existing
+    except OSError:
+        pass
+
+    new_id = uuid.uuid4().hex
+    try:
+        id_path.parent.mkdir(parents=True, exist_ok=True)
+        id_path.write_text(new_id + "\n", encoding="utf-8")
+    except OSError:
+        pass
+    return new_id
 
 
 def resolve_existing_dir(raw_path: str | None) -> Path | None:

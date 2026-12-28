@@ -167,8 +167,14 @@ def _github_web_url(config: AppConfig) -> str:
     return config.repo_url
 
 
+_PS_SINGLE_QUOTES = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
+
+
 def _ps_single_quote(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
+    escaped = value
+    for quote_char in _PS_SINGLE_QUOTES:
+        escaped = escaped.replace(quote_char, quote_char * 2)
+    return "'" + escaped + "'"
 
 
 def _build_exe_replace_ps_command(
@@ -177,12 +183,20 @@ def _build_exe_replace_ps_command(
     target_exe: Path,
     *,
     parent_pid: int | None = None,
+    use_env_vars: bool = False,
 ) -> str:
     """Build a UTF-16LE Base64 PowerShell command safe for Unicode paths & spaces."""
+    if use_env_vars:
+        src_assign = "$src = $env:TOOLSLIDE_SRC; "
+        dst_assign = "$dst = $env:TOOLSLIDE_DST; "
+    else:
+        src_assign = f"$src = {_ps_single_quote(str(staged_exe))}; "
+        dst_assign = f"$dst = {_ps_single_quote(str(target_exe))}; "
+
     parts = [
         f"$appPid = {int(pid)}; ",
-        f"$src = {_ps_single_quote(str(staged_exe))}; ",
-        f"$dst = {_ps_single_quote(str(target_exe))}; ",
+        src_assign,
+        dst_assign,
         "Wait-Process -Id $appPid -ErrorAction SilentlyContinue; ",
     ]
     if parent_pid is not None and int(parent_pid) > 0 and int(parent_pid) != int(pid):
@@ -209,10 +223,15 @@ def _spawn_exe_replacer(
     *,
     parent_pid: int | None = None,
 ) -> None:
-    encoded = _build_exe_replace_ps_command(pid, staged_exe, target_exe, parent_pid=parent_pid)
+    encoded = _build_exe_replace_ps_command(
+        pid, staged_exe, target_exe, parent_pid=parent_pid, use_env_vars=True
+    )
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
         subprocess, "CREATE_NEW_PROCESS_GROUP", 0
     )
+    env = os.environ.copy()
+    env["TOOLSLIDE_SRC"] = str(staged_exe)
+    env["TOOLSLIDE_DST"] = str(target_exe)
     subprocess.Popen(
         [
             "powershell",
@@ -226,6 +245,7 @@ def _spawn_exe_replacer(
         ],
         close_fds=True,
         creationflags=creationflags,
+        env=env,
     )
 
 

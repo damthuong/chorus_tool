@@ -37,7 +37,7 @@ class _LocalUpdateHttpServer:
     @property
     def url(self) -> str:
         assert self._server is not None
-        host, port = self._server.server_address
+        host, port = self._server.server_address[:2]
         return f"http://{host}:{port}"
 
     def __enter__(self) -> "_LocalUpdateHttpServer":
@@ -507,3 +507,63 @@ def test_app_ui_update_badge_real_http_check_and_real_git_apply(tmp_path: Path, 
             assert (local_app / "main.py").read_text(encoding="utf-8").strip() == "# version 9.9.9"
         finally:
             app.destroy()
+
+
+def test_ps_replacer_handles_unicode_curly_quote_path_safely(tmp_path: Path):
+    """Real PowerShell 5.1 AST parse + live replace on a directory containing curly quote U+2019."""
+    if sys.platform != "win32":
+        pytest.skip("Windows-only PowerShell test")
+
+    # 1. Parse-only AST verification for both inline-quoted and env-var modes
+    crafted_src = Path("C:\\tmp\\a\u2019;Write-Output AUDIT;#\\ToolSlide.exe.new")
+    crafted_dst = Path("C:\\tmp\\a\u2018b\u2019\\ToolSlide.exe")
+    for use_env in (False, True):
+        encoded = updater._build_exe_replace_ps_command(
+            99999, crafted_src, crafted_dst, parent_pid=88888, use_env_vars=use_env
+        )
+        ps_check = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "$script = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('"
+                + encoded
+                + "'));"
+                "$tokens = $null; $errors = $null;"
+                "[void][System.Management.Automation.Language.Parser]::ParseInput($script, [ref]$tokens, [ref]$errors);"
+                "$bad = @($tokens | Where-Object { $_.Text -eq 'Write-Output' -or $_.Text -eq 'AUDIT' });"
+                "Write-Output ('ERRORS=' + $errors.Count + '|BAD=' + $bad.Count)",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert ps_check.returncode == 0
+        assert ps_check.stdout.strip() == "ERRORS=0|BAD=0", ps_check.stdout
+
+    # 2. Live end-to-end replacement inside a real folder containing curly quote U+2019
+    curly_dir = tmp_path / "Cập nhật \u2019Test"
+    curly_dir.mkdir()
+    marker = tmp_path / "curly_relaunched.txt"
+    target = curly_dir / "fake_app.cmd"
+    staged = curly_dir / "fake_app.cmd.new"
+    target.write_text("@echo OLD\n", encoding="utf-8")
+    staged.write_text(f'@echo CURLY_OK>"{marker}"\n', encoding="utf-8")
+
+    dummy = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(0.2)"],
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    updater._spawn_exe_replacer(dummy.pid, staged, target)
+
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        if not staged.exists() and marker.is_file():
+            break
+        time.sleep(0.1)
+
+    dummy.wait(timeout=5)
+    assert not staged.exists(), "Staged .new file was not moved onto target in curly-quote folder"
+    assert target.is_file()
+    assert "CURLY_OK" in target.read_text(encoding="utf-8")
+    assert marker.is_file()
