@@ -168,6 +168,38 @@ def _github_web_url(config: AppConfig) -> str:
 
 
 _PS_SINGLE_QUOTES = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
+_PYINSTALLER_ENV_EXACT = frozenset({"_MEIPASS2", "TCL_LIBRARY", "TK_LIBRARY"})
+
+
+def _build_clean_relaunch_env(staged_exe: Path, target_exe: Path) -> dict[str, str]:
+    """Build a child process environment stripped of PyInstaller onefile temp variables.
+
+    Without clearing _MEIPASS2 / _PYI_* before spawning the updater PowerShell script,
+    the relaunched ToolSlide.exe inherits the exiting process's deleted _MEI* folder
+    and fails with 'Failed to load Python DLL ...\\_MEI...\\python310.dll'.
+    """
+    env = os.environ.copy()
+    for key in list(env.keys()):
+        upper = key.upper()
+        if upper in _PYINSTALLER_ENV_EXACT or upper.startswith("_PYI_"):
+            env.pop(key, None)
+
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        meipass_norm = os.path.normcase(os.path.normpath(str(meipass)))
+        for path_key in list(env.keys()):
+            if path_key.upper() == "PATH":
+                entries = env[path_key].split(os.pathsep)
+                filtered = [
+                    entry
+                    for entry in entries
+                    if entry and os.path.normcase(os.path.normpath(entry)) != meipass_norm
+                ]
+                env[path_key] = os.pathsep.join(filtered)
+
+    env["TOOLSLIDE_SRC"] = str(staged_exe)
+    env["TOOLSLIDE_DST"] = str(target_exe)
+    return env
 
 
 def _ps_single_quote(value: str) -> str:
@@ -210,6 +242,7 @@ def _build_exe_replace_ps_command(
         "try { Move-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop; break } "
         "catch { Start-Sleep -Milliseconds 300 } "
         "}; "
+        "Remove-Item Env:_MEIPASS2, Env:_PYI_* -ErrorAction SilentlyContinue; "
         "if (Test-Path -LiteralPath $dst) { Start-Process -FilePath $dst }"
     )
     script = "".join(parts)
@@ -229,9 +262,7 @@ def _spawn_exe_replacer(
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
         subprocess, "CREATE_NEW_PROCESS_GROUP", 0
     )
-    env = os.environ.copy()
-    env["TOOLSLIDE_SRC"] = str(staged_exe)
-    env["TOOLSLIDE_DST"] = str(target_exe)
+    env = _build_clean_relaunch_env(staged_exe, target_exe)
     subprocess.Popen(
         [
             "powershell",

@@ -567,3 +567,54 @@ def test_ps_replacer_handles_unicode_curly_quote_path_safely(tmp_path: Path):
     assert target.is_file()
     assert "CURLY_OK" in target.read_text(encoding="utf-8")
     assert marker.is_file()
+
+
+def test_spawn_exe_replacer_strips_pyinstaller_meipass_env_on_relaunch(tmp_path: Path):
+    """Real PowerShell relaunch must not leak _MEIPASS2/_PYI_* to the restarted app."""
+    if sys.platform != "win32":
+        pytest.skip("Windows-only PowerShell test")
+
+    marker = tmp_path / "relaunch_env.txt"
+    target = tmp_path / "fake_app.cmd"
+    staged = tmp_path / "fake_app.cmd.new"
+    target.write_text("@echo OLD\n", encoding="utf-8")
+    staged.write_text(
+        "@echo off\n"
+        f'(echo MEIPASS2=%_MEIPASS2%& echo PYI_LVL=%_PYI_PARENT_PROCESS_LEVEL%& echo PYI_ARC=%_PYI_ARCHIVE_FILE%& echo TCL=%TCL_LIBRARY%& echo TK=%TK_LIBRARY%)>"{marker}"\n',
+        encoding="utf-8",
+    )
+
+    injected = {
+        "_MEIPASS2": r"C:\Temp\_MEI_STALE_OLD",
+        "_PYI_PARENT_PROCESS_LEVEL": "1",
+        "_PYI_ARCHIVE_FILE": r"C:\Temp\old.exe",
+        "TCL_LIBRARY": r"C:\Temp\_MEI_STALE_OLD\tcl",
+        "TK_LIBRARY": r"C:\Temp\_MEI_STALE_OLD\tk",
+    }
+    previous = {k: os.environ.get(k) for k in injected}
+    try:
+        os.environ.update(injected)
+        dummy = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(0.2)"],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        updater._spawn_exe_replacer(dummy.pid, staged, target)
+
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if not staged.exists() and marker.is_file():
+                break
+            time.sleep(0.1)
+
+        dummy.wait(timeout=5)
+    finally:
+        for k, old_val in previous.items():
+            if old_val is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = old_val
+
+    assert not staged.exists()
+    assert marker.is_file()
+    lines = [ln.strip() for ln in marker.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert lines == ["MEIPASS2=", "PYI_LVL=", "PYI_ARC=", "TCL=", "TK="]
