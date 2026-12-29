@@ -34,7 +34,7 @@ from core.user_settings import (
     resolve_worship_root,
     save_user_settings,
 )
-from ui import theme
+from ui import dpi_scaling, theme
 from ui.chord_tab import ChordWordTab
 from ui.ppt_tab import PowerPointMergeTab
 from ui.slide_tab import SongSlideTab
@@ -511,6 +511,7 @@ class ToolSlideApp(ctk.CTk):
         self._persist_settings: bool = bool(persist_settings)
         self._apply_os_chrome: bool = bool(apply_os_chrome)
         self._auto_render_templates: bool = bool(auto_render_templates)
+        dpi_scaling.configure_system_dpi_awareness()
         if initial_settings is not None:
             self._user_settings = initial_settings
         else:
