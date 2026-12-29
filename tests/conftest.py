@@ -54,6 +54,7 @@ def make_test_app(
     lazy_tabs: bool = False,
     apply_os_chrome: bool = False,
     auto_render_templates: bool = False,
+    smooth_transitions: bool = False,
 ) -> ToolSlideApp:
     """Instantiate ToolSlideApp with deterministic test-safe flags instead of env branching."""
     import tkinter as tk
@@ -69,6 +70,7 @@ def make_test_app(
                 lazy_tabs=lazy_tabs,
                 apply_os_chrome=apply_os_chrome,
                 auto_render_templates=auto_render_templates,
+                smooth_transitions=smooth_transitions,
             )
         except tk.TclError as exc:
             if "Can't find a usable " not in str(exc) or attempt == 2:
@@ -76,6 +78,7 @@ def make_test_app(
             last_exc = exc
             gc.collect()
             time.sleep(0.1)
+    assert last_exc is not None  # pragma: no cover
     raise last_exc  # pragma: no cover
 
 

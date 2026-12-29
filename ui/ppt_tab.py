@@ -2207,7 +2207,8 @@ class PowerPointMergeTab(ctk.CTkFrame):
                 panel, fg_color=theme.BG_SURFACE, border_color=theme.BORDER_LIGHT, bg_color=theme.BG_APP
             )
         self._lbl_top_title.configure(text_color=theme.TEXT_PRIMARY)
-        self.btn_pick_batch.configure(
+        theme.recolor_button_fast(
+            self.btn_pick_batch,
             fg_color=theme.ACCENT,
             hover_color=theme.ACCENT_HOVER,
             text_color=theme.ACCENT_TEXT,
@@ -2222,19 +2223,22 @@ class PowerPointMergeTab(ctk.CTkFrame):
             self.btn_open_file,
             self.btn_open_folder,
         ):
-            btn.configure(
+            theme.recolor_button_fast(
+                btn,
                 fg_color=theme.BG_SUBTLE,
                 hover_color=theme.BG_HOVER,
                 text_color=theme.TEXT_PRIMARY,
                 border_color=theme.BORDER,
             )
         for danger_btn in (self.btn_clear, self.btn_clear_external_bg):
-            danger_btn.configure(
+            theme.recolor_button_fast(
+                danger_btn,
                 hover_color=theme.DANGER_BG,
                 text_color=theme.DANGER,
                 border_color=theme.DANGER_BORDER,
             )
-        self.btn_merge.configure(
+        theme.recolor_button_fast(
+            self.btn_merge,
             fg_color=theme.ACCENT,
             hover_color=theme.ACCENT_HOVER,
             text_color=theme.ACCENT_TEXT,

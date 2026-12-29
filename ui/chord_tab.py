@@ -1848,16 +1848,13 @@ class ChordWordTab(ctk.CTkFrame):
                 card, fg_color=theme.BG_SURFACE, border_color=theme.BORDER_LIGHT, bg_color=theme.BG_APP
             )
 
-        self.btn_add_song.configure(
-            fg_color=theme.ACCENT,
-            hover_color=theme.ACCENT_HOVER,
-            text_color=theme.ACCENT_TEXT,
-        )
-        self.btn_export_word.configure(
-            fg_color=theme.ACCENT,
-            hover_color=theme.ACCENT_HOVER,
-            text_color=theme.ACCENT_TEXT,
-        )
+        for primary_btn in (self.btn_add_song, self.btn_export_word):
+            theme.recolor_button_fast(
+                primary_btn,
+                fg_color=theme.ACCENT,
+                hover_color=theme.ACCENT_HOVER,
+                text_color=theme.ACCENT_TEXT,
+            )
         for btn in (
             self.btn_import_docx,
             self.btn_import_online,
@@ -1872,13 +1869,15 @@ class ChordWordTab(ctk.CTkFrame):
             self.btn_open_word,
             self.btn_open_word_dir,
         ):
-            btn.configure(
+            theme.recolor_button_fast(
+                btn,
                 fg_color=theme.BG_SUBTLE,
                 hover_color=theme.BG_HOVER,
                 text_color=theme.TEXT_PRIMARY,
                 border_color=theme.BORDER,
             )
-        self.btn_delete_song.configure(
+        theme.recolor_button_fast(
+            self.btn_delete_song,
             hover_color=theme.DANGER_BG,
             text_color=theme.DANGER,
             border_color=theme.DANGER_BORDER,

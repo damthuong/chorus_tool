@@ -2,6 +2,48 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from typing import Callable
+
+_AUTOHIDE_SUSPEND_DEPTH: int = 0
+_PENDING_AUTOHIDE_SYNCS: dict[Callable[[], None], None] = {}
+
+
+def _flush_pending_autohide() -> None:
+    callbacks = list(_PENDING_AUTOHIDE_SYNCS.keys())
+    _PENDING_AUTOHIDE_SYNCS.clear()
+    for cb in callbacks:
+        try:
+            cb()
+        except Exception:
+            pass
+
+
+@contextmanager
+def suspend_scrollbar_autohide(root=None):
+    """Defer autohide scrollbar grid()/grid_remove() calls until theme update finishes.
+
+    Uses a pure Python flag (never OS-level redraw locks) and always resyncs
+    queued scrollbars via ``after_idle`` in ``finally``.
+    """
+    global _AUTOHIDE_SUSPEND_DEPTH
+    _AUTOHIDE_SUSPEND_DEPTH += 1
+    try:
+        yield
+    finally:
+        _AUTOHIDE_SUSPEND_DEPTH = max(0, _AUTOHIDE_SUSPEND_DEPTH - 1)
+        if _AUTOHIDE_SUSPEND_DEPTH == 0 and _PENDING_AUTOHIDE_SYNCS:
+            scheduled = False
+            if root is not None:
+                try:
+                    if root.winfo_exists():
+                        root.after_idle(_flush_pending_autohide)
+                        scheduled = True
+                except Exception:
+                    scheduled = False
+            if not scheduled:
+                _flush_pending_autohide()
+
 THEME_ORDER = ("light_blue", "dark_blue", "dark_indigo")
 THEME_LABELS = {
     "light_blue": "Daylight",
@@ -191,19 +233,30 @@ def install_autohide_scrollable_frame_scrollbar(
     if canvas is None or scrollbar is None:
         return
 
-    def _on_scroll(first: str, last: str) -> None:
-        scrollbar.set(first, last)
-        try:
-            span = float(last) - float(first)
-            needs_scroll = 0.0 < span < 0.999
-        except (TypeError, ValueError):
-            needs_scroll = False
+    last_span: list[tuple[float, float]] = [(0.0, 1.0)]
+
+    def _sync_visibility() -> None:
+        if not scrollbar.winfo_exists():
+            return
+        first_v, last_v = last_span[0]
+        needs_scroll = 0.0 < (last_v - first_v) < 0.999
         if needs_scroll:
             if not scrollbar.winfo_ismapped():
                 scrollbar.grid()
         else:
             if scrollbar.winfo_ismapped():
                 scrollbar.grid_remove()
+
+    def _on_scroll(first: str, last: str) -> None:
+        scrollbar.set(first, last)
+        try:
+            last_span[0] = (float(first), float(last))
+        except (TypeError, ValueError):
+            last_span[0] = (0.0, 1.0)
+        if _AUTOHIDE_SUSPEND_DEPTH > 0:
+            _PENDING_AUTOHIDE_SYNCS[_sync_visibility] = None
+            return
+        _sync_visibility()
 
     if orientation == "horizontal":
         canvas.configure(xscrollcommand=_on_scroll)
@@ -241,23 +294,177 @@ def sync_scrollable_frame_theme(
             pass
 
 
+_FAST_BTN_KEYS = frozenset(
+    (
+        "fg_color",
+        "hover_color",
+        "text_color",
+        "border_color",
+        "bg_color",
+        "text_color_disabled",
+        "background_corner_colors",
+    )
+)
+_CORNER_TAGS = (
+    "background_corner_top_left",
+    "background_corner_top_right",
+    "background_corner_bottom_right",
+    "background_corner_bottom_left",
+)
+
+
+def recolor_button_fast(btn, **colors) -> None:
+    """Update a CTkButton's colors directly on its canvas without recalculating rounded-rect geometry.
+
+    Falls back to ``btn.configure(**colors)`` if CustomTkinter internals differ or
+    non-color options are passed.
+    """
+    if not colors or any(k not in _FAST_BTN_KEYS for k in colors):
+        btn.configure(**colors)
+        return
+    try:
+        canvas = btn._canvas
+        check_color = btn._check_color_type
+        apply_mode = btn._apply_appearance_mode
+        if not canvas.find_withtag("inner_parts"):
+            btn.configure(**colors)
+            return
+
+        if "bg_color" in colors:
+            btn._bg_color = check_color(colors["bg_color"], transparency=True)
+        if "fg_color" in colors:
+            btn._fg_color = check_color(colors["fg_color"], transparency=True)
+        if "hover_color" in colors:
+            btn._hover_color = check_color(colors["hover_color"])
+        if "border_color" in colors:
+            btn._border_color = check_color(colors["border_color"])
+        if "text_color" in colors:
+            btn._text_color = check_color(colors["text_color"])
+        if "text_color_disabled" in colors:
+            btn._text_color_disabled = check_color(colors["text_color_disabled"])
+        if "background_corner_colors" in colors:
+            raw_corners = colors["background_corner_colors"]
+            btn._background_corner_colors = (
+                tuple(check_color(c, transparency=True) for c in raw_corners)
+                if raw_corners is not None
+                else None
+            )
+
+        bg = apply_mode(btn._bg_color)
+        fg = bg if btn._fg_color == "transparent" else apply_mode(btn._fg_color)
+        border = apply_mode(btn._border_color)
+
+        canvas.configure(bg=bg)
+        if btn._background_corner_colors is not None:
+            for tag, corner_token in zip(_CORNER_TAGS, btn._background_corner_colors):
+                if canvas.find_withtag(tag):
+                    canvas.itemconfig(tag, fill=apply_mode(corner_token))
+        if canvas.find_withtag("border_parts"):
+            canvas.itemconfig("border_parts", outline=border, fill=border)
+        canvas.itemconfig("inner_parts", outline=fg, fill=fg)
+
+        text_label = getattr(btn, "_text_label", None)
+        if text_label is not None:
+            is_disabled = getattr(btn, "_state", "normal") == "disabled"
+            txt_token = btn._text_color_disabled if is_disabled else btn._text_color
+            text_label.configure(fg=apply_mode(txt_token), bg=fg)
+        image_label = getattr(btn, "_image_label", None)
+        if image_label is not None:
+            image_label.configure(bg=fg)
+    except Exception:
+        btn.configure(**colors)
+
+
+def recolor_segmented_fast(seg) -> None:
+    """Fast-recolor a CTkSegmentedButton and its internal buttons without full geometry redraw."""
+    try:
+        buttons_dict = seg._buttons_dict
+        value_list = seg._value_list
+        canvas = seg._canvas
+        check_color = seg._check_color_type
+        apply_mode = seg._apply_appearance_mode
+        current_val = seg._current_value
+        if not isinstance(buttons_dict, dict) or not hasattr(seg, "_sb_fg_color"):
+            raise AttributeError("fallback")
+
+        seg._sb_fg_color = check_color(BG_SUBTLE)
+        seg._sb_selected_color = check_color(BG_SURFACE)
+        seg._sb_selected_hover_color = check_color(BG_SURFACE)
+        seg._sb_unselected_color = check_color(BG_SUBTLE)
+        seg._sb_unselected_hover_color = check_color(BG_HOVER)
+        seg._sb_text_color = check_color(TEXT_PRIMARY)
+        seg._fg_color = check_color(BG_SUBTLE, transparency=True)
+
+        bg = apply_mode(seg._bg_color)
+        fg = bg if seg._fg_color == "transparent" else apply_mode(seg._fg_color)
+        canvas.configure(bg=bg)
+        if canvas.find_withtag("inner_parts"):
+            canvas.itemconfig("inner_parts", outline=fg, fill=fg)
+
+        seg_bg = seg._bg_color
+        sb_fg = seg._sb_fg_color
+        seg_corners = getattr(seg, "_background_corner_colors", None)
+        is_vertical = getattr(seg, "_orientation", "horizontal") == "vertical"
+        total = len(value_list)
+
+        for idx, value in enumerate(value_list):
+            btn = buttons_dict.get(value)
+            if btn is None:
+                continue
+            if total == 1:
+                corner_colors = seg_corners if seg_corners is not None else (seg_bg, seg_bg, seg_bg, seg_bg)
+            elif idx == 0:
+                if seg_corners is None:
+                    corner_colors = (seg_bg, seg_bg, sb_fg, sb_fg) if is_vertical else (seg_bg, sb_fg, sb_fg, seg_bg)
+                else:
+                    corner_colors = (
+                        (seg_corners[0], seg_corners[1], sb_fg, sb_fg)
+                        if is_vertical
+                        else (seg_corners[0], sb_fg, sb_fg, seg_corners[3])
+                    )
+            elif idx == total - 1:
+                if seg_corners is None:
+                    corner_colors = (sb_fg, sb_fg, seg_bg, seg_bg) if is_vertical else (sb_fg, seg_bg, seg_bg, sb_fg)
+                else:
+                    corner_colors = (
+                        (sb_fg, sb_fg, seg_corners[2], seg_corners[3])
+                        if is_vertical
+                        else (sb_fg, seg_corners[1], seg_corners[2], sb_fg)
+                    )
+            else:
+                corner_colors = (sb_fg, sb_fg, sb_fg, sb_fg)
+
+            is_sel = value == current_val
+            recolor_button_fast(
+                btn,
+                bg_color=BG_SUBTLE,
+                border_color=BG_SUBTLE,
+                fg_color=BG_SURFACE if is_sel else BG_SUBTLE,
+                hover_color=BG_SURFACE if is_sel else BG_HOVER,
+                text_color=TEXT_PRIMARY,
+                background_corner_colors=corner_colors,
+            )
+    except Exception:
+        seg.configure(
+            fg_color=BG_SUBTLE,
+            selected_color=BG_SURFACE,
+            selected_hover_color=BG_SURFACE,
+            unselected_color=BG_SUBTLE,
+            unselected_hover_color=BG_HOVER,
+            text_color=TEXT_PRIMARY,
+        )
+        buttons_dict = getattr(seg, "_buttons_dict", None)
+        if isinstance(buttons_dict, dict):
+            for btn in buttons_dict.values():
+                try:
+                    btn.configure(bg_color=BG_SUBTLE)
+                except Exception:
+                    pass
+
+
 def sync_segmented_button_theme(seg) -> None:
     """Retheme a CTkSegmentedButton including internal child buttons' corner bg_color."""
-    seg.configure(
-        fg_color=BG_SUBTLE,
-        selected_color=BG_SURFACE,
-        selected_hover_color=BG_SURFACE,
-        unselected_color=BG_SUBTLE,
-        unselected_hover_color=BG_HOVER,
-        text_color=TEXT_PRIMARY,
-    )
-    buttons_dict = getattr(seg, "_buttons_dict", None)
-    if isinstance(buttons_dict, dict):
-        for btn in buttons_dict.values():
-            try:
-                btn.configure(bg_color=BG_SUBTLE)
-            except Exception:
-                pass
+    recolor_segmented_fast(seg)
 
 
 def _propagate_bg_no_draw(parent, bg_color: str) -> None:
@@ -322,6 +529,9 @@ def install_autohide_text_scrollbar(text_widgets, scrollbar):
             # Forward the tightest span so thumb size matches the tallest overflowing column
             active_first, active_last = min(spans.values(), key=lambda pair: pair[1] - pair[0])
             scrollbar.set(active_first, active_last)
+            if _AUTOHIDE_SUSPEND_DEPTH > 0:
+                _PENDING_AUTOHIDE_SYNCS[_sync_visibility] = None
+                return
             _sync_visibility()
 
         return _on_yscroll

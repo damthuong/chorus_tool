@@ -34,7 +34,7 @@ from core.user_settings import (
     resolve_worship_root,
     save_user_settings,
 )
-from ui import dpi_scaling, theme
+from ui import dpi_scaling, theme, transition_overlay
 from ui.chord_tab import ChordWordTab
 from ui.ppt_tab import PowerPointMergeTab
 from ui.slide_tab import SongSlideTab
@@ -506,11 +506,15 @@ class ToolSlideApp(ctk.CTk):
         lazy_tabs: bool = True,
         apply_os_chrome: bool = True,
         auto_render_templates: bool = True,
+        smooth_transitions: bool = True,
     ) -> None:
         self._app_config = load_app_config()
         self._persist_settings: bool = bool(persist_settings)
         self._apply_os_chrome: bool = bool(apply_os_chrome)
         self._auto_render_templates: bool = bool(auto_render_templates)
+        self._smooth_transitions: bool = bool(smooth_transitions)
+        self._overlay_holder: dict = {"current": None}
+        self._initialized: bool = False
         dpi_scaling.configure_system_dpi_awareness()
         if initial_settings is not None:
             self._user_settings = initial_settings
@@ -556,6 +560,7 @@ class ToolSlideApp(ctk.CTk):
         self._build_content_area(defer_secondary_tabs=bool(lazy_tabs))
         self._switch_tab(self._current_tab_name)
         self._apply_windows_titlebar_mode(theme.APPEARANCE_MODE == "dark")
+        self._initialized = True
         self._poll_after_id = self.after(25, self._drain_ui_queue)
 
         if lazy_tabs:
@@ -748,29 +753,53 @@ class ToolSlideApp(ctk.CTk):
             "Ghép PowerPoint": TAB_MERGE,
         }
         target = alias_map.get(name, name)
+        prev_tab = self._current_tab_name
         self._current_tab_name = target
         if hasattr(self, "tab_switcher") and self.tab_switcher.get() != target:
             self.tab_switcher.set(target)
 
-        if target != TAB_WORD:
-            self._ensure_secondary_tabs_built()
+        def _do_switch() -> None:
+            if target != TAB_WORD:
+                self._ensure_secondary_tabs_built()
 
-        tab_map = {
+            tab_map = {
+                TAB_WORD: self.chord_tab,
+                TAB_SLIDE: self.slide_tab,
+                TAB_MERGE: self.ppt_tab,
+            }
+            active_widget = tab_map.get(target) or self.chord_tab
+            if target in self._dirty_theme_tabs and active_widget is not None:
+                with theme.suspend_scrollbar_autohide(self):
+                    active_widget.apply_theme_colors()
+                self._dirty_theme_tabs.discard(target)
+            if active_widget.winfo_manager() != "grid":
+                active_widget.grid(row=0, column=0, sticky="nsew")
+            active_widget.tkraise()
+
+            if target == TAB_SLIDE and self.slide_tab is not None:
+                self.slide_tab.ensure_templates_scanned()
+
+        tab_map_preview = {
             TAB_WORD: self.chord_tab,
             TAB_SLIDE: self.slide_tab,
             TAB_MERGE: self.ppt_tab,
         }
-        active_widget = tab_map.get(target) or self.chord_tab
-        if target in self._dirty_theme_tabs and active_widget is not None:
-            active_widget.apply_theme_colors()
-            self._dirty_theme_tabs.discard(target)
-        for widget in tab_map.values():
-            if widget is not None and widget is not active_widget:
-                widget.grid_forget()
-        active_widget.grid(row=0, column=0, sticky="nsew")
+        target_widget_now = tab_map_preview.get(target)
+        needs_heavy_redraw = (
+            target_widget_now is None
+            or target in self._dirty_theme_tabs
+            or target_widget_now.winfo_manager() != "grid"
+        )
 
-        if target == TAB_SLIDE and self.slide_tab is not None:
-            self.slide_tab.ensure_templates_scanned()
+        if self._smooth_transitions and self._initialized and target != prev_tab and needs_heavy_redraw:
+            transition_overlay.run_covered(
+                self,
+                _do_switch,
+                fade_ms=0,
+                overlay_holder=self._overlay_holder,
+            )
+        else:
+            _do_switch()
 
     def _on_theme_selected(self, label: str) -> None:
         chosen_id = theme.LABEL_TO_THEME_ID.get(label, "light_blue")
@@ -834,7 +863,8 @@ class ToolSlideApp(ctk.CTk):
             dropdown_text_color=theme.TEXT_PRIMARY,
         )
         self.opt_theme.set(theme.THEME_LABELS[theme.CURRENT_THEME_ID])
-        self.btn_settings.configure(
+        theme.recolor_button_fast(
+            self.btn_settings,
             fg_color=theme.BG_SUBTLE,
             hover_color=theme.BG_HOVER,
             text_color=theme.TEXT_PRIMARY,
@@ -844,7 +874,8 @@ class ToolSlideApp(ctk.CTk):
         if self._latest_update_result is not None:
             self._apply_version_badge_result(self._latest_update_result)
         else:
-            self.btn_version_badge.configure(
+            theme.recolor_button_fast(
+                self.btn_version_badge,
                 fg_color=theme.BG_SUBTLE,
                 hover_color=theme.BG_HOVER,
                 text_color=theme.TEXT_PRIMARY,
@@ -888,7 +919,19 @@ class ToolSlideApp(ctk.CTk):
                 return
         self._user_settings = new_settings
         if theme_changed:
-            self._apply_theme_in_place(new_settings.theme_id)
+            def _do_theme() -> None:
+                with theme.suspend_scrollbar_autohide(self):
+                    self._apply_theme_in_place(new_settings.theme_id)
+
+            if self._smooth_transitions and self._initialized:
+                transition_overlay.run_covered(
+                    self,
+                    _do_theme,
+                    fade_ms=100,
+                    overlay_holder=self._overlay_holder,
+                )
+            else:
+                _do_theme()
         old_dirs = self._resolve_tab_dirs(old_settings)
         new_dirs = self._resolve_tab_dirs(new_settings)
         if new_dirs["word_list"] != old_dirs["word_list"]:
@@ -1131,6 +1174,10 @@ class ToolSlideApp(ctk.CTk):
 
     def destroy(self) -> None:
         self._stop_ui_queue_poller()
+        existing = getattr(self, "_overlay_holder", {}).get("current")
+        if existing is not None:
+            existing.release_now()
+            self._overlay_holder["current"] = None
         super().destroy()
 
 

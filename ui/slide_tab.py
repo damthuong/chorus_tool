@@ -1907,6 +1907,34 @@ class SongSlideTab(ctk.CTkFrame):
         )
         self._refresh_slide_chips()
 
+    def _restyle_slide_stage_chrome(self) -> None:
+        """Update stage badge/buttons/chips colors without re-rendering the Pillow slide image."""
+        slides = self._current_slides
+        if not slides:
+            self.lbl_slide_stage.configure(text_color=theme.TEXT_MUTED)
+            self.lbl_slide_count.configure(
+                text="0 slide",
+                text_color=theme.TEXT_SECONDARY,
+                fg_color=theme.BG_SUBTLE,
+            )
+            self._set_btn_state("prev_slide", self.btn_prev_slide, "disabled")
+            self._set_btn_state("next_slide", self.btn_next_slide, "disabled")
+            return
+
+        idx = max(0, min(self._preview_slide_idx, len(slides) - 1))
+        spec = slides[idx]
+        kind_tag = " · Tiêu đề" if spec.kind == "title" else ""
+        self.lbl_slide_count.configure(
+            text=f"Slide {idx + 1}/{len(slides)}{kind_tag}",
+            text_color=theme.ACCENT if spec.kind == "title" else theme.SUCCESS,
+            fg_color=theme.BG_SELECTED if spec.kind == "title" else theme.SUCCESS_BG,
+        )
+        self._set_btn_state("prev_slide", self.btn_prev_slide, "normal" if idx > 0 else "disabled")
+        self._set_btn_state(
+            "next_slide", self.btn_next_slide, "normal" if idx < len(slides) - 1 else "disabled"
+        )
+        self._refresh_slide_chips()
+
     def _refresh_slide_chips(self) -> None:
         slides = self._current_slides
         if len(slides) < 2:
@@ -2562,7 +2590,8 @@ class SongSlideTab(ctk.CTkFrame):
             )
 
         for primary_btn in (self.btn_import_word, self.btn_create_ppt):
-            primary_btn.configure(
+            theme.recolor_button_fast(
+                primary_btn,
                 fg_color=theme.ACCENT,
                 hover_color=theme.ACCENT_HOVER,
                 text_color=theme.ACCENT_TEXT,
@@ -2581,7 +2610,8 @@ class SongSlideTab(ctk.CTkFrame):
             self.btn_open_file,
             self.btn_open_folder,
         ):
-            secondary_btn.configure(
+            theme.recolor_button_fast(
+                secondary_btn,
                 fg_color=theme.BG_SUBTLE,
                 hover_color=theme.BG_HOVER,
                 text_color=theme.TEXT_PRIMARY,
@@ -2589,7 +2619,8 @@ class SongSlideTab(ctk.CTkFrame):
             )
 
         for danger_btn in (self.btn_delete_song, self.btn_clear_custom_tpl):
-            danger_btn.configure(
+            theme.recolor_button_fast(
+                danger_btn,
                 hover_color=theme.DANGER_BG,
                 text_color=theme.DANGER,
                 border_color=theme.DANGER_BORDER,
@@ -2708,7 +2739,7 @@ class SongSlideTab(ctk.CTkFrame):
         self._slide_chip_states = [None] * len(self._slide_chips)
         self._sync_left_hint_visibility()
         self._refresh_song_pills()
-        self._update_slide_preview()
+        self._restyle_slide_stage_chrome()
 
         if self._dest_preview_dialog is not None and self._dest_preview_dialog.winfo_exists():
             self._dest_preview_dialog.apply_theme_colors()
