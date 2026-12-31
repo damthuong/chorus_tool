@@ -55,6 +55,7 @@ def make_test_app(
     apply_os_chrome: bool = False,
     auto_render_templates: bool = False,
     smooth_transitions: bool = False,
+    preload_search_index: bool = False,
 ) -> ToolSlideApp:
     """Instantiate ToolSlideApp with deterministic test-safe flags instead of env branching."""
     import tkinter as tk
@@ -71,6 +72,7 @@ def make_test_app(
                 apply_os_chrome=apply_os_chrome,
                 auto_render_templates=auto_render_templates,
                 smooth_transitions=smooth_transitions,
+                preload_search_index=preload_search_index,
             )
         except tk.TclError as exc:
             if "Can't find a usable " not in str(exc) or attempt == 2:

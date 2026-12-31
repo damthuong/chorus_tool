@@ -1627,3 +1627,112 @@ def render_slide_preview_image(
         draw.text((x, y), line_txt, font=font, fill=color_hex)
 
     return canvas.convert("RGB")
+
+
+def _extract_slide_text_lines(slide_xml: bytes) -> list[str]:
+    """Extract readable text lines from a single slide XML, skipping footer/page-number placeholders."""
+    ns_p = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
+    ns_a = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+    skip_ph_types = {"sldNum", "ftr", "dt", "hdr"}
+
+    try:
+        root = ET.fromstring(slide_xml)
+    except ET.ParseError:
+        return []
+
+    lines: list[str] = []
+    for sp in root.iter(f"{ns_p}sp"):
+        ph = sp.find(f".//{ns_p}ph")
+        if ph is not None and ph.attrib.get("type") in skip_ph_types:
+            continue
+        tx_body = sp.find(f"{ns_p}txBody")
+        if tx_body is None:
+            continue
+        for para in tx_body.findall(f"{ns_a}p"):
+            buf: list[str] = []
+            for child in para:
+                tag = child.tag
+                if tag == f"{ns_a}r":
+                    t_el = child.find(f"{ns_a}t")
+                    if t_el is not None and t_el.text:
+                        buf.append(t_el.text)
+                elif tag == f"{ns_a}br":
+                    part = "".join(buf).strip()
+                    if part:
+                        lines.append(part)
+                    buf = []
+                elif tag == f"{ns_a}fld":
+                    if child.attrib.get("type") == "slidenum":
+                        continue
+                    t_el = child.find(f"{ns_a}t")
+                    if t_el is not None and t_el.text:
+                        buf.append(t_el.text)
+            tail = "".join(buf).strip()
+            if tail:
+                lines.append(tail)
+    return lines
+
+
+def import_slides_from_pptx(
+    pptx_path: str | Path,
+    *,
+    fallback_title: str = "",
+) -> tuple[str, str]:
+    """Read a .pptx song file into (song_title, slide_script) preserving exact slide breaks."""
+    path = Path(pptx_path)
+    ns_p = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
+    ns_r = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+
+    slide_paths: list[str] = []
+    with zipfile.ZipFile(path, "r") as zf:
+        names = set(zf.namelist())
+        if "ppt/presentation.xml" in names and "ppt/_rels/presentation.xml.rels" in names:
+            try:
+                rels_root = ET.fromstring(zf.read("ppt/_rels/presentation.xml.rels"))
+                rid_to_target: dict[str, str] = {}
+                for rel in rels_root:
+                    rid = rel.attrib.get("Id")
+                    target = rel.attrib.get("Target")
+                    if rid and target:
+                        resolved = posixpath.normpath(posixpath.join("ppt", target.lstrip("/")))
+                        if resolved.startswith("ppt/ppt/"):
+                            resolved = resolved[4:]
+                        rid_to_target[rid] = resolved
+                pres_root = ET.fromstring(zf.read("ppt/presentation.xml"))
+                for sld_id in pres_root.findall(f".//{ns_p}sldIdLst/{ns_p}sldId"):
+                    rid = sld_id.attrib.get(f"{ns_r}id")
+                    target = rid_to_target.get(rid or "")
+                    if target and target in names:
+                        slide_paths.append(target)
+            except ET.ParseError:
+                slide_paths = []
+
+        if not slide_paths:
+            def _slide_num(name: str) -> int:
+                m = re.search(r"slide(\d+)\.xml$", name)
+                return int(m.group(1)) if m else 0
+
+            slide_paths = sorted(
+                (n for n in names if n.startswith("ppt/slides/slide") and n.endswith(".xml")),
+                key=_slide_num,
+            )
+
+        blocks: list[list[str]] = []
+        for s_path in slide_paths:
+            lines = _extract_slide_text_lines(zf.read(s_path))
+            if lines:
+                blocks.append(lines)
+
+    clean_fallback = (fallback_title or "").strip() or path.stem
+    if not blocks:
+        return (clean_fallback, "")
+
+    if len(blocks) >= 2 and len(blocks[0]) <= 2 and all(len(ln) <= 80 for ln in blocks[0]):
+        title = " ".join(blocks[0]).strip() or clean_fallback
+        lyric_blocks = blocks[1:]
+    else:
+        title = clean_fallback
+        lyric_blocks = blocks
+
+    script = "\n\n".join("\n".join(b) for b in lyric_blocks)
+    return (title, script)

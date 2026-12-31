@@ -12,7 +12,12 @@ from typing import Any, Callable
 import customtkinter as ctk
 from PIL import Image
 
-from core.drive_library import DriveLibraryClient, OnlineFileEntry, OnlineUploadResult
+from core.drive_library import (
+    DriveLibraryClient,
+    OnlineFileEntry,
+    OnlineUploadResult,
+    is_deleted_online_error,
+)
 from core.word_exporter import import_songs_from_docx
 from ui import theme
 
@@ -45,6 +50,42 @@ def build_drive_client(
         pin=str(pin or "").strip(),
         cache_root=cache_root,
     )
+
+
+def format_existence_badge(
+    exists_local: bool,
+    exists_online: bool,
+) -> tuple[str, str, str]:
+    """Return (text, text_color, fg_color) for the Local/Online file existence pill."""
+    if exists_local and exists_online:
+        return ("Đã có: Cả 2", theme.SUCCESS, theme.SUCCESS_BG)
+    if exists_local:
+        return ("Đã có: Local", theme.SUCCESS, theme.SUCCESS_BG)
+    if exists_online:
+        fg = theme.ACCENT if theme.APPEARANCE_MODE == "light" else theme.TEXT_PRIMARY
+        return ("Đã có: Online", fg, theme.BG_SELECTED)
+    return ("Chưa có", theme.TEXT_MUTED, theme.BG_SUBTLE)
+
+
+def format_compact_folder_chip(
+    folder: Path | None,
+    *,
+    is_online_only: bool = False,
+    is_both: bool = False,
+    online_bucket_label: str = "Songs",
+) -> str:
+    """Format a clean, emoji-free save-destination label for Row 1 of the 2-row bottom bar."""
+    if is_online_only:
+        return f"Lưu tại: Kho Online ({online_bucket_label})"
+    if folder is None:
+        base = "(theo file)"
+    else:
+        base = folder.name or str(folder)
+        if len(base) > 16:
+            base = base[:15] + "…"
+    if is_both:
+        return f"Lưu tại: {base} + Online"
+    return f"Lưu tại: {base}"
 
 
 def format_online_upload_status(
@@ -422,6 +463,8 @@ def upload_files_with_confirmation(
         if res.ok or res.status == "uploaded":
             uploaded_count += 1
             existing_names.add(norm_target)
+            if res.file_entry is not None:
+                client.upsert_cached_entry(res.file_entry)
             continue
 
         if res.status == "exists":
@@ -441,6 +484,8 @@ def upload_files_with_confirmation(
                 )
                 if retry_res.ok or retry_res.status == "uploaded":
                     uploaded_count += 1
+                    if retry_res.file_entry is not None:
+                        client.upsert_cached_entry(retry_res.file_entry)
                 elif retry_res.status in ("invalid_pin", "pin_not_configured", "rate_limited"):
                     errors.append(_format_upload_error(target_filename, retry_res))
                     break
@@ -459,6 +504,8 @@ def upload_files_with_confirmation(
                 )
                 if retry_res.ok or retry_res.status == "uploaded":
                     uploaded_count += 1
+                    if retry_res.file_entry is not None:
+                        client.upsert_cached_entry(retry_res.file_entry)
                 elif retry_res.status in ("invalid_pin", "pin_not_configured", "rate_limited"):
                     errors.append(_format_upload_error(target_filename, retry_res))
                     break
@@ -485,6 +532,66 @@ def upload_files_with_confirmation(
         errors.append(_format_upload_error(target_filename, res))
 
     return uploaded_count, skipped_count, errors
+
+
+class _LightCheckbox(tk.Label):
+    """Single-widget lightweight Tk checkbox avoiding CTkCheckBox canvas overhead."""
+
+    def __init__(
+        self,
+        master,
+        *,
+        variable: tk.BooleanVar,
+        command: Callable[[], None],
+    ) -> None:
+        super().__init__(
+            master,
+            text="",
+            width=2,
+            font=(theme.FONT_UI, 10, "bold"),
+            highlightthickness=1,
+            cursor="hand2",
+        )
+        self._var = variable
+        self._command = command
+        self.bind("<Button-1>", lambda _e: self.toggle())
+        self.sync_visual()
+
+    def sync_visual(self) -> None:
+        checked = bool(self._var.get())
+        if checked:
+            super().configure(
+                bg=theme.ACCENT,
+                fg=theme.ACCENT_TEXT,
+                highlightbackground=theme.ACCENT,
+                highlightcolor=theme.ACCENT,
+                text="✓",
+            )
+        else:
+            super().configure(
+                bg=theme.BG_EDITOR,
+                fg=theme.TEXT_PRIMARY,
+                highlightbackground=theme.BORDER,
+                highlightcolor=theme.BORDER,
+                text=" ",
+            )
+
+    def toggle(self) -> None:
+        self._var.set(not self._var.get())
+        self.sync_visual()
+        self._command()
+
+    def select(self) -> None:
+        if not self._var.get():
+            self._var.set(True)
+            self.sync_visual()
+            self._command()
+
+    def deselect(self) -> None:
+        if self._var.get():
+            self._var.set(False)
+            self.sync_visual()
+            self._command()
 
 
 class OnlineLibraryDialog(ctk.CTkToplevel):
@@ -672,7 +779,7 @@ class OnlineLibraryDialog(ctk.CTkToplevel):
             border_width=1,
             border_color=theme.BORDER,
             corner_radius=6,
-            command=self._load_entries,
+            command=lambda: self._load_entries(force_refresh=True),
         )
         self.btn_refresh.grid(row=0, column=2, padx=(0, 12), pady=(10, 6))
 
@@ -887,10 +994,17 @@ class OnlineLibraryDialog(ctk.CTkToplevel):
         self._update_selection_ui()
         self._load_entries()
 
-    def _load_entries(self) -> None:
+    def _load_entries(self, *, force_refresh: bool = False) -> None:
         self._list_gen += 1
         gen = self._list_gen
         bucket = self._bucket
+
+        if not force_refresh:
+            cached = self._client.get_cached_list(self._kind, bucket=bucket)
+            if cached is not None:
+                self._on_entries_loaded(gen, cached)
+                return
+
         self.btn_refresh.configure(state="disabled")
         self.lbl_status.configure(text="Đang tải danh sách...", text_color=theme.TEXT_SECONDARY)
 
@@ -902,6 +1016,32 @@ class OnlineLibraryDialog(ctk.CTkToplevel):
                 self._safe_after(lambda: self._on_entries_error(gen, err_msg))
                 return
             self._safe_after(lambda: self._on_entries_loaded(gen, entries))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _silent_refresh_after_deleted(self) -> None:
+        """Refresh disk cache and visible list once in background without overwriting error status."""
+        bucket = self._bucket
+        gen = self._list_gen
+
+        def _worker() -> None:
+            try:
+                entries = self._client.list_files(self._kind, bucket=bucket)
+            except Exception:
+                return
+
+            def _apply_silently() -> None:
+                if self._closed or not self.winfo_exists() or gen != self._list_gen or bucket != self._bucket:
+                    return
+                self._all_entries = list(entries)
+                valid_ids = {e.id for e in self._all_entries}
+                self._selected_ids.intersection_update(valid_ids)
+                query = self.entry_search.get().strip()
+                self._filtered_entries = self._client.search_files(self._all_entries, query)
+                self._render_rows()
+                self._update_selection_ui()
+
+            self._safe_after(_apply_silently)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -955,6 +1095,10 @@ class OnlineLibraryDialog(ctk.CTkToplevel):
             )
 
     def _render_rows(self) -> None:
+        with theme.suspend_scrollbar_autohide(self):
+            self._render_rows_inner()
+
+    def _render_rows_inner(self) -> None:
         for child in self._list_scroll.winfo_children():
             child.destroy()
         self._row_widgets.clear()
@@ -970,72 +1114,69 @@ class OnlineLibraryDialog(ctk.CTkToplevel):
             return
 
         active_id = self._active_preview_entry.id if self._active_preview_entry else None
+        font_name = (theme.FONT_UI, 10, "bold")
+        font_meta = (theme.FONT_UI, 9)
 
         for idx, entry in enumerate(self._filtered_entries):
             is_active = entry.id == active_id
             row_bg = theme.BG_SELECTED if is_active else theme.BG_SUBTLE
-            row_frame = ctk.CTkFrame(
+            border_col = theme.ACCENT if is_active else theme.BORDER_LIGHT
+
+            row_frame = tk.Frame(
                 self._list_scroll,
-                fg_color=row_bg,
-                border_width=1,
-                border_color=theme.ACCENT if is_active else theme.BORDER_LIGHT,
-                corner_radius=6,
+                bg=row_bg,
+                highlightthickness=1,
+                highlightbackground=border_col,
+                highlightcolor=border_col,
+                cursor="hand2",
             )
-            row_frame.grid(row=idx, column=0, sticky="ew", padx=6, pady=(0, 6))
+            row_frame.grid(row=idx, column=0, sticky="ew", padx=6, pady=(0, 5))
             row_frame.grid_columnconfigure(1, weight=1)
 
             var = tk.BooleanVar(value=entry.id in self._selected_ids)
-            cb = ctk.CTkCheckBox(
+            cb = _LightCheckbox(
                 row_frame,
-                text="",
                 variable=var,
-                width=24,
-                checkbox_width=18,
-                checkbox_height=18,
-                fg_color=theme.ACCENT,
-                hover_color=theme.ACCENT_HOVER,
-                border_color=theme.BORDER,
                 command=lambda eid=entry.id, v=var: self._on_row_toggle(eid, v),
             )
-            cb.grid(row=0, column=0, rowspan=2, padx=(10, 6), pady=8, sticky="w")
+            cb.grid(row=0, column=0, rowspan=2, padx=(10, 8), pady=8, sticky="w")
 
-            lbl_name = ctk.CTkLabel(
+            lbl_name = tk.Label(
                 row_frame,
                 text=entry.name,
-                font=(theme.FONT_UI, 12, "bold"),
-                text_color=theme.TEXT_PRIMARY,
+                font=font_name,
+                bg=row_bg,
+                fg=theme.TEXT_PRIMARY,
                 anchor="w",
+                cursor="hand2",
             )
-            lbl_name.grid(row=0, column=1, sticky="ew", padx=(0, 10), pady=(6, 0))
+            lbl_name.grid(row=0, column=1, sticky="ew", padx=(0, 10), pady=(5, 0))
 
             size_str = _format_file_size(entry.size)
             date_str = _format_modified_date(entry.modified_time)
             meta_text = f"{size_str}  •  {date_str}" if date_str else size_str
-            lbl_meta = ctk.CTkLabel(
+            lbl_meta = tk.Label(
                 row_frame,
                 text=meta_text,
-                font=(theme.FONT_UI, 11),
-                text_color=theme.TEXT_MUTED,
+                font=font_meta,
+                bg=row_bg,
+                fg=theme.TEXT_MUTED,
                 anchor="w",
+                cursor="hand2",
             )
-            lbl_meta.grid(row=1, column=1, sticky="ew", padx=(0, 10), pady=(0, 6))
+            lbl_meta.grid(row=1, column=1, sticky="ew", padx=(0, 10), pady=(0, 5))
 
             def _make_click(target_entry: OnlineFileEntry):
                 return lambda _e: self._select_preview_entry(target_entry)
 
-            def _make_double_click(target_id: str, target_var: tk.BooleanVar):
-                def _toggle(_e) -> None:
-                    target_var.set(not target_var.get())
-                    self._on_row_toggle(target_id, target_var)
-                return _toggle
+            def _make_double_click(target_cb: _LightCheckbox):
+                return lambda _e: target_cb.toggle()
 
             click_handler = _make_click(entry)
-            dbl_handler = _make_double_click(entry.id, var)
+            dbl_handler = _make_double_click(cb)
             for widget in (row_frame, lbl_name, lbl_meta):
                 widget.bind("<Button-1>", click_handler)
-                tk.Frame.bind(widget, "<Button-1>", click_handler, add="+")
                 widget.bind("<Double-Button-1>", dbl_handler)
-                tk.Frame.bind(widget, "<Double-Button-1>", dbl_handler, add="+")
 
             self._row_widgets.append(
                 {
@@ -1067,10 +1208,11 @@ class OnlineLibraryDialog(ctk.CTkToplevel):
         active_id = self._active_preview_entry.id if self._active_preview_entry else None
         for row in self._row_widgets:
             is_active = row["entry"].id == active_id
-            row["frame"].configure(
-                fg_color=theme.BG_SELECTED if is_active else theme.BG_SUBTLE,
-                border_color=theme.ACCENT if is_active else theme.BORDER_LIGHT,
-            )
+            row_bg = theme.BG_SELECTED if is_active else theme.BG_SUBTLE
+            border_col = theme.ACCENT if is_active else theme.BORDER_LIGHT
+            row["frame"].configure(bg=row_bg, highlightbackground=border_col, highlightcolor=border_col)
+            row["lbl_name"].configure(bg=row_bg)
+            row["lbl_meta"].configure(bg=row_bg)
 
     def _set_ppt_preview_image(self, image: ctk.CTkImage | None, placeholder: str = "") -> None:
         if self.lbl_preview_image is None:
@@ -1250,6 +1392,8 @@ class OnlineLibraryDialog(ctk.CTkToplevel):
         ):
             self.btn_preview_all_slides.configure(state="normal")
         self.lbl_status.configure(text=f"Lỗi tải file: {err}", text_color=theme.DANGER)
+        if is_deleted_online_error(err):
+            self._silent_refresh_after_deleted()
 
     def apply_theme(self) -> None:
         """Retheme an open OnlineLibraryDialog in-place to match the active theme."""
@@ -1289,17 +1433,12 @@ class OnlineLibraryDialog(ctk.CTkToplevel):
         active_id = self._active_preview_entry.id if self._active_preview_entry else None
         for row in self._row_widgets:
             is_active = row["entry"].id == active_id
-            row["frame"].configure(
-                fg_color=theme.BG_SELECTED if is_active else theme.BG_SUBTLE,
-                border_color=theme.ACCENT if is_active else theme.BORDER_LIGHT,
-            )
-            row["checkbox"].configure(
-                fg_color=theme.ACCENT,
-                hover_color=theme.ACCENT_HOVER,
-                border_color=theme.BORDER,
-            )
-            row["lbl_name"].configure(text_color=theme.TEXT_PRIMARY)
-            row["lbl_meta"].configure(text_color=theme.TEXT_MUTED)
+            row_bg = theme.BG_SELECTED if is_active else theme.BG_SUBTLE
+            border_col = theme.ACCENT if is_active else theme.BORDER_LIGHT
+            row["frame"].configure(bg=row_bg, highlightbackground=border_col, highlightcolor=border_col)
+            row["checkbox"].sync_visual()
+            row["lbl_name"].configure(bg=row_bg, fg=theme.TEXT_PRIMARY)
+            row["lbl_meta"].configure(bg=row_bg, fg=theme.TEXT_MUTED)
 
         if self._kind == "ppt":
             self._preview_stage.configure(

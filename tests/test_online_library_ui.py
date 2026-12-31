@@ -87,7 +87,7 @@ def test_online_dialog_search_preview_and_confirm_download_ppt(tmp_path: Path):
 
             # Click the filtered row to trigger background thumbnail preview
             row = dlg._row_widgets[0]
-            row["lbl_name"]._label.event_generate("<Button-1>")
+            row["lbl_name"].event_generate("<Button-1>")
             pump_until(
                 root,
                 lambda: dlg.lbl_preview_image is not None
@@ -138,7 +138,7 @@ def test_online_dialog_word_preview_displays_lyrics(tmp_path: Path):
             )
             pump_until(root, lambda: len(dlg._row_widgets) == 1)
 
-            dlg._row_widgets[0]["lbl_name"]._label.event_generate("<Button-1>")
+            dlg._row_widgets[0]["lbl_name"].event_generate("<Button-1>")
             pump_until(
                 root,
                 lambda: dlg.txt_preview_word is not None

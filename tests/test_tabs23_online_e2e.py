@@ -96,7 +96,6 @@ def test_tab3_pick_online_ppt_adds_to_merge_list_and_reuses_cache(tmp_path: Path
             cache_root = (tmp_path / "drive_cache").resolve()
             assert resolved_default_dir.resolve() != cache_root
             assert cache_root not in resolved_default_dir.resolve().parents
-            assert "drive_cache" not in tab.lbl_folder.cget("text").lower()
 
             hits_after_first = server.download_hits
             assert hits_after_first == 1
@@ -346,11 +345,11 @@ def test_three_theme_audit_on_new_online_widgets(tmp_path: Path):
             app.update_idletasks()
             c_tab = app.chord_tab
             assert c_tab._song_bar.cget("height") == 52
-            for btn in (c_tab.btn_import_docx, c_tab.btn_import_online):
+            for btn in (c_tab.btn_import_online, c_tab.btn_toggle_typo):
                 assert btn.cget("fg_color") == theme.BG_SUBTLE
                 assert btn.cget("text_color") == theme.TEXT_PRIMARY
                 assert btn.cget("border_color") == theme.BORDER
-            for seg in (c_tab.seg_export_mode, c_tab.seg_save_target):
+            for seg in (c_tab.seg_columns, c_tab.seg_save_target):
                 assert seg.cget("fg_color") == theme.BG_SUBTLE
                 assert seg.cget("selected_color") == theme.BG_SURFACE
                 assert seg.cget("text_color") == theme.TEXT_PRIMARY
@@ -597,8 +596,6 @@ def test_tab3_busy_guard_custom_dir_on_single_song_yes_and_upload_error_isolatio
     tmp_path: Path, monkeypatch
 ):
     worship_dir = tmp_path / "Worship"
-    custom_dir = tmp_path / "CustomMergeOut"
-    custom_dir.mkdir()
     src_ppt = _make_real_pptx(tmp_path / "single.pptx", "Bài Lẻ", ["Dòng 1"])
 
     app = make_test_app(
@@ -627,28 +624,26 @@ def test_tab3_busy_guard_custom_dir_on_single_song_yes_and_upload_error_isolatio
         assert warnings == []
         tab._is_busy = False
 
-        # 2. User chooses custom output dir, then answers Yes on 1-file Songs prompt -> respects custom_dir
+        # 2. Answering Yes on 1-file Songs prompt saves to Powerpoint/Songs (not List)
         tab.file_paths = [src_ppt]
         tab._refresh_list()
-        monkeypatch.setattr(ppt_tab_module.filedialog, "askdirectory", lambda **_kw: str(custom_dir))
-        tab._choose_output_dir()
-        assert tab._user_chose_output_dir is True
-        assert tab.output_dir == custom_dir
 
         tab.entry_output_name.delete(0, "end")
         tab.entry_output_name.insert(0, "Bai_Le_Custom")
         tab.seg_save_target.set("Local")
         tab._on_save_target_changed("Local")
 
+        songs_dir = worship_dir / "Powerpoint" / "Songs"
+        list_dir = worship_dir / "Powerpoint" / "List"
         monkeypatch.setattr(ppt_tab_module.messagebox, "askyesnocancel", lambda *_a, **_kw: True)
         tab._start_merge()
         pump_until(
             app,
-            lambda: not tab._is_busy and (custom_dir / "Bai_Le_Custom.pptx").is_file(),
+            lambda: not tab._is_busy and (songs_dir / "Bai_Le_Custom.pptx").is_file(),
             timeout=25.0,
         )
-        assert (custom_dir / "Bai_Le_Custom.pptx").is_file()
-        assert not (worship_dir / "Powerpoint" / "Songs" / "Bai_Le_Custom.pptx").exists()
+        assert (songs_dir / "Bai_Le_Custom.pptx").is_file()
+        assert not (list_dir / "Bai_Le_Custom.pptx").exists()
 
         # 3. Upload exception is isolated from merge success
         errors_shown: list[tuple[str, str]] = []
@@ -669,8 +664,8 @@ def test_tab3_busy_guard_custom_dir_on_single_song_yes_and_upload_error_isolatio
         tab._start_merge()
 
         pump_until(app, lambda: not tab._is_busy and len(errors_shown) == 1, timeout=25.0)
-        assert (custom_dir / "Bai_Le_Upload_Err.pptx").is_file()
-        assert tab.last_output_path == custom_dir / "Bai_Le_Upload_Err.pptx"
+        assert (songs_dir / "Bai_Le_Upload_Err.pptx").is_file()
+        assert tab.last_output_path == songs_dir / "Bai_Le_Upload_Err.pptx"
         assert errors_shown[0][0] == "Lỗi tải lên Kho Online"
         assert "merge upload boom" in errors_shown[0][1]
     finally:
@@ -681,26 +676,24 @@ def test_tabs23_online_only_folder_labels(tmp_path: Path):
     app = make_test_app(initial_settings=UserSettings(worship_root_dir=str(tmp_path / "Worship")))
     app.withdraw()
     try:
-        app._switch_tab(TAB_SLIDE)
-        app.update_idletasks()
-        assert app.slide_tab is not None
-        app.slide_tab.seg_save_target.set("Online")
-        app.slide_tab._on_save_target_changed("Online")
-        assert app.slide_tab.lbl_folder.cget("text") == "Lưu tại: Kho Online (Songs)"
+        for tab_id, attr_name in ((TAB_SLIDE, "slide_tab"), (TAB_MERGE, "ppt_tab")):
+            app._switch_tab(tab_id)
+            app.update_idletasks()
+            tab = getattr(app, attr_name)
+            assert tab is not None
+            for removed_attr in (
+                "lbl_folder",
+                "btn_folder",
+                "_folder_box",
+                "_bottom_divider",
+                "_choose_output_dir",
+            ):
+                assert not hasattr(tab, removed_attr)
 
-        app.slide_tab.seg_save_target.set("Local")
-        app.slide_tab._on_save_target_changed("Local")
-        assert "Kho Online" not in app.slide_tab.lbl_folder.cget("text")
-
-        app._switch_tab(TAB_MERGE)
-        app.update_idletasks()
-        assert app.ppt_tab is not None
-        app.ppt_tab.seg_save_target.set("Online")
-        app.ppt_tab._on_save_target_changed("Online")
-        assert app.ppt_tab.lbl_folder.cget("text") == "Lưu tại: Kho Online (List)"
-
-        app.ppt_tab.seg_save_target.set("Local")
-        app.ppt_tab._on_save_target_changed("Local")
-        assert "Kho Online" not in app.ppt_tab.lbl_folder.cget("text")
+            for target in ("Online", "Cả hai", "Local"):
+                tab.seg_save_target.set(target)
+                tab._on_save_target_changed(target)
+                app.update_idletasks()
+                assert tab.seg_save_target.get() == target
     finally:
         app.destroy()

@@ -17,6 +17,7 @@ from typing import Callable
 import customtkinter as ctk
 
 from core.drive_library import DriveLibraryClient, OnlinePingResult
+from core.song_search import SongSearchIndex
 from core.ppt_worker import shutdown_ppt_worker
 from core.updater import (
     UpdateApplyResult,
@@ -507,12 +508,14 @@ class ToolSlideApp(ctk.CTk):
         apply_os_chrome: bool = True,
         auto_render_templates: bool = True,
         smooth_transitions: bool = True,
+        preload_search_index: bool = True,
     ) -> None:
         self._app_config = load_app_config()
         self._persist_settings: bool = bool(persist_settings)
         self._apply_os_chrome: bool = bool(apply_os_chrome)
         self._auto_render_templates: bool = bool(auto_render_templates)
         self._smooth_transitions: bool = bool(smooth_transitions)
+        self._preload_search_index: bool = bool(preload_search_index)
         self._overlay_holder: dict = {"current": None}
         self._initialized: bool = False
         dpi_scaling.configure_system_dpi_awareness()
@@ -546,6 +549,11 @@ class ToolSlideApp(ctk.CTk):
         self.slide_tab: SongSlideTab | None = None
         self.ppt_tab: PowerPointMergeTab | None = None
         self.header_frame: ctk.CTkFrame | None = None
+        self.song_search_index = SongSearchIndex(
+            worship_root=resolve_worship_root(self._user_settings.worship_root_dir),
+            online_url=self._effective_online_url(),
+            online_pin=self._user_settings.online_library_pin,
+        )
 
         self.title(f"{self._app_config.app_name} v{self._app_config.app_version}")
         self.geometry("1160x760")
@@ -566,8 +574,29 @@ class ToolSlideApp(ctk.CTk):
         if lazy_tabs:
             self.after(250, self._ensure_secondary_tabs_built)
 
+        if self._preload_search_index:
+            self.after(500, self._preload_online_song_index)
+
         if self._app_config.auto_check_update and auto_update:
             self.after(600, lambda: self._start_update_check(silent=True))
+
+    def _preload_online_song_index(self) -> None:
+        if self._closed or not self.winfo_exists():
+            return
+
+        def _notify_badges() -> None:
+            self._safe_after(self._refresh_all_existence_badges)
+
+        for kind in ("word", "ppt"):
+            for bucket in ("songs", "list"):
+                self.song_search_index.refresh_online_async(
+                    kind, bucket=bucket, on_updated=_notify_badges
+                )
+
+    def _refresh_all_existence_badges(self) -> None:
+        for tab in (getattr(self, "chord_tab", None), self.slide_tab, self.ppt_tab):
+            if tab is not None and hasattr(tab, "refresh_existence_badge"):
+                tab.refresh_existence_badge()
 
     def _apply_app_icon(self) -> None:
         """Apply unified ToolSlide icon to main window, taskbar, and all child dialogs."""
@@ -720,6 +749,7 @@ class ToolSlideApp(ctk.CTk):
             self.container,
             default_output_dir=dirs["word_list"],
             default_song_output_dir=dirs["word_songs"],
+            song_search_index=self.song_search_index,
         )
         self._sync_online_config_to_tabs()
         if not defer_secondary_tabs:
@@ -736,11 +766,13 @@ class ToolSlideApp(ctk.CTk):
             template_dir=dirs["slide_template"],
             get_word_songs=self.chord_tab.get_songs_snapshot,
             auto_render_templates=self._auto_render_templates,
+            song_search_index=self.song_search_index,
         )
         self.ppt_tab = PowerPointMergeTab(
             self.container,
             default_output_dir=dirs["ppt_list"],
             default_song_output_dir=dirs["song_slide"],
+            song_search_index=self.song_search_index,
         )
         self._sync_online_config_to_tabs()
         self._dirty_theme_tabs.discard(TAB_SLIDE)
@@ -754,6 +786,7 @@ class ToolSlideApp(ctk.CTk):
         }
         target = alias_map.get(name, name)
         prev_tab = self._current_tab_name
+        self._dismiss_all_autocompletes()
         self._current_tab_name = target
         if hasattr(self, "tab_switcher") and self.tab_switcher.get() != target:
             self.tab_switcher.set(target)
@@ -837,7 +870,13 @@ class ToolSlideApp(ctk.CTk):
         except Exception:
             pass
 
+    def _dismiss_all_autocompletes(self) -> None:
+        for tab in (getattr(self, "chord_tab", None), self.slide_tab, self.ppt_tab):
+            if tab is not None and hasattr(tab, "dismiss_autocomplete"):
+                tab.dismiss_autocomplete()
+
     def _apply_theme_in_place(self, theme_id: str) -> None:
+        self._dismiss_all_autocompletes()
         theme.apply_theme(theme_id)
         self._apply_windows_titlebar_mode(theme.APPEARANCE_MODE == "dark")
 
@@ -948,12 +987,20 @@ class ToolSlideApp(ctk.CTk):
                 self.ppt_tab.set_default_output_dir(new_dirs["ppt_list"])
             if new_dirs["song_slide"] != old_dirs["song_slide"]:
                 self.ppt_tab.set_default_song_output_dir(new_dirs["song_slide"])
-        online_changed = (
-            new_settings.online_library_url != old_settings.online_library_url
-            or new_settings.online_library_pin != old_settings.online_library_pin
-        )
+        url_changed = new_settings.online_library_url != old_settings.online_library_url
+        pin_changed = new_settings.online_library_pin != old_settings.online_library_pin
+        online_changed = url_changed or pin_changed
         if online_changed:
             self._sync_online_config_to_tabs()
+        if new_settings.worship_root_dir != old_settings.worship_root_dir or online_changed:
+            self.song_search_index.configure(
+                worship_root=resolve_worship_root(new_settings.worship_root_dir),
+                online_url=self._effective_online_url(),
+                online_pin=new_settings.online_library_pin,
+            )
+            self._refresh_all_existence_badges()
+            if url_changed and self._preload_search_index:
+                self._preload_online_song_index()
 
     def _effective_online_url(self) -> str:
         """Return user-configured Online Library URL, falling back to shared app_config.json URL."""

@@ -60,7 +60,7 @@ def test_tab1_import_multiple_local_docx_replaces_empty_default_and_appends(tmp_
         app.update_idletasks()
         tab = app.chord_tab
 
-        assert hasattr(tab, "btn_import_docx")
+        assert not hasattr(tab, "btn_import_docx")
         assert len(tab.songs) == 1
         assert tab.songs[0].title == ""
         assert tab.songs[0].raw_text == ""
@@ -187,38 +187,22 @@ def test_tab1_export_individual_local_online_and_both_with_overwrite(tmp_path: P
             tab.txt_input.insert("1.0", "Bởi[G] ân điển Chúa ban")
             tab._on_field_changed()
 
-            # Default mode is now "Từng bài riêng" (first segment) -> switch to Merged, edit name, then switch back
-            assert tab.seg_export_mode.cget("values") == ["Từng bài riêng", "Ghép 1 file"]
-            assert tab.seg_export_mode.get() == "Từng bài riêng"
-            tab.seg_export_mode.set("Ghép 1 file")
-            tab._on_export_mode_changed("Ghép 1 file")
-            tab.entry_word_name.delete(0, "end")
-            tab.entry_word_name.insert(0, "Tuyen_tap_CN")
-            tab.seg_export_mode.set("Từng bài riêng")
-            tab._on_export_mode_changed("Từng bài riêng")
-            app.update_idletasks()
-            assert tab.entry_word_name.cget("state") == "normal"
-            assert tab.entry_word_name.get() == "Bởi Ân Điển"
-            tab.seg_export_mode.set("Ghép 1 file")
-            tab._on_export_mode_changed("Ghép 1 file")
-            app.update_idletasks()
-            assert tab.entry_word_name.get() == "Tuyen_tap_CN"
-            tab.seg_export_mode.set("Từng bài riêng")
-            tab._on_export_mode_changed("Từng bài riêng")
-            app.update_idletasks()
+            # With 2 songs: both "Lưu từng bài" (Songs) and "Ghép 1 file" (List) buttons are visible
+            assert bool(tab.btn_export_individual.winfo_manager())
+            assert tab.btn_export_word.cget("text") == "Ghép 1 file"
 
-            # 1) Local export
+            # 1) Local individual export ("Lưu từng bài")
             tab.seg_save_target.set("Local")
-            tab.btn_export_word.invoke()
+            tab.btn_export_individual.invoke()
             app.update_idletasks()
 
             local_files = sorted(p.name for p in local_dir.glob("*.docx"))
             assert local_files == ["Bởi Ân Điển.docx", "Hãy Tôn Vinh Ngài.docx"]
 
-            # 2) Online-only export with Local dir pointed to empty_local_dir (async background upload)
+            # 2) Online-only individual export with Local dir pointed to empty_local_dir (async background upload)
             tab.set_default_output_dir(empty_local_dir)
             tab.seg_save_target.set("Online")
-            tab.btn_export_word.invoke()
+            tab.btn_export_individual.invoke()
             client = DriveLibraryClient(server.url, pin="123456", cache_root=tmp_path / "verify_cache")
             pump_until(
                 app,
@@ -234,7 +218,7 @@ def test_tab1_export_individual_local_online_and_both_with_overwrite(tmp_path: P
 
             # 2b) Online-only export with skip_all -> neutral status, NOT green "Đã tải lên Kho Online"
             tab._prompt_online_overwrite = lambda _name, _rem: "skip_all"
-            tab.btn_export_word.invoke()
+            tab.btn_export_individual.invoke()
             pump_until(
                 app,
                 lambda: not tab._is_busy and "bỏ qua" in tab.lbl_word_status.cget("text").lower(),
@@ -253,7 +237,7 @@ def test_tab1_export_individual_local_online_and_both_with_overwrite(tmp_path: P
             )
             tab.set_default_output_dir(both_local_dir)
             tab.seg_save_target.set("Cả hai")
-            tab.btn_export_word.invoke()
+            tab.btn_export_individual.invoke()
             pump_until(
                 app,
                 lambda: not tab._is_busy
@@ -278,9 +262,7 @@ def test_tab1_export_individual_local_online_and_both_with_overwrite(tmp_path: P
             assert "phiên bản mới" in remote_song2[0].raw_text
             assert client.list_files("word", bucket="list") == []
 
-            # 4) Switch export mode to "Ghép 1 file" + Online -> uploads to word/list bucket
-            tab.seg_export_mode.set("Ghép 1 file")
-            tab._on_export_mode_changed("Ghép 1 file")
+            # 4) Click "Ghép 1 file" + Online -> uploads merged file to word/list bucket
             tab.entry_word_name.delete(0, "end")
             tab.entry_word_name.insert(0, "Chuong_trinh_CN")
             tab.seg_save_target.set("Online")
@@ -338,13 +320,11 @@ def test_tab1_online_export_without_url_shows_error_cleanly(tmp_path: Path, monk
         app.destroy()
 
 
-def test_tab1_routes_local_exports_between_word_list_and_word_songs_dirs(tmp_path: Path, monkeypatch):
+def test_tab1_routes_local_exports_between_word_list_and_word_songs_dirs(tmp_path: Path):
     word_list_dir = tmp_path / "WordListDir"
     word_songs_dir = tmp_path / "WordSongsDir"
-    custom_songs_dir = tmp_path / "CustomSongsDir"
     word_list_dir.mkdir()
     word_songs_dir.mkdir()
-    custom_songs_dir.mkdir()
 
     app = make_test_app(
         initial_settings=UserSettings(
@@ -363,8 +343,9 @@ def test_tab1_routes_local_exports_between_word_list_and_word_songs_dirs(tmp_pat
         tab.txt_input.insert("1.0", "Ngợi khen Cha từ ái")
         tab._on_field_changed()
 
-        # Default mode is "Từng bài riêng" -> shows word_songs_dir and exports there
-        assert "WordSongsDir" in tab.lbl_word_folder.cget("text")
+        # With 1 song -> routes to word_songs_dir and shows "Tên file:"
+        assert tab._active_local_output_dir() == word_songs_dir
+        assert tab._lbl_word_name.cget("text") == "Tên file:"
         tab.seg_save_target.set("Local")
         tab.btn_export_word.invoke()
         app.update_idletasks()
@@ -372,49 +353,22 @@ def test_tab1_routes_local_exports_between_word_list_and_word_songs_dirs(tmp_pat
         assert (word_songs_dir / "Ngợi Khen Cha.docx").is_file()
         assert list(word_list_dir.glob("*.docx")) == []
 
-        # Switch to "Ghép 1 file" with 1 song -> warning pops up; choosing No ("Vẫn lưu vào List") saves to word_list_dir
-        warn_calls: list[str] = []
-        monkeypatch.setattr(
-            chord_tab_module.messagebox,
-            "askyesnocancel",
-            lambda title, _msg, **_kw: warn_calls.append(title) or False,
-        )
-        tab.seg_export_mode.set("Ghép 1 file")
-        tab._on_export_mode_changed("Ghép 1 file")
+        # Add a 2nd song -> routes to word_list_dir, shows "Tên file ghép:", and "Ghép 1 file" saves to word_list_dir
+        tab._add_song()
+        tab.entry_title.delete(0, "end")
+        tab.entry_title.insert(0, "Bởi Ân Điển")
+        tab.txt_input.delete("1.0", "end")
+        tab.txt_input.insert("1.0", "Bởi ân điển Chúa")
+        tab._on_field_changed()
         app.update_idletasks()
-        assert "WordListDir" in tab.lbl_word_folder.cget("text")
+        assert tab._active_local_output_dir() == word_list_dir
+        assert tab._lbl_word_name.cget("text") == "Tên file ghép:"
 
         tab.entry_word_name.delete(0, "end")
         tab.entry_word_name.insert(0, "Chuong_trinh_CN")
         tab.btn_export_word.invoke()
         app.update_idletasks()
-
-        assert len(warn_calls) == 1
         assert (word_list_dir / "Chuong_trinh_CN.docx").is_file()
-
-        # Switch back to "Từng bài riêng" and test "Đổi thư mục"
-        tab.seg_export_mode.set("Từng bài riêng")
-        tab._on_export_mode_changed("Từng bài riêng")
-        app.update_idletasks()
-
-        # Clicking "Đổi thư mục" in "Từng bài riêng" updates only song_output_dir, not output_dir
-        monkeypatch.setattr(
-            chord_tab_module.filedialog,
-            "askdirectory",
-            lambda **_kw: str(custom_songs_dir),
-        )
-        tab._btn_word_folder.invoke()
-        app.update_idletasks()
-
-        assert tab.song_output_dir == custom_songs_dir
-        assert tab.output_dir == word_list_dir
-        assert "CustomSongsDir" in tab.lbl_word_folder.cget("text")
-
-        # Switching back to "Ghép 1 file" shows word_list_dir again
-        tab.seg_export_mode.set("Ghép 1 file")
-        tab._on_export_mode_changed("Ghép 1 file")
-        app.update_idletasks()
-        assert "WordListDir" in tab.lbl_word_folder.cget("text")
     finally:
         app.destroy()
 
@@ -438,24 +392,21 @@ def test_tab1_auto_creates_worship_word_subfolders_on_local_export(tmp_path: Pat
         tab.txt_input.insert("1.0", "Ngợi khen Cha từ ái")
         tab._on_field_changed()
 
-        # Default mode ("Từng bài riêng") -> auto-creates Worship/Word/Songs
+        # 1 song -> auto-creates Worship/Word/Songs
         tab.seg_save_target.set("Local")
         tab.btn_export_word.invoke()
         app.update_idletasks()
         assert (worship_dir / "Word" / "Songs" / "Ngợi Khen Cha.docx").is_file()
 
-        # Switch to "Ghép 1 file" with 1 song: Cancel aborts, Yes redirects to Songs, No saves to List
-        tab.seg_export_mode.set("Ghép 1 file")
-        tab._on_export_mode_changed("Ghép 1 file")
+        # Add 2nd song -> "Ghép 1 file" auto-creates Worship/Word/List
+        tab._add_song()
+        tab.entry_title.delete(0, "end")
+        tab.entry_title.insert(0, "Bởi Ân Điển")
+        tab.txt_input.delete("1.0", "end")
+        tab.txt_input.insert("1.0", "Bởi ân điển Ngài")
+        tab._on_field_changed()
         tab.entry_word_name.delete(0, "end")
         tab.entry_word_name.insert(0, "Chuong_trinh_CN")
-
-        monkeypatch.setattr(chord_tab_module.messagebox, "askyesnocancel", lambda *_a, **_kw: None)
-        tab.btn_export_word.invoke()
-        app.update_idletasks()
-        assert not (worship_dir / "Word" / "List").exists()
-
-        monkeypatch.setattr(chord_tab_module.messagebox, "askyesnocancel", lambda *_a, **_kw: False)
         tab.btn_export_word.invoke()
         app.update_idletasks()
         assert (worship_dir / "Word" / "List" / "Chuong_trinh_CN.docx").is_file()
@@ -470,11 +421,6 @@ def test_tab1_individual_mode_autofills_and_allows_editing_per_song_filename(tmp
     try:
         app.update_idletasks()
         tab = app.chord_tab
-
-        # Switch to "Từng bài riêng"
-        tab.seg_export_mode.set("Từng bài riêng")
-        tab._on_export_mode_changed("Từng bài riêng")
-        app.update_idletasks()
 
         assert tab.entry_word_name.cget("state") == "normal"
 
@@ -493,7 +439,7 @@ def test_tab1_individual_mode_autofills_and_allows_editing_per_song_filename(tmp
         tab._on_word_name_typed()
         assert tab.songs[0].custom_filename == "Aba Cha Bản Chuẩn"
 
-        # Add Song 2 -> entry_word_name switches to Song 2's auto-filled title
+        # Add Song 2 -> entry_word_name switches to merged filename
         tab._add_song()
         tab.entry_title.delete(0, "end")
         tab.entry_title.insert(0, "bởi ân điển")
@@ -501,25 +447,16 @@ def test_tab1_individual_mode_autofills_and_allows_editing_per_song_filename(tmp
         tab.txt_input.delete("1.0", "end")
         tab.txt_input.insert("1.0", "Bởi ân điển Ngài")
         tab._on_lyric_typed()
-        assert tab.entry_word_name.get() == "Bởi Ân Điển"
+        assert tab.entry_word_name.get() == "Loi_bai_hat_sach"
 
-        # Switching back to Song 1 restores its custom filename
-        tab._switch_song(0)
-        assert tab.entry_word_name.get() == "Aba Cha Bản Chuẩn"
-
-        # Export individually -> uses custom filename for Song 1 & auto Title Case for Song 2
+        # Export individually via "Lưu từng bài" -> uses custom filename for Song 1 & auto Title Case for Song 2
         tab.seg_save_target.set("Local")
-        tab.btn_export_word.invoke()
+        tab.btn_export_individual.invoke()
         app.update_idletasks()
 
         songs_dir = worship_dir / "Word" / "Songs"
         assert (songs_dir / "Aba Cha Bản Chuẩn.docx").is_file()
         assert (songs_dir / "Bởi Ân Điển.docx").is_file()
-
-        # Switching back to "Ghép 1 file" restores merged filename
-        tab.seg_export_mode.set("Ghép 1 file")
-        tab._on_export_mode_changed("Ghép 1 file")
-        assert tab.entry_word_name.get() == "Loi_bai_hat_sach"
     finally:
         app.destroy()
 
@@ -529,11 +466,6 @@ def test_tab1_corrupted_docx_shows_error_and_preserves_existing_songs(tmp_path: 
     bad_docx.write_bytes(b"not a valid zip or docx file")
 
     errors_shown: list[tuple[str, str]] = []
-    monkeypatch.setattr(
-        chord_tab_module.filedialog,
-        "askopenfilenames",
-        lambda **_kw: (str(bad_docx),),
-    )
     monkeypatch.setattr(
         chord_tab_module.messagebox,
         "showerror",
@@ -551,7 +483,7 @@ def test_tab1_corrupted_docx_shows_error_and_preserves_existing_songs(tmp_path: 
         tab.txt_input.insert("1.0", "Nội dung không được mất")
         tab._on_field_changed()
 
-        tab.btn_import_docx.invoke()
+        tab._on_online_docx_confirmed([bad_docx])
         app.update_idletasks()
 
         assert len(errors_shown) == 1
@@ -568,7 +500,6 @@ def test_tab1_clearing_custom_filename_reverts_to_auto_title_tracking(tmp_path: 
     try:
         app.update_idletasks()
         tab = app.chord_tab
-        assert tab.seg_export_mode.get() == "Từng bài riêng"
 
         tab.entry_title.delete(0, "end")
         tab.entry_title.insert(0, "aba cha")
@@ -612,7 +543,6 @@ def test_tab1_individual_local_export_prompts_and_cancels_on_duplicate_files(
     try:
         app.update_idletasks()
         tab = app.chord_tab
-        assert tab.seg_export_mode.get() == "Từng bài riêng"
 
         tab.entry_title.delete(0, "end")
         tab.entry_title.insert(0, "Ngợi Khen Cha")
@@ -647,74 +577,6 @@ def test_tab1_individual_local_export_prompts_and_cancels_on_duplicate_files(
         app.destroy()
 
 
-def test_tab1_single_song_warning_yes_syncs_mode_preserves_typed_name_and_checks_c4(
-    tmp_path: Path, monkeypatch
-):
-    worship_dir = tmp_path / "Worship"
-    songs_dir = worship_dir / "Word" / "Songs"
-
-    app = make_test_app(initial_settings=UserSettings(worship_root_dir=str(worship_dir)))
-    app.withdraw()
-    try:
-        app.update_idletasks()
-        tab = app.chord_tab
-
-        tab.entry_title.delete(0, "end")
-        tab.entry_title.insert(0, "Aba Cha")
-        tab.txt_input.delete("1.0", "end")
-        tab.txt_input.insert("1.0", "Aba Cha yêu ơi")
-        tab._on_field_changed()
-
-        # Switch to "Ghép 1 file" and type a custom name
-        tab.seg_export_mode.set("Ghép 1 file")
-        tab._on_export_mode_changed("Ghép 1 file")
-        tab.entry_word_name.delete(0, "end")
-        tab.entry_word_name.insert(0, "Ten_Tuy_Chinh")
-
-        monkeypatch.setattr(chord_tab_module.messagebox, "askyesnocancel", lambda *_a, **_kw: True)
-        tab.btn_export_word.invoke()
-        app.update_idletasks()
-
-        # Mode synced to Từng bài riêng, custom name used for this export, NOT persisted on self.songs[0]
-        assert tab.seg_export_mode.get() == "Từng bài riêng"
-        assert (songs_dir / "Ten_Tuy_Chinh.docx").is_file()
-        assert tab.songs[0].custom_filename == ""
-
-        # Invalid filename is rejected before switching mode
-        warnings: list[str] = []
-        monkeypatch.setattr(
-            chord_tab_module.messagebox,
-            "showwarning",
-            lambda title, _msg, **_kw: warnings.append(title),
-        )
-        tab.seg_export_mode.set("Ghép 1 file")
-        tab._on_export_mode_changed("Ghép 1 file")
-        tab.entry_word_name.delete(0, "end")
-        tab.entry_word_name.insert(0, "Ten:Khong*HopLe")
-        tab.btn_export_word.invoke()
-        app.update_idletasks()
-
-        assert len(warnings) == 1
-        assert tab.seg_export_mode.get() == "Ghép 1 file"
-
-        # Typing the already-existing name triggers C4 duplicate check after choosing Yes
-        c4_prompts: list[str] = []
-        monkeypatch.setattr(
-            chord_tab_module.messagebox,
-            "askyesno",
-            lambda _title, msg, **_kw: c4_prompts.append(msg) or False,
-        )
-        tab.entry_word_name.delete(0, "end")
-        tab.entry_word_name.insert(0, "Ten_Tuy_Chinh")
-        tab.btn_export_word.invoke()
-        app.update_idletasks()
-
-        assert len(c4_prompts) == 1
-        assert "Ten_Tuy_Chinh.docx" in c4_prompts[0]
-    finally:
-        app.destroy()
-
-
 def test_tab1_online_only_folder_label_reflects_songs_and_list(tmp_path: Path):
     app = make_test_app(initial_settings=UserSettings(worship_root_dir=str(tmp_path / "Worship")))
     app.withdraw()
@@ -722,16 +584,25 @@ def test_tab1_online_only_folder_label_reflects_songs_and_list(tmp_path: Path):
         app.update_idletasks()
         tab = app.chord_tab
 
+        for attr in (
+            "lbl_word_folder",
+            "_btn_word_folder",
+            "_folder_box",
+            "_bottom_divider",
+            "_choose_output_dir",
+        ):
+            assert not hasattr(tab, attr)
+        assert tab._lbl_word_name.cget("text") == "Tên file:"
+
         tab.seg_save_target.set("Online")
         tab._on_save_target_changed("Online")
-        assert tab.lbl_word_folder.cget("text") == "Lưu tại: Kho Online (Songs)"
+        assert tab.seg_save_target.get() == "Online"
 
-        tab.seg_export_mode.set("Ghép 1 file")
-        tab._on_export_mode_changed("Ghép 1 file")
-        assert tab.lbl_word_folder.cget("text") == "Lưu tại: Kho Online (List)"
+        tab._add_song()
+        assert tab._lbl_word_name.cget("text") == "Tên file ghép:"
 
         tab.seg_save_target.set("Local")
         tab._on_save_target_changed("Local")
-        assert "Kho Online" not in tab.lbl_word_folder.cget("text")
+        assert tab.seg_save_target.get() == "Local"
     finally:
         app.destroy()

@@ -18,6 +18,7 @@ from PIL import Image
 
 from core.chord_cleaner import trim_edge_markers
 from core.drive_library import DriveLibraryClient
+from core.song_search import SongSearchIndex, SongSearchItem
 from core.ppt_preview import (
     FirstSlidePreview,
     render_first_slide_previews,
@@ -34,6 +35,7 @@ from core.slide_builder import (
     extract_song_display_title,
     format_slides_to_script,
     format_song_filename,
+    import_slides_from_pptx,
     parse_script_to_slides,
     read_pptx_template_preview_styles,
     render_slide_preview_image,
@@ -41,11 +43,14 @@ from core.slide_builder import (
 from ui import theme
 from ui.online_library_dialog import (
     build_drive_client,
+    format_existence_badge,
     format_online_upload_status,
     make_threadsafe_overwrite_prompt,
     upload_files_with_confirmation,
 )
+from ui.pill_drag import HorizontalPillDragController
 from ui.ppt_tab import SlidePreviewDialog, _configure_preview_card_image, _load_ctk_image
+from ui.song_autocomplete import SongApplyModeDialog, SongAutocompleteController
 
 _INVALID_FILENAME_RE = re.compile(r'[\\/:*?"<>|]')
 
@@ -316,10 +321,15 @@ class SongSlideTab(ctk.CTkFrame):
         template_dir: Path | None = None,
         get_word_songs: Callable[[], list[tuple[str, str]]] | None = None,
         auto_render_templates: bool = True,
+        song_search_index: SongSearchIndex | None = None,
     ) -> None:
         super().__init__(master, fg_color="transparent")
         self._get_word_songs = get_word_songs
         self._auto_render_templates: bool = bool(auto_render_templates)
+        self._song_search_index: SongSearchIndex | None = song_search_index
+        self._prompt_song_apply_mode: Callable[[str], str] | None = None
+        self._title_before_search_edit: str | None = None
+        self._autocomplete_load_gen: int = 0
         self.songs: list[SlideSongDraft] = [SlideSongDraft()]
         self.active_index: int = 0
         self.output_dir: Path = self._resolve_default_dir(default_output_dir)
@@ -328,6 +338,7 @@ class SongSlideTab(ctk.CTkFrame):
         self._is_busy = False
         self._loading_song = False
         self._preview_after_id: str | None = None
+        self._badge_after_id: str | None = None
         self._status_kind: str = "neutral"
         self._tpl_status_kind: str = "neutral"
         self._btn_states: dict[str, str] = {}
@@ -383,6 +394,8 @@ class SongSlideTab(ctk.CTkFrame):
         self._sync_left_hint_visibility()
         self._refresh_song_pills()
         self._update_slide_preview()
+        self.refresh_existence_badge()
+        self.refresh_existence_badge()
         self._refresh_template_cards()
         self._poll_after_id = self.after(20, self._drain_ui_queue)
 
@@ -418,6 +431,14 @@ class SongSlideTab(ctk.CTkFrame):
         )
         self.song_pills_scroll.grid(row=0, column=0, sticky="ew", padx=(12, 8), pady=6)
         theme.install_autohide_scrollable_frame_scrollbar(self.song_pills_scroll, orientation="horizontal")
+
+        self._pill_drag = HorizontalPillDragController(
+            self.song_pills_scroll,
+            get_pills=lambda: self._song_pills,
+            on_click=self._switch_song_by_index,
+            on_swap=self._swap_songs,
+            on_refresh_visuals=self._force_refresh_song_pills,
+        )
 
         controls = ctk.CTkFrame(bar, fg_color="transparent")
         controls.grid(row=0, column=1, sticky="e", padx=(0, 12), pady=8)
@@ -480,9 +501,9 @@ class SongSlideTab(ctk.CTkFrame):
         cfg.grid(row=1, column=0, sticky="ew", pady=(0, theme.GAP))
         cfg.grid_columnconfigure(0, weight=1)
 
-        # Row 0: Title + lines/slide + checkboxes
+        # Row 0: Title + collapsible typography toggle (54px default matching Tab 1 & Tab 3)
         row0 = ctk.CTkFrame(cfg, fg_color="transparent")
-        row0.grid(row=0, column=0, sticky="ew", padx=14, pady=(8, 4))
+        row0.grid(row=0, column=0, sticky="ew", padx=14, pady=10)
         row0.grid_columnconfigure(1, weight=1)
 
         self._lbl_title = ctk.CTkLabel(
@@ -501,77 +522,45 @@ class SongSlideTab(ctk.CTkFrame):
             fg_color=theme.BG_EDITOR,
             border_color=theme.BORDER,
             text_color=theme.TEXT_PRIMARY,
-            height=32,
+            height=34,
             corner_radius=6,
         )
         self.entry_title.grid(row=0, column=1, padx=(0, 12), sticky="ew")
         self.entry_title.bind("<KeyRelease>", lambda _e: self._on_title_typed())
-
-        opts_right = ctk.CTkFrame(row0, fg_color="transparent")
-        opts_right.grid(row=0, column=2, sticky="e")
-
-        self._lbl_lines_mode = ctk.CTkLabel(
-            opts_right,
-            text="Dòng/slide:",
-            font=(theme.FONT_UI, 12),
-            text_color=theme.TEXT_SECONDARY,
+        self.entry_title._entry.bind("<FocusIn>", lambda _e: self._capture_title_before_search_edit(), add="+")
+        self._title_autocomplete = SongAutocompleteController(
+            self.entry_title,
+            kind="ppt",
+            search_index=self._song_search_index,
+            on_select=self._on_autocomplete_song_selected,
+            schedule_ui=self._safe_after,
         )
-        self._lbl_lines_mode.pack(side="left", padx=(0, 5))
 
-        self.opt_lines_mode = ctk.CTkOptionMenu(
-            opts_right,
-            values=list(_LINES_MODE_LABELS.keys()),
-            width=96,
+        # Always include title slide & hide [Verse]/[Chorus] labels by default
+        self.var_include_title = ctk.BooleanVar(value=True)
+        self.var_hide_structure = ctk.BooleanVar(value=True)
+
+        self._typo_expanded = False
+        self.btn_toggle_typo = ctk.CTkButton(
+            row0,
+            text="Kiểu chữ ▾",
+            width=88,
             height=30,
             font=(theme.FONT_UI, 12),
             fg_color=theme.BG_SUBTLE,
-            button_color=theme.BORDER,
-            button_hover_color=theme.BG_HOVER,
+            hover_color=theme.BG_HOVER,
             text_color=theme.TEXT_PRIMARY,
-            dropdown_fg_color=theme.BG_SURFACE,
-            dropdown_hover_color=theme.BG_HOVER,
-            dropdown_text_color=theme.TEXT_PRIMARY,
+            border_width=1,
+            border_color=theme.BORDER,
             corner_radius=6,
-            command=lambda _v: self._on_lines_mode_changed(),
+            command=self._toggle_typo_row,
         )
-        self.opt_lines_mode.set("2–3 dòng")
-        self.opt_lines_mode.pack(side="left", padx=(0, 12))
+        self.btn_toggle_typo.grid(row=0, column=2, sticky="e")
 
-        self.var_include_title = ctk.BooleanVar(value=True)
-        self.chk_include_title = ctk.CTkCheckBox(
-            opts_right,
-            text="Slide tiêu đề",
-            variable=self.var_include_title,
-            font=(theme.FONT_UI, 12),
-            text_color=theme.TEXT_PRIMARY,
-            fg_color=theme.ACCENT,
-            hover_color=theme.ACCENT_HOVER,
-            border_color=theme.BORDER,
-            checkbox_width=18,
-            checkbox_height=18,
-            command=self._update_slide_preview,
-        )
-        self.chk_include_title.pack(side="left", padx=(0, 10))
-
-        self.var_hide_structure = ctk.BooleanVar(value=True)
-        self.chk_hide_structure = ctk.CTkCheckBox(
-            opts_right,
-            text="Ẩn [Verse]/[Chorus]",
-            variable=self.var_hide_structure,
-            font=(theme.FONT_UI, 12),
-            text_color=theme.TEXT_PRIMARY,
-            fg_color=theme.ACCENT,
-            hover_color=theme.ACCENT_HOVER,
-            border_color=theme.BORDER,
-            checkbox_width=18,
-            checkbox_height=18,
-            command=self._on_hide_structure_changed,
-        )
-        self.chk_hide_structure.pack(side="left")
-
-        # Row 1: Typography controls (template's own font/size added at top when a template is selected)
+        # Row 1: Collapsible typography controls (collapsed by default)
         row1 = ctk.CTkFrame(cfg, fg_color="transparent")
-        row1.grid(row=1, column=0, sticky="ew", padx=14, pady=(2, 8))
+        self._typo_row = row1
+        row1.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 10))
 
         self._lbl_typo_hint = ctk.CTkLabel(
             row1,
@@ -652,6 +641,16 @@ class SongSlideTab(ctk.CTkFrame):
         )
         self.opt_text_color.set("Trắng")
         self.opt_text_color.pack(side="left")
+        self._typo_row.grid_remove()
+
+    def _toggle_typo_row(self) -> None:
+        self._typo_expanded = not self._typo_expanded
+        if self._typo_expanded:
+            self._typo_row.grid()
+            self.btn_toggle_typo.configure(text="Kiểu chữ ▴")
+        else:
+            self._typo_row.grid_remove()
+            self.btn_toggle_typo.configure(text="Kiểu chữ ▾")
 
     def _build_editor_preview_split(self) -> None:
         split = ctk.CTkFrame(self, fg_color="transparent")
@@ -942,7 +941,7 @@ class SongSlideTab(ctk.CTkFrame):
 
         self._lbl_output_name = ctk.CTkLabel(
             bottom,
-            text="Tên file (.pptx):",
+            text="Tên file:",
             font=(theme.FONT_UI, 13, "bold"),
             text_color=theme.TEXT_PRIMARY,
         )
@@ -959,11 +958,23 @@ class SongSlideTab(ctk.CTkFrame):
             height=34,
             corner_radius=6,
         )
-        self.entry_output_name.grid(row=0, column=1, sticky="ew", padx=(0, 10), pady=(10, 6))
+        self.entry_output_name.grid(row=0, column=1, sticky="ew", padx=(0, 8), pady=(10, 6))
         self.entry_output_name.bind("<KeyRelease>", lambda _e: self._on_filename_typed())
 
+        self.lbl_exists_badge = ctk.CTkLabel(
+            bottom,
+            text="Chưa có",
+            font=(theme.FONT_UI, 11, "bold"),
+            text_color=theme.TEXT_MUTED,
+            fg_color=theme.BG_SUBTLE,
+            corner_radius=6,
+            height=26,
+            padx=8,
+        )
+        self.lbl_exists_badge.grid(row=0, column=2, sticky="e", padx=(0, 10), pady=(10, 6))
+
         save_target_box = ctk.CTkFrame(bottom, fg_color="transparent")
-        save_target_box.grid(row=0, column=2, sticky="e", padx=(0, 10), pady=(10, 6))
+        save_target_box.grid(row=0, column=3, sticky="e", padx=(0, 14), pady=(10, 6))
 
         self._lbl_save_target = ctk.CTkLabel(
             save_target_box,
@@ -990,40 +1001,12 @@ class SongSlideTab(ctk.CTkFrame):
         self.seg_save_target.set(SAVE_TARGET_LOCAL)
         self.seg_save_target.pack(side="left")
 
-        folder_box = ctk.CTkFrame(bottom, fg_color="transparent")
-        folder_box.grid(row=0, column=3, sticky="e", padx=(0, 14), pady=(10, 6))
-
-        self.lbl_folder = ctk.CTkLabel(
-            folder_box,
-            text="",
-            font=(theme.FONT_UI, 12),
-            text_color=theme.TEXT_SECONDARY,
-        )
-        self.lbl_folder.pack(side="left", padx=(0, 8))
-        self._update_folder_label()
-
-        self.btn_folder = ctk.CTkButton(
-            folder_box,
-            text="Đổi thư mục",
-            font=(theme.FONT_UI, 12),
-            fg_color=theme.BG_SUBTLE,
-            hover_color=theme.BG_HOVER,
-            text_color=theme.TEXT_PRIMARY,
-            border_width=1,
-            border_color=theme.BORDER,
-            height=32,
-            width=98,
-            corner_radius=6,
-            command=self._choose_output_dir,
-        )
-        self.btn_folder.pack(side="left")
-
         status_row = ctk.CTkFrame(bottom, fg_color="transparent")
         status_row.grid(row=1, column=0, columnspan=4, sticky="ew", padx=14, pady=(2, 10))
         status_row.grid_columnconfigure(0, weight=1)
 
         left_status = ctk.CTkFrame(status_row, fg_color="transparent")
-        left_status.grid(row=0, column=0, sticky="ew", padx=(0, 14))
+        left_status.grid(row=0, column=0, sticky="ew", padx=(0, 10))
         left_status.grid_columnconfigure(0, weight=1)
 
         self.progress = ctk.CTkProgressBar(
@@ -1059,15 +1042,6 @@ class SongSlideTab(ctk.CTkFrame):
             "corner_radius": theme.RADIUS,
             "state": "disabled",
         }
-
-        self.btn_preview_dest = ctk.CTkButton(
-            action_right,
-            text="Xem trước slide",
-            width=118,
-            command=self._preview_last_ppt,
-            **btn_secondary,
-        )
-        self.btn_preview_dest.pack(side="left", padx=(0, 6))
 
         self.btn_open_file = ctk.CTkButton(
             action_right,
@@ -1141,18 +1115,25 @@ class SongSlideTab(ctk.CTkFrame):
 
     def destroy(self) -> None:
         self._closed = True
-        if self._poll_after_id is not None:
-            try:
-                self.after_cancel(self._poll_after_id)
-            except Exception:
-                pass
-            self._poll_after_id = None
+        if hasattr(self, "_pill_drag"):
+            self._pill_drag.destroy()
+        if hasattr(self, "_title_autocomplete"):
+            self._title_autocomplete.destroy()
+        for attr in ("_poll_after_id", "_preview_after_id", "_stage_resize_after_id", "_badge_after_id"):
+            after_id = getattr(self, attr, None)
+            if after_id is not None:
+                try:
+                    self.after_cancel(after_id)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
         super().destroy()
 
     def set_online_config(self, url: str, pin: str) -> None:
         """Update Google Apps Script Web App URL and PIN for Online Drive operations."""
         self._online_url = str(url or "").strip()
         self._online_pin = str(pin or "").strip()
+        self.refresh_existence_badge()
 
     def _get_drive_client(self) -> DriveLibraryClient | None:
         return build_drive_client(
@@ -1163,7 +1144,7 @@ class SongSlideTab(ctk.CTkFrame):
 
     def _on_save_target_changed(self, _value: str) -> None:
         self._update_controls_state()
-        self._update_folder_label()
+        self.refresh_existence_badge()
 
     def _set_status(self, text: str, kind: str = "neutral") -> None:
         self._status_kind = kind
@@ -1178,18 +1159,31 @@ class SongSlideTab(ctk.CTkFrame):
             btn.configure(state=state)
             self._btn_states[key] = state
 
-    def _update_folder_label(self) -> None:
-        if hasattr(self, "seg_save_target") and self.seg_save_target.get() == SAVE_TARGET_ONLINE:
-            self.lbl_folder.configure(text="Lưu tại: Kho Online (Songs)")
+    def _schedule_existence_badge_refresh(self, delay_ms: int = 100) -> None:
+        if self._badge_after_id is not None:
+            try:
+                self.after_cancel(self._badge_after_id)
+            except Exception:
+                pass
+        self._badge_after_id = self.after(delay_ms, self.refresh_existence_badge)
+
+    def refresh_existence_badge(self) -> None:
+        self._badge_after_id = None
+        if not hasattr(self, "lbl_exists_badge") or not self.winfo_exists():
             return
-        text = str(self.output_dir)
-        if len(text) > 32:
-            text = "..." + text[-29:]
-        self.lbl_folder.configure(text=f"Lưu tại: {text}")
+        name = self.entry_output_name.get().strip() if hasattr(self, "entry_output_name") else ""
+        if self._song_search_index is not None and name:
+            exists_local, exists_online = self._song_search_index.check_file_existence(
+                "ppt", "songs", name, local_dir=self.output_dir
+            )
+        else:
+            exists_local, exists_online = False, False
+        text, txt_col, bg_col = format_existence_badge(exists_local, exists_online)
+        self.lbl_exists_badge.configure(text=text, text_color=txt_col, fg_color=bg_col)
 
     def set_default_output_dir(self, folder: Path | None) -> None:
         self.output_dir = self._resolve_default_dir(folder)
-        self._update_folder_label()
+        self.refresh_existence_badge()
 
     def ensure_templates_scanned(self) -> None:
         """Scan template_dir lazily on first visit and auto-refresh if new files were copied in."""
@@ -1209,21 +1203,6 @@ class SongSlideTab(ctk.CTkFrame):
         self.template_dir = resolved
         self._template_dir_scanned = True
         self._scan_template_dir(trigger_render=self._auto_render_templates)
-
-    def _choose_output_dir(self) -> None:
-        initial_dir = (
-            self.output_dir
-            if self.output_dir.is_dir()
-            else (self.output_dir.parent if self.output_dir.parent.is_dir() else Path.home())
-        )
-        chosen = filedialog.askdirectory(
-            parent=self,
-            title="Chọn thư mục lưu file PowerPoint bài hát",
-            initialdir=str(initial_dir),
-        )
-        if chosen:
-            self.output_dir = Path(chosen).resolve()
-            self._update_folder_label()
 
     # ── Song list & import from Tab 1 (Word) ─────────────────────────────────
 
@@ -1341,13 +1320,17 @@ class SongSlideTab(ctk.CTkFrame):
                 pass
             self._preview_after_id = None
         self._loading_song = True
+        if hasattr(self, "_title_autocomplete"):
+            self._title_autocomplete.dismiss()
         try:
             self.active_index = index
             draft = self.songs[index]
+            self._title_before_search_edit = draft.title
 
-            self.entry_title.delete(0, "end")
-            if draft.title:
-                self.entry_title.insert(0, draft.title)
+            with self._title_autocomplete.suppress():
+                self.entry_title.delete(0, "end")
+                if draft.title:
+                    self.entry_title.insert(0, draft.title)
 
             self._set_textbox_content(self.txt_script, draft.slide_script, reset_undo=True)
 
@@ -1364,6 +1347,8 @@ class SongSlideTab(ctk.CTkFrame):
         self._sync_left_hint_visibility()
         self._refresh_song_pills()
         self._update_slide_preview()
+        self.refresh_existence_badge()
+        self.refresh_existence_badge()
 
     def _refresh_song_pills(self) -> None:
         while len(self._song_pills) > len(self.songs):
@@ -1383,7 +1368,7 @@ class SongSlideTab(ctk.CTkFrame):
                 height=30,
                 corner_radius=6,
             )
-            pill.configure(command=lambda item=pill: self._switch_song_pill(item))
+            self._pill_drag.bind_pill(pill)
             self._song_pills.append(pill)
             self._song_pill_states.append(None)
 
@@ -1409,14 +1394,26 @@ class SongSlideTab(ctk.CTkFrame):
 
         self._update_controls_state()
 
-    def _switch_song_pill(self, pill: ctk.CTkButton) -> None:
-        try:
-            idx = self._song_pills.index(pill)
-        except ValueError:
-            return
-        if idx != self.active_index:
+    def _force_refresh_song_pills(self) -> None:
+        self._song_pill_states = [None] * len(self._song_pills)
+        self._refresh_song_pills()
+
+    def _switch_song_by_index(self, idx: int) -> None:
+        if idx != self.active_index and 0 <= idx < len(self.songs):
             self._save_current_song_fields()
             self._load_song_into_fields(idx)
+
+    def _swap_songs(self, src: int, dst: int) -> None:
+        if src == dst or not (0 <= src < len(self.songs) and 0 <= dst < len(self.songs)):
+            return
+        self._save_current_song_fields()
+        self.songs[src], self.songs[dst] = self.songs[dst], self.songs[src]
+        if self.active_index == src:
+            self.active_index = dst
+        elif self.active_index == dst:
+            self.active_index = src
+        self._song_pill_states = [None] * len(self._song_pills)
+        self._refresh_song_pills()
 
     def _add_song(self) -> None:
         self._save_current_song_fields()
@@ -1427,6 +1424,7 @@ class SongSlideTab(ctk.CTkFrame):
     def _delete_current_song(self) -> None:
         if len(self.songs) <= 1:
             return
+        self._pill_drag.cancel()
         removed = self._song_pills.pop(self.active_index)
         removed.destroy()
         self._song_pill_states.pop(self.active_index)
@@ -1503,6 +1501,7 @@ class SongSlideTab(ctk.CTkFrame):
                 self.entry_output_name.insert(0, suggested)
         self._refresh_song_pills()
         self._schedule_preview_update()
+        self._schedule_existence_badge_refresh()
 
     def _on_filename_typed(self) -> None:
         if self._loading_song or not self.songs:
@@ -1512,6 +1511,7 @@ class SongSlideTab(ctk.CTkFrame):
         draft.output_filename = current_name
         auto_name = format_song_filename(draft.title, fallback="") if draft.title.strip() else ""
         draft.custom_filename_edited = bool(current_name.strip()) and current_name != auto_name
+        self._schedule_existence_badge_refresh()
 
     def _on_script_typed(self) -> None:
         if self._loading_song or not self.songs:
@@ -1686,7 +1686,7 @@ class SongSlideTab(ctk.CTkFrame):
         self.opt_text_color.set(color_label)
 
     def _collect_options(self) -> SongSlideOptions:
-        lines_mode = _LINES_MODE_LABELS.get(self.opt_lines_mode.get(), "balanced_2_3")
+        lines_mode = "balanced_2_3"
         tpl = self._applied_tpl_style
 
         raw_font = _strip_template_option_suffix(self.opt_font_name.get())
@@ -2280,12 +2280,9 @@ class SongSlideTab(ctk.CTkFrame):
         self._set_btn_state("del", self.btn_delete_song, "normal" if (total > 1 and not disabled) else "disabled")
         self._set_btn_state("tpl", self.btn_pick_custom_tpl, "disabled" if disabled else "normal")
         self._set_btn_state("clear_tpl", self.btn_clear_custom_tpl, "disabled" if disabled else "normal")
-        is_online_only = hasattr(self, "seg_save_target") and self.seg_save_target.get() == SAVE_TARGET_ONLINE
-        self._set_btn_state("folder", self.btn_folder, "disabled" if (disabled or is_online_only) else "normal")
         self._set_btn_state("create", self.btn_create_ppt, "disabled" if disabled else "normal")
 
         dest_state = "normal" if (has_output and not disabled) else "disabled"
-        self._set_btn_state("preview_dest", self.btn_preview_dest, dest_state)
         self._set_btn_state("open_file", self.btn_open_file, dest_state)
         self._set_btn_state("open_folder", self.btn_open_folder, dest_state)
 
@@ -2481,6 +2478,8 @@ class SongSlideTab(ctk.CTkFrame):
                 self._update_controls_state()
                 return
             uploaded, skipped, errors = upload_result
+            if uploaded > 0 and self._song_search_index is not None:
+                self._song_search_index.invalidate_online("ppt")
             status_text, status_kind = format_online_upload_status(
                 uploaded,
                 skipped,
@@ -2491,6 +2490,7 @@ class SongSlideTab(ctk.CTkFrame):
             )
             self._set_status(status_text, status_kind)
             self._update_controls_state()
+            self.refresh_existence_badge()
             if errors:
                 messagebox.showerror("Lỗi tải lên Kho Online", "\n".join(errors), parent=self)
             return
@@ -2503,6 +2503,7 @@ class SongSlideTab(ctk.CTkFrame):
                 "success",
             )
         self._update_controls_state()
+        self.refresh_existence_badge()
 
     def _on_export_error(self, error_msg: str) -> None:
         if not self.winfo_exists():
@@ -2599,14 +2600,13 @@ class SongSlideTab(ctk.CTkFrame):
 
         for secondary_btn in (
             self.btn_add_song,
+            self.btn_toggle_typo,
             self._btn_trim_edges,
             self._btn_load_txt,
             self.btn_prev_slide,
             self.btn_next_slide,
             self.btn_pick_custom_tpl,
             self.btn_toggle_tpl,
-            self.btn_folder,
-            self.btn_preview_dest,
             self.btn_open_file,
             self.btn_open_folder,
         ):
@@ -2638,13 +2638,11 @@ class SongSlideTab(ctk.CTkFrame):
         self.lbl_left_hint.configure(fg_color=theme.BG_EDITOR, text_color=theme.TEXT_MUTED)
 
         for lbl in (
-            self._lbl_lines_mode,
             self._lbl_typo_hint,
             self._lbl_font,
             self._lbl_font_size,
             self._lbl_color,
             self._lbl_save_target,
-            self.lbl_folder,
         ):
             lbl.configure(text_color=theme.TEXT_SECONDARY)
 
@@ -2652,6 +2650,7 @@ class SongSlideTab(ctk.CTkFrame):
 
         self.lbl_tpl_status.configure(text_color=theme.status_color(self._tpl_status_kind))
         self.lbl_status.configure(text_color=theme.status_color(self._status_kind))
+        self.refresh_existence_badge()
 
         for entry in (self.entry_title, self.entry_output_name):
             entry.configure(
@@ -2676,16 +2675,15 @@ class SongSlideTab(ctk.CTkFrame):
             insertbackground=theme.TEXT_PRIMARY,
         )
 
-        for opt in (self.opt_lines_mode, self.opt_text_color):
-            opt.configure(
-                fg_color=theme.BG_SUBTLE,
-                button_color=theme.BORDER,
-                button_hover_color=theme.BG_HOVER,
-                text_color=theme.TEXT_PRIMARY,
-                dropdown_fg_color=theme.BG_SURFACE,
-                dropdown_hover_color=theme.BG_HOVER,
-                dropdown_text_color=theme.TEXT_PRIMARY,
-            )
+        self.opt_text_color.configure(
+            fg_color=theme.BG_SUBTLE,
+            button_color=theme.BORDER,
+            button_hover_color=theme.BG_HOVER,
+            text_color=theme.TEXT_PRIMARY,
+            dropdown_fg_color=theme.BG_SURFACE,
+            dropdown_hover_color=theme.BG_HOVER,
+            dropdown_text_color=theme.TEXT_PRIMARY,
+        )
 
         for combo in (self.opt_font_name, self.opt_font_size):
             combo.configure(
@@ -2700,14 +2698,6 @@ class SongSlideTab(ctk.CTkFrame):
             )
             if hasattr(combo, "_entry"):
                 combo._entry.configure(insertbackground=theme.TEXT_PRIMARY)
-
-        for chk in (self.chk_include_title, self.chk_hide_structure):
-            chk.configure(
-                text_color=theme.TEXT_PRIMARY,
-                fg_color=theme.ACCENT,
-                hover_color=theme.ACCENT_HOVER,
-                border_color=theme.BORDER,
-            )
 
         self.progress.configure(fg_color=theme.BG_SUBTLE, progress_color=theme.ACCENT)
         theme.retheme_frame_fast(
@@ -2735,6 +2725,8 @@ class SongSlideTab(ctk.CTkFrame):
                 text_color=theme.ACCENT if is_external else theme.TEXT_SECONDARY
             )
 
+        if hasattr(self, "_title_autocomplete"):
+            self._title_autocomplete.apply_theme_colors()
         self._song_pill_states = [None] * len(self._song_pills)
         self._slide_chip_states = [None] * len(self._slide_chips)
         self._sync_left_hint_visibility()
@@ -2743,3 +2735,148 @@ class SongSlideTab(ctk.CTkFrame):
 
         if self._dest_preview_dialog is not None and self._dest_preview_dialog.winfo_exists():
             self._dest_preview_dialog.apply_theme_colors()
+
+    def set_song_search_index(self, index: SongSearchIndex | None) -> None:
+        self._song_search_index = index
+        if hasattr(self, "_title_autocomplete"):
+            self._title_autocomplete.set_search_index(index)
+
+    def dismiss_autocomplete(self) -> None:
+        if hasattr(self, "_title_autocomplete"):
+            self._title_autocomplete.dismiss()
+
+    def _capture_title_before_search_edit(self) -> None:
+        if self._loading_song or not self.songs:
+            return
+        self._title_before_search_edit = self.songs[self.active_index].title
+
+    def _restore_active_title(self, original_title: str) -> None:
+        if not self.songs:
+            return
+        draft = self.songs[self.active_index]
+        draft.title = original_title
+        with self._title_autocomplete.suppress():
+            self.entry_title.delete(0, "end")
+            if original_title:
+                self.entry_title.insert(0, original_title)
+        if not draft.custom_filename_edited:
+            suggested = format_song_filename(original_title, fallback="") if original_title.strip() else ""
+            draft.output_filename = suggested
+            self.entry_output_name.delete(0, "end")
+            if suggested:
+                self.entry_output_name.insert(0, suggested)
+        self._refresh_song_pills()
+        self._update_slide_preview()
+        self.refresh_existence_badge()
+
+    def _ask_song_apply_mode(self, song_title: str) -> str:
+        if self._prompt_song_apply_mode is not None:
+            return str(self._prompt_song_apply_mode(song_title) or "cancel")
+        dlg = SongApplyModeDialog(self, song_title)
+        self.wait_window(dlg)
+        return dlg.result
+
+    def _on_autocomplete_song_selected(self, item: SongSearchItem) -> None:
+        if not self.songs or self._song_search_index is None:
+            return
+        if self._is_busy:
+            self._set_status("Đang xử lý tác vụ khác, vui lòng đợi xong rồi chọn bài.", "neutral")
+            return
+        self._save_current_song_fields()
+        active_draft = self.songs[self.active_index]
+        original_title = (
+            self._title_before_search_edit
+            if self._title_before_search_edit is not None
+            else active_draft.title
+        )
+        self._title_before_search_edit = None
+
+        has_content = bool(active_draft.raw_text.strip() or active_draft.slide_script.strip())
+        mode = "replace"
+        if has_content:
+            mode = self._ask_song_apply_mode(item.display_name)
+            if not self.winfo_exists():
+                return
+            if mode == "cancel":
+                self._restore_active_title(original_title)
+                return
+            if mode == "append":
+                self._restore_active_title(original_title)
+
+        self._autocomplete_load_gen += 1
+        req_gen = self._autocomplete_load_gen
+
+        if item.local_path is not None and item.local_path.is_file():
+            self._apply_autocomplete_pptx(item.local_path, item.display_name, mode, active_draft, req_gen)
+            return
+
+        self._set_status(f"Đang tải slide bài '{item.display_name}' từ Kho Online...", "neutral")
+        search_index = self._song_search_index
+
+        def _download_worker() -> None:
+            try:
+                path = search_index.resolve_song_file(item)
+            except Exception as exc:
+                err = str(exc) or "Không thể tải bài từ Kho Online."
+                self._safe_after(
+                    lambda: (
+                        self._set_status(f"Lỗi tải bài '{item.display_name}': {err}", "danger")
+                        if req_gen == self._autocomplete_load_gen
+                        else None
+                    )
+                )
+                return
+            self._safe_after(
+                lambda: self._apply_autocomplete_pptx(path, item.display_name, mode, active_draft, req_gen)
+            )
+
+        threading.Thread(target=_download_worker, daemon=True).start()
+
+    def _apply_autocomplete_pptx(
+        self,
+        path: Path,
+        fallback_title: str,
+        mode: str,
+        target_draft: SlideSongDraft,
+        req_gen: int,
+    ) -> None:
+        if not self.winfo_exists() or req_gen != self._autocomplete_load_gen:
+            return
+        try:
+            new_title, new_script = import_slides_from_pptx(path, fallback_title=fallback_title)
+        except Exception as exc:
+            self._set_status(f"Không thể đọc file '{path.name}': {exc}", "danger")
+            return
+
+        self._save_current_song_fields()
+        if mode == "append":
+            new_draft = SlideSongDraft(
+                title=new_title,
+                raw_text=new_script,
+                slide_script=new_script,
+                script_manually_edited=True,
+            )
+            self.songs.append(new_draft)
+            self._load_song_into_fields(len(self.songs) - 1)
+        else:
+            try:
+                idx = self.songs.index(target_draft)
+            except ValueError:
+                new_draft = SlideSongDraft(
+                    title=new_title,
+                    raw_text=new_script,
+                    slide_script=new_script,
+                    script_manually_edited=True,
+                )
+                self.songs.append(new_draft)
+                idx = len(self.songs) - 1
+            else:
+                target_draft.title = new_title
+                target_draft.raw_text = new_script
+                target_draft.slide_script = new_script
+                target_draft.script_manually_edited = True
+                target_draft.output_filename = ""
+                target_draft.custom_filename_edited = False
+            self._load_song_into_fields(idx)
+
+        self._set_status("", "neutral")

@@ -87,6 +87,7 @@ class FakeAppsScriptServer:
         self._files: dict[str, _StoredFile] = {}
         self._pin_fail_counts: dict[str, int] = {}
 
+        self.list_hits = 0
         self.download_hits = 0
         self.download_fallback_hits = 0
         self.thumbnail_hits = 0
@@ -352,6 +353,7 @@ class FakeAppsScriptServer:
                 kind = str(params.get("kind") or "word").strip().lower()
                 if kind not in _KIND_CONFIG:
                     return {"ok": False, "error": f"Loại thư viện không hợp lệ: {kind}"}
+                self.list_hits += 1
                 bucket = _normalize_bucket(params.get("bucket"))
                 files = [self._serialize_file(f) for f in self._list_valid_files(kind, bucket)]
                 return {"ok": True, "files": files}

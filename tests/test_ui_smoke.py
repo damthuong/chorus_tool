@@ -964,9 +964,6 @@ def test_switching_theme_preserves_custom_tab_dirs_and_does_not_rescan_templates
     tmp_path: Path, monkeypatch
 ):
     from core.user_settings import UserSettings
-    import ui.chord_tab as chord_tab_module
-    import ui.ppt_tab as ppt_tab_module
-    import ui.slide_tab as slide_tab_module
 
     worship_dir = tmp_path / "Worship"
     custom_word_songs = tmp_path / "CustomWordSongs"
@@ -982,15 +979,9 @@ def test_switching_theme_preserves_custom_tab_dirs_and_does_not_rescan_templates
         assert app.slide_tab is not None
         assert app.ppt_tab is not None
 
-        # User picks custom folders via "Đổi thư mục" on all 3 tabs
-        monkeypatch.setattr(chord_tab_module.filedialog, "askdirectory", lambda **_kw: str(custom_word_songs))
-        app.chord_tab._choose_output_dir()
-
-        monkeypatch.setattr(slide_tab_module.filedialog, "askdirectory", lambda **_kw: str(custom_slide_out))
-        app.slide_tab._choose_output_dir()
-
-        monkeypatch.setattr(ppt_tab_module.filedialog, "askdirectory", lambda **_kw: str(custom_ppt_out))
-        app.ppt_tab._choose_output_dir()
+        app.chord_tab.set_default_song_output_dir(custom_word_songs)
+        app.slide_tab.set_default_output_dir(custom_slide_out)
+        app.ppt_tab.set_default_output_dir(custom_ppt_out)
 
         assert app.chord_tab.song_output_dir == custom_word_songs
         assert app.slide_tab.output_dir == custom_slide_out

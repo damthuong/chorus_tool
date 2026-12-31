@@ -161,7 +161,7 @@ def test_fast_recolor_matches_configure_colors():
             theme.recolor_button_fast(app.chord_tab.btn_export_word, **primary_kw)
 
             ref_secondary.configure(**secondary_kw)
-            theme.recolor_button_fast(app.chord_tab.btn_import_docx, **secondary_kw)
+            theme.recolor_button_fast(app.chord_tab.btn_import_online, **secondary_kw)
 
             ref_seg.configure(
                 bg_color=theme.BG_SURFACE,
@@ -180,7 +180,7 @@ def test_fast_recolor_matches_configure_colors():
 
             for fast_btn, ref_btn in (
                 (app.chord_tab.btn_export_word, ref_primary),
-                (app.chord_tab.btn_import_docx, ref_secondary),
+                (app.chord_tab.btn_import_online, ref_secondary),
             ):
                 assert fast_btn._canvas.itemcget("inner_parts", "fill") == ref_btn._canvas.itemcget("inner_parts", "fill")
                 assert fast_btn._canvas.itemcget("border_parts", "fill") == ref_btn._canvas.itemcget("border_parts", "fill")

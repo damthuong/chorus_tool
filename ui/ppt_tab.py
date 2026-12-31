@@ -18,14 +18,17 @@ from PIL import Image
 from core.drive_library import DriveLibraryClient, get_drive_cache_root
 from core.ppt_merger import merge_presentations
 from core.ppt_preview import FirstSlidePreview, render_first_slide_previews, render_presentation_previews
+from core.song_search import SongSearchIndex, SongSearchItem
 from ui import theme
 from ui.online_library_dialog import (
     OnlineLibraryDialog,
     build_drive_client,
+    format_existence_badge,
     format_online_upload_status,
     make_threadsafe_overwrite_prompt,
     upload_files_with_confirmation,
 )
+from ui.song_autocomplete import SongAutocompleteController
 
 _INVALID_FILENAME_RE = re.compile(r'[\\/:*?"<>|]')
 _IMAGE_BG_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
@@ -339,13 +342,14 @@ class PowerPointMergeTab(ctk.CTkFrame):
         master,
         default_output_dir: Path | None = None,
         default_song_output_dir: Path | None = None,
+        song_search_index: SongSearchIndex | None = None,
     ) -> None:
         super().__init__(master, fg_color="transparent")
         self.file_paths: list[Path] = []
         self.selected_index: int | None = None
         self.output_dir: Path | None = default_output_dir
         self.song_output_dir: Path | None = default_song_output_dir
-        self._user_chose_output_dir: bool = False
+        self._song_search_index: SongSearchIndex | None = song_search_index
         self.last_output_path: Path | None = None
         self._is_busy = False
         self._first_preview_gen = 0
@@ -382,20 +386,21 @@ class PowerPointMergeTab(ctk.CTkFrame):
         self._ui_queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
         self._closed = False
         self._poll_after_id: str | None = None
+        self._badge_after_id: str | None = None
 
         self._cache_root = Path(tempfile.gettempdir()) / "tool_slide_cache"
         self._first_slide_cache_dir = self._cache_root / "first_slide_preview"
         self._slide_preview_dir = self._cache_root / "dest_preview"
 
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(1, weight=1)
+        self.grid_rowconfigure(2, weight=1)
 
         self._build_top_bar()
+        self._build_search_bar()
         self._build_file_list_panel()
         self._build_first_slide_preview_panel()
         self._build_bottom_bar()
-        if self.output_dir is not None:
-            self._update_folder_label(self.output_dir)
+        self.refresh_existence_badge()
         self._refresh_list()
         self._refresh_first_slide_cards()
         self._poll_after_id = self.after(20, self._drain_ui_queue)
@@ -471,6 +476,46 @@ class PowerPointMergeTab(ctk.CTkFrame):
         )
         self.btn_pick_online.pack(side="left")
 
+    def _build_search_bar(self) -> None:
+        bar = ctk.CTkFrame(
+            self,
+            fg_color=theme.BG_SURFACE,
+            border_width=1,
+            border_color=theme.BORDER_LIGHT,
+            corner_radius=theme.RADIUS,
+        )
+        self._search_bar = bar
+        bar.grid(row=1, column=0, sticky="ew", pady=(0, theme.GAP))
+        bar.grid_columnconfigure(1, weight=1)
+
+        self._lbl_quick_search = ctk.CTkLabel(
+            bar,
+            text="Tìm bài hát:",
+            font=(theme.FONT_UI, 12, "bold"),
+            text_color=theme.TEXT_PRIMARY,
+        )
+        self._lbl_quick_search.grid(row=0, column=0, padx=(14, 8), pady=10, sticky="w")
+
+        self.entry_quick_search = ctk.CTkEntry(
+            bar,
+            placeholder_text="Tìm nhanh bài hát (.pptx) từ Local & Online để thêm...",
+            placeholder_text_color=theme.TEXT_MUTED,
+            font=(theme.FONT_UI, 13),
+            fg_color=theme.BG_EDITOR,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT_PRIMARY,
+            height=34,
+            corner_radius=6,
+        )
+        self.entry_quick_search.grid(row=0, column=1, padx=(0, 14), pady=10, sticky="ew")
+        self._search_autocomplete = SongAutocompleteController(
+            self.entry_quick_search,
+            kind="ppt",
+            search_index=self._song_search_index,
+            on_select=self._on_quick_search_selected,
+            schedule_ui=self._safe_after,
+        )
+
     def _build_file_list_panel(self) -> None:
         panel = ctk.CTkFrame(
             self,
@@ -480,7 +525,7 @@ class PowerPointMergeTab(ctk.CTkFrame):
             corner_radius=theme.RADIUS,
         )
         self._list_panel = panel
-        panel.grid(row=1, column=0, sticky="nsew", pady=(0, theme.GAP))
+        panel.grid(row=2, column=0, sticky="nsew", pady=(0, theme.GAP))
         panel.grid_columnconfigure(0, weight=1)
         panel.grid_rowconfigure(1, weight=1)
 
@@ -537,7 +582,7 @@ class PowerPointMergeTab(ctk.CTkFrame):
             corner_radius=theme.RADIUS,
         )
         self._preview_panel = panel
-        panel.grid(row=2, column=0, sticky="ew", pady=(0, theme.GAP))
+        panel.grid(row=3, column=0, sticky="ew", pady=(0, theme.GAP))
         panel.grid_columnconfigure(0, weight=1)
 
         hdr = ctk.CTkFrame(panel, fg_color="transparent")
@@ -632,12 +677,12 @@ class PowerPointMergeTab(ctk.CTkFrame):
             corner_radius=theme.RADIUS,
         )
         self._bottom_bar = bottom
-        bottom.grid(row=3, column=0, sticky="ew")
+        bottom.grid(row=4, column=0, sticky="ew")
         bottom.grid_columnconfigure(1, weight=1)
 
         self._lbl_output_name = ctk.CTkLabel(
             bottom,
-            text="Tên file sau khi ghép:",
+            text="Tên file:",
             font=(theme.FONT_UI, 13, "bold"),
             text_color=theme.TEXT_PRIMARY,
         )
@@ -655,10 +700,23 @@ class PowerPointMergeTab(ctk.CTkFrame):
             corner_radius=6,
         )
         self.entry_output_name.insert(0, "Slide_tong_hop")
-        self.entry_output_name.grid(row=0, column=1, sticky="ew", padx=(0, 10), pady=(10, 6))
+        self.entry_output_name.bind("<KeyRelease>", lambda _e: self._schedule_existence_badge_refresh())
+        self.entry_output_name.grid(row=0, column=1, sticky="ew", padx=(0, 8), pady=(10, 6))
+
+        self.lbl_exists_badge = ctk.CTkLabel(
+            bottom,
+            text="Chưa có",
+            font=(theme.FONT_UI, 11, "bold"),
+            text_color=theme.TEXT_MUTED,
+            fg_color=theme.BG_SUBTLE,
+            corner_radius=6,
+            height=26,
+            padx=8,
+        )
+        self.lbl_exists_badge.grid(row=0, column=2, sticky="e", padx=(0, 10), pady=(10, 6))
 
         save_target_box = ctk.CTkFrame(bottom, fg_color="transparent")
-        save_target_box.grid(row=0, column=2, sticky="e", padx=(0, 10), pady=(10, 6))
+        save_target_box.grid(row=0, column=3, sticky="e", padx=(0, 14), pady=(10, 6))
 
         self._lbl_save_target = ctk.CTkLabel(
             save_target_box,
@@ -685,39 +743,12 @@ class PowerPointMergeTab(ctk.CTkFrame):
         self.seg_save_target.set(SAVE_TARGET_LOCAL)
         self.seg_save_target.pack(side="left")
 
-        folder_box = ctk.CTkFrame(bottom, fg_color="transparent")
-        folder_box.grid(row=0, column=3, sticky="e", padx=(0, 14), pady=(10, 6))
-
-        self.lbl_folder = ctk.CTkLabel(
-            folder_box,
-            text="Lưu tại: (theo file đầu tiên)",
-            font=(theme.FONT_UI, 12),
-            text_color=theme.TEXT_SECONDARY,
-        )
-        self.lbl_folder.pack(side="left", padx=(0, 8))
-
-        self.btn_folder = ctk.CTkButton(
-            folder_box,
-            text="Đổi thư mục",
-            font=(theme.FONT_UI, 12),
-            fg_color=theme.BG_SUBTLE,
-            hover_color=theme.BG_HOVER,
-            text_color=theme.TEXT_PRIMARY,
-            border_width=1,
-            border_color=theme.BORDER,
-            height=32,
-            width=98,
-            corner_radius=6,
-            command=self._choose_output_dir,
-        )
-        self.btn_folder.pack(side="left")
-
         status_row = ctk.CTkFrame(bottom, fg_color="transparent")
         status_row.grid(row=1, column=0, columnspan=4, sticky="ew", padx=14, pady=(2, 10))
         status_row.grid_columnconfigure(0, weight=1)
 
         left_status = ctk.CTkFrame(status_row, fg_color="transparent")
-        left_status.grid(row=0, column=0, sticky="ew", padx=(0, 14))
+        left_status.grid(row=0, column=0, sticky="ew", padx=(0, 10))
         left_status.grid_columnconfigure(0, weight=1)
 
         self.progress = ctk.CTkProgressBar(
@@ -753,15 +784,6 @@ class PowerPointMergeTab(ctk.CTkFrame):
             "corner_radius": theme.RADIUS,
             "state": "disabled",
         }
-
-        self.btn_preview_dest = ctk.CTkButton(
-            action_right,
-            text="Xem trước slide",
-            width=118,
-            command=self._preview_destination_slides,
-            **btn_secondary,
-        )
-        self.btn_preview_dest.pack(side="left", padx=(0, 6))
 
         self.btn_open_file = ctk.CTkButton(
             action_right,
@@ -842,7 +864,7 @@ class PowerPointMergeTab(ctk.CTkFrame):
         self.selected_index = 0 if self.file_paths else None
         self._sync_selected_background_with_files()
         if self.output_dir is None and self.file_paths:
-            self._update_folder_label(self._resolve_default_save_dir(self.file_paths[0]))
+            self.refresh_existence_badge()
         self._refresh_list()
         self._trigger_first_slide_preview()
 
@@ -859,7 +881,7 @@ class PowerPointMergeTab(ctk.CTkFrame):
         if self.selected_index is None and self.file_paths:
             self.selected_index = 0
         if self.output_dir is None and self.file_paths:
-            self._update_folder_label(self._resolve_default_save_dir(self.file_paths[0]))
+            self.refresh_existence_badge()
         self._refresh_list()
         self._trigger_first_slide_preview()
 
@@ -901,18 +923,25 @@ class PowerPointMergeTab(ctk.CTkFrame):
 
     def destroy(self) -> None:
         self._closed = True
-        if self._poll_after_id is not None:
-            try:
-                self.after_cancel(self._poll_after_id)
-            except Exception:
-                pass
-            self._poll_after_id = None
+        if hasattr(self, "_search_autocomplete"):
+            self._search_autocomplete.destroy()
+        if hasattr(self, "_destroy_drag_ghost"):
+            self._destroy_drag_ghost()
+        for attr in ("_poll_after_id", "_badge_after_id"):
+            after_id = getattr(self, attr, None)
+            if after_id is not None:
+                try:
+                    self.after_cancel(after_id)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
         super().destroy()
 
     def set_online_config(self, url: str, pin: str) -> None:
         """Update Google Apps Script Web App URL and PIN for Online Drive operations."""
         self._online_url = str(url or "").strip()
         self._online_pin = str(pin or "").strip()
+        self.refresh_existence_badge()
 
     def _get_drive_client(self) -> DriveLibraryClient | None:
         return build_drive_client(
@@ -923,7 +952,7 @@ class PowerPointMergeTab(ctk.CTkFrame):
 
     def _on_save_target_changed(self, _value: str) -> None:
         self._update_controls_state()
-        self._update_folder_label()
+        self.refresh_existence_badge()
 
     def _open_online_library_dialog(self) -> None:
         client = self._get_drive_client()
@@ -969,7 +998,7 @@ class PowerPointMergeTab(ctk.CTkFrame):
         if self.selected_index is None and self.file_paths:
             self.selected_index = 0
         if self.output_dir is None and self.file_paths:
-            self._update_folder_label(self._resolve_default_save_dir(self.file_paths[0]))
+            self.refresh_existence_badge()
         self._refresh_list()
         self._trigger_first_slide_preview()
         self._set_status(f"Đã thêm {len(paths)} file PowerPoint từ Kho Online.", "success")
@@ -1328,44 +1357,8 @@ class PowerPointMergeTab(ctk.CTkFrame):
             return
 
     def set_default_output_dir(self, folder: Path | None) -> None:
-        self._user_chose_output_dir = False
         self.output_dir = folder
-        self._update_folder_label(folder)
-
-    def _choose_output_dir(self) -> None:
-        candidate = (
-            self.output_dir
-            or (self._resolve_default_save_dir(self.file_paths[0]) if self.file_paths else Path.home())
-        )
-        initial = (
-            candidate
-            if candidate.is_dir()
-            else (candidate.parent if candidate.parent.is_dir() else Path.home())
-        )
-        chosen = filedialog.askdirectory(
-            parent=self, title="Chọn thư mục lưu file PowerPoint", initialdir=str(initial)
-        )
-        if chosen:
-            self.output_dir = Path(chosen)
-            self._user_chose_output_dir = True
-            self._update_folder_label(self.output_dir)
-
-    def _update_folder_label(self, folder: Path | None = None) -> None:
-        if hasattr(self, "seg_save_target") and self.seg_save_target.get() == SAVE_TARGET_ONLINE:
-            self.lbl_folder.configure(text="Lưu tại: Kho Online (List)")
-            return
-        target = (
-            folder
-            or self.output_dir
-            or (self._resolve_default_save_dir(self.file_paths[0]) if self.file_paths else None)
-        )
-        if target is None:
-            self.lbl_folder.configure(text="Lưu tại: (theo file đầu tiên)")
-            return
-        text = str(target)
-        if len(text) > 34:
-            text = "..." + text[-31:]
-        self.lbl_folder.configure(text=f"Lưu tại: {text}")
+        self.refresh_existence_badge()
 
     def _refresh_list(self) -> None:
         count = len(self.file_paths)
@@ -1865,8 +1858,6 @@ class PowerPointMergeTab(ctk.CTkFrame):
         self._set_btn_state("pick_online", self.btn_pick_online, "disabled" if disabled_all else "normal")
         self._set_btn_state("ext_bg", self.btn_pick_external_bg, "disabled" if disabled_all else "normal")
         self._set_btn_state("clear_ext_bg", self.btn_clear_external_bg, "disabled" if disabled_all else "normal")
-        is_online_only = hasattr(self, "seg_save_target") and self.seg_save_target.get() == SAVE_TARGET_ONLINE
-        self._set_btn_state("folder", self.btn_folder, "disabled" if (disabled_all or is_online_only) else "normal")
         self._set_btn_state("merge", self.btn_merge, "normal" if (has_files and not disabled_all) else "disabled")
         self._set_btn_state("clear", self.btn_clear, "normal" if (has_files and not disabled_all) else "disabled")
 
@@ -1885,7 +1876,6 @@ class PowerPointMergeTab(ctk.CTkFrame):
                 row_data["del_state"] = del_state
 
         dest_state = "normal" if (has_output and not disabled_all) else "disabled"
-        self._set_btn_state("preview_dest", self.btn_preview_dest, dest_state)
         self._set_btn_state("open_file", self.btn_open_file, dest_state)
         self._set_btn_state("open_folder", self.btn_open_folder, dest_state)
 
@@ -1943,12 +1933,7 @@ class PowerPointMergeTab(ctk.CTkFrame):
         temp_dir_obj: tempfile.TemporaryDirectory[str] | None = None
         if save_local:
             if target_bucket == "songs":
-                if self._user_chose_output_dir and self.output_dir is not None:
-                    target_dir = self.output_dir
-                elif self.song_output_dir is not None:
-                    target_dir = self.song_output_dir
-                else:
-                    target_dir = self.output_dir or self._resolve_default_save_dir(self.file_paths[0])
+                target_dir = self.song_output_dir or self.output_dir or self._resolve_default_save_dir(self.file_paths[0])
             else:
                 target_dir = self.output_dir or self._resolve_default_save_dir(self.file_paths[0])
             try:
@@ -2086,6 +2071,8 @@ class PowerPointMergeTab(ctk.CTkFrame):
                 self._update_controls_state()
                 return
             uploaded, skipped, errors = upload_result
+            if uploaded > 0 and self._song_search_index is not None:
+                self._song_search_index.invalidate_online("ppt")
             status_text, status_kind = format_online_upload_status(
                 uploaded,
                 skipped,
@@ -2095,15 +2082,14 @@ class PowerPointMergeTab(ctk.CTkFrame):
             )
             self._set_status(status_text, status_kind)
             self._update_controls_state()
+            self.refresh_existence_badge()
             if errors:
                 messagebox.showerror("Lỗi tải lên Kho Online", "\n".join(errors), parent=self)
             return
 
-        self._set_status(
-            f"Hoàn tất! Đã lưu: {result.name} (có thể bấm 'Xem trước slide' để kiểm tra)",
-            "success",
-        )
+        self._set_status(f"Hoàn tất! Đã lưu: {result.name}", "success")
         self._update_controls_state()
+        self.refresh_existence_badge()
 
     def _on_merge_error(self, error_msg: str) -> None:
         if not self.winfo_exists():
@@ -2202,11 +2188,12 @@ class PowerPointMergeTab(ctk.CTkFrame):
     def apply_theme_colors(self) -> None:
         """Retheme all existing Tab 3 widgets and open preview dialog in-place without redundant redraws."""
         theme.retheme_frame_fast(self, fg_color="transparent", bg_color=theme.BG_APP)
-        for panel in (self._top_bar, self._list_panel, self._preview_panel, self._bottom_bar):
+        for panel in (self._top_bar, self._search_bar, self._list_panel, self._preview_panel, self._bottom_bar):
             theme.retheme_frame_fast(
                 panel, fg_color=theme.BG_SURFACE, border_color=theme.BORDER_LIGHT, bg_color=theme.BG_APP
             )
         self._lbl_top_title.configure(text_color=theme.TEXT_PRIMARY)
+        self._lbl_quick_search.configure(text_color=theme.TEXT_PRIMARY)
         theme.recolor_button_fast(
             self.btn_pick_batch,
             fg_color=theme.ACCENT,
@@ -2218,8 +2205,6 @@ class PowerPointMergeTab(ctk.CTkFrame):
             self.btn_pick_online,
             self.btn_pick_external_bg,
             self.btn_toggle_preview,
-            self.btn_folder,
-            self.btn_preview_dest,
             self.btn_open_file,
             self.btn_open_folder,
         ):
@@ -2255,19 +2240,22 @@ class PowerPointMergeTab(ctk.CTkFrame):
             text_color=theme.status_color(self._preview_status_kind)
         )
         self._lbl_output_name.configure(text_color=theme.TEXT_PRIMARY)
-        self.entry_output_name.configure(
-            fg_color=theme.BG_EDITOR,
-            border_color=theme.BORDER,
-            text_color=theme.TEXT_PRIMARY,
-            placeholder_text_color=theme.TEXT_MUTED,
-        )
-        if hasattr(self.entry_output_name, "_entry"):
-            self.entry_output_name._entry.configure(insertbackground=theme.TEXT_PRIMARY)
+        for entry in (self.entry_output_name, self.entry_quick_search):
+            entry.configure(
+                fg_color=theme.BG_EDITOR,
+                border_color=theme.BORDER,
+                text_color=theme.TEXT_PRIMARY,
+                placeholder_text_color=theme.TEXT_MUTED,
+            )
+            if hasattr(entry, "_entry"):
+                entry._entry.configure(insertbackground=theme.TEXT_PRIMARY)
+        if hasattr(self, "_search_autocomplete"):
+            self._search_autocomplete.apply_theme_colors()
         self._lbl_save_target.configure(text_color=theme.TEXT_SECONDARY)
         theme.sync_segmented_button_theme(self.seg_save_target)
-        self.lbl_folder.configure(text_color=theme.TEXT_SECONDARY)
         self.progress.configure(fg_color=theme.BG_SUBTLE, progress_color=theme.ACCENT)
         self.lbl_status.configure(text_color=theme.status_color(self._status_kind))
+        self.refresh_existence_badge()
 
         if self._empty_file_label is not None and self._empty_file_label.winfo_exists():
             self._empty_file_label.configure(text_color=theme.TEXT_MUTED)
@@ -2307,6 +2295,85 @@ class PowerPointMergeTab(ctk.CTkFrame):
 
         if self._dest_preview_dialog is not None and self._dest_preview_dialog.winfo_exists():
             self._dest_preview_dialog.apply_theme_colors()
+
+    def _schedule_existence_badge_refresh(self, delay_ms: int = 100) -> None:
+        if self._badge_after_id is not None:
+            try:
+                self.after_cancel(self._badge_after_id)
+            except Exception:
+                pass
+        self._badge_after_id = self.after(delay_ms, self.refresh_existence_badge)
+
+    def refresh_existence_badge(self) -> None:
+        self._badge_after_id = None
+        if not hasattr(self, "lbl_exists_badge") or not self.winfo_exists():
+            return
+        name = self.entry_output_name.get().strip() if hasattr(self, "entry_output_name") else ""
+        local_dir = self.output_dir
+        if local_dir is None and self.file_paths:
+            local_dir = self._resolve_default_save_dir(self.file_paths[0])
+        if self._song_search_index is not None and name:
+            exists_local, exists_online = self._song_search_index.check_file_existence(
+                "ppt", "list", name, local_dir=local_dir
+            )
+        else:
+            exists_local, exists_online = False, False
+        text, txt_col, bg_col = format_existence_badge(exists_local, exists_online)
+        self.lbl_exists_badge.configure(text=text, text_color=txt_col, fg_color=bg_col)
+
+    def set_song_search_index(self, index: SongSearchIndex | None) -> None:
+        self._song_search_index = index
+        if hasattr(self, "_search_autocomplete"):
+            self._search_autocomplete.set_search_index(index)
+
+    def dismiss_autocomplete(self) -> None:
+        if hasattr(self, "_search_autocomplete"):
+            self._search_autocomplete.dismiss()
+
+    def _on_quick_search_selected(self, item: SongSearchItem) -> None:
+        if self._song_search_index is None:
+            return
+        if self._is_busy:
+            self._set_status("Đang xử lý tác vụ khác, vui lòng đợi xong rồi thêm bài.", "neutral")
+            return
+        with self._search_autocomplete.suppress():
+            self.entry_quick_search.delete(0, "end")
+
+        if item.local_path is not None and item.local_path.is_file():
+            self._add_quick_search_path(item.local_path, item.display_name)
+            return
+
+        self._set_status(f"Đang tải bài '{item.display_name}' từ Kho Online...", "neutral")
+        search_index = self._song_search_index
+
+        def _download_worker() -> None:
+            try:
+                path = search_index.resolve_song_file(item)
+            except Exception as exc:
+                err = str(exc) or "Không thể tải bài từ Kho Online."
+                self._safe_after(
+                    lambda: self._set_status(f"Lỗi tải bài '{item.display_name}': {err}", "danger")
+                )
+                return
+            self._safe_after(lambda: self._add_quick_search_path(path, item.display_name))
+
+        threading.Thread(target=_download_worker, daemon=True).start()
+
+    def _add_quick_search_path(self, path: Path, display_name: str) -> None:
+        if not self.winfo_exists():
+            return
+        resolved = path.resolve()
+        if any(existing.resolve() == resolved for existing in self.file_paths):
+            self._set_status(f"Bài '{display_name}' đã có sẵn trong danh sách.", "neutral")
+            return
+        self.file_paths.append(resolved)
+        if self.selected_index is None:
+            self.selected_index = 0
+        if self.output_dir is None:
+            self.refresh_existence_badge()
+        self._refresh_list()
+        self._trigger_first_slide_preview()
+        self._set_status("", "neutral")
 
     def _open_last_file(self) -> None:
         if self.last_output_path and self.last_output_path.exists():

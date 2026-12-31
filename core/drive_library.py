@@ -8,6 +8,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -43,8 +44,29 @@ __all__ = [
     "OnlineUploadResult",
     "DriveLibraryClient",
     "get_drive_cache_root",
+    "is_deleted_online_error",
     "normalize_search_text",
 ]
+
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: dict[Path, threading.RLock] = {}
+_DELETED_ERROR_TOKENS = ("file đã bị xóa", "bị xóa", "không tìm thấy", "not found")
+
+
+def _get_path_lock(dest: Path) -> threading.RLock:
+    key = dest.resolve()
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PATH_LOCKS[key] = lock
+        return lock
+
+
+def is_deleted_online_error(exc_or_msg: object) -> bool:
+    """Return True if an exception/message indicates the Drive file was deleted or missing."""
+    msg = str(exc_or_msg or "").strip().lower()
+    return any(tok in msg for tok in _DELETED_ERROR_TOKENS)
 
 _USER_AGENT = "ToolSlideDriveClient/1.0"
 _INVALID_FS_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
@@ -149,19 +171,31 @@ def _looks_like_html(data: bytes, content_type: str = "") -> bool:
 
 
 def _write_bytes_atomic(dest: Path, data: bytes) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", dir=str(dest.parent))
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-        os.replace(tmp_name, dest)
-    except Exception:
+    lock = _get_path_lock(dest)
+    with lock:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", dir=str(dest.parent))
         try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+            last_err: OSError | None = None
+            for attempt in range(5):
+                try:
+                    os.replace(tmp_name, dest)
+                    last_err = None
+                    break
+                except PermissionError as exc:
+                    last_err = exc
+                    time.sleep(0.02 * (attempt + 1))
+            if last_err is not None:
+                raise last_err
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
 
 def _write_json_atomic(dest: Path, payload: dict[str, Any]) -> None:
@@ -424,7 +458,129 @@ class DriveLibraryClient:
             message=err_msg or "Không thể kiểm tra mã PIN.",
         )
 
-    def list_files(self, kind: str, *, bucket: str = "songs") -> list[OnlineFileEntry]:
+    @staticmethod
+    def _entry_to_dict(entry: OnlineFileEntry) -> dict[str, Any]:
+        return {
+            "id": entry.id,
+            "name": entry.name,
+            "kind": entry.kind,
+            "size": entry.size,
+            "modified_time": entry.modified_time,
+            "download_url": entry.download_url,
+            "thumbnail_url": entry.thumbnail_url,
+            "bucket": entry.bucket,
+        }
+
+    def _list_cache_path(self, kind: str, bucket: str) -> Path:
+        norm_kind = str(kind or "").strip().lower()
+        if norm_kind not in _KIND_EXT:
+            raise ValueError(f"Loại thư viện không hợp lệ: {kind}")
+        norm_bucket = _normalize_bucket(bucket)
+        return self.cache_root / f"list_cache_{norm_kind}_{norm_bucket}.json"
+
+    def get_cached_list(self, kind: str, *, bucket: str = "songs") -> list[OnlineFileEntry] | None:
+        """Read cached Online file list from disk if valid for ``self.base_url``, else None."""
+        norm_kind = str(kind or "").strip().lower()
+        if norm_kind not in _KIND_EXT:
+            raise ValueError(f"Loại thư viện không hợp lệ: {kind}")
+        if not self.base_url:
+            return None
+        norm_bucket = _normalize_bucket(bucket)
+        cache_path = self._list_cache_path(norm_kind, norm_bucket)
+        lock = _get_path_lock(cache_path)
+        with lock:
+            if not cache_path.is_file():
+                return None
+            try:
+                raw = json.loads(cache_path.read_text(encoding="utf-8"))
+            except Exception:
+                return None
+        if not isinstance(raw, dict):
+            return None
+        if str(raw.get("base_url") or "").strip().rstrip("/") != self.base_url:
+            return None
+        files = raw.get("files")
+        if not isinstance(files, list):
+            return None
+        ext = _KIND_EXT[norm_kind]
+        entries: list[OnlineFileEntry] = []
+        for item in files:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "")
+            if not name.lower().endswith(ext):
+                continue
+            entries.append(self._entry_from_dict(norm_kind, item, bucket=norm_bucket))
+        return entries
+
+    def _save_cached_list(self, kind: str, bucket: str, entries: list[OnlineFileEntry]) -> None:
+        if not self.base_url:
+            return
+        cache_path = self._list_cache_path(kind, bucket)
+        payload = {
+            "base_url": self.base_url,
+            "kind": kind,
+            "bucket": bucket,
+            "files": [self._entry_to_dict(e) for e in entries],
+        }
+        try:
+            _write_json_atomic(cache_path, payload)
+        except OSError:
+            pass
+
+    def upsert_cached_entry(self, entry: OnlineFileEntry) -> bool:
+        """Insert or update ``entry`` in an existing valid disk list cache (0 network queries)."""
+        if not self.base_url:
+            return False
+        norm_kind = str(entry.kind or "").strip().lower()
+        if norm_kind not in _KIND_EXT:
+            return False
+        norm_bucket = _normalize_bucket(entry.bucket)
+        cache_path = self._list_cache_path(norm_kind, norm_bucket)
+        lock = _get_path_lock(cache_path)
+        with lock:
+            existing = self.get_cached_list(norm_kind, bucket=norm_bucket)
+            if existing is None:
+                return False
+            norm_name = _normalize_nfc_lower(entry.name)
+            updated: list[OnlineFileEntry] = []
+            replaced = False
+            for item in existing:
+                if (entry.id and item.id == entry.id) or _normalize_nfc_lower(item.name) == norm_name:
+                    if not replaced:
+                        updated.append(entry)
+                        replaced = True
+                else:
+                    updated.append(item)
+            if not replaced:
+                updated.append(entry)
+            updated.sort(key=lambda e: e.name.lower())
+            self._save_cached_list(norm_kind, norm_bucket, updated)
+            return True
+
+    def clear_list_cache(self, kind: str | None = None, *, bucket: str | None = None) -> None:
+        """Delete cached list JSON file(s) from disk."""
+        kinds = [str(kind).strip().lower()] if kind is not None else list(_KIND_EXT.keys())
+        buckets = [_normalize_bucket(bucket)] if bucket is not None else ["songs", "list"]
+        for k in kinds:
+            if k not in _KIND_EXT:
+                continue
+            for b in buckets:
+                cache_path = self._list_cache_path(k, b)
+                lock = _get_path_lock(cache_path)
+                with lock:
+                    try:
+                        cache_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+    def list_files(
+        self,
+        kind: str,
+        *,
+        bucket: str = "songs",
+        save_cache: bool = True,
+    ) -> list[OnlineFileEntry]:
         """Fetch the list of valid files for ``kind`` ('word' or 'ppt') and ``bucket`` ('songs' or 'list')."""
         norm_kind = str(kind or "").strip().lower()
         if norm_kind not in _KIND_EXT:
@@ -445,6 +601,8 @@ class DriveLibraryClient:
             if not name.lower().endswith(ext):
                 continue
             entries.append(self._entry_from_dict(norm_kind, item, bucket=norm_bucket))
+        if save_cache:
+            self._save_cached_list(norm_kind, norm_bucket, entries)
         return entries
 
     def search_files(self, files: list[OnlineFileEntry], query: str) -> list[OnlineFileEntry]:

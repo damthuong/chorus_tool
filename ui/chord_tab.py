@@ -23,6 +23,7 @@ from core.chord_cleaner import (
     trim_edge_markers,
 )
 from core.slide_builder import format_song_filename
+from core.song_search import SongSearchIndex, SongSearchItem
 from core.word_exporter import (
     SongInput,
     export_songs_individually,
@@ -34,10 +35,13 @@ from ui import theme
 from ui.online_library_dialog import (
     OnlineLibraryDialog,
     build_drive_client,
+    format_existence_badge,
     format_online_upload_status,
     make_threadsafe_overwrite_prompt,
     upload_files_with_confirmation,
 )
+from ui.pill_drag import HorizontalPillDragController
+from ui.song_autocomplete import SongApplyModeDialog, SongAutocompleteController
 
 _INVALID_FILENAME_RE = re.compile(r'[\\/:*?"<>|]')
 
@@ -71,6 +75,7 @@ class ChordWordTab(ctk.CTkFrame):
         default_song_output_dir: Path | None = None,
         online_url: str = "",
         online_pin: str = "",
+        song_search_index: SongSearchIndex | None = None,
     ) -> None:
         super().__init__(master, fg_color="transparent")
         self.songs: list[SongDraft] = [SongDraft()]
@@ -80,8 +85,13 @@ class ChordWordTab(ctk.CTkFrame):
         self.last_output_path: Path | None = None
         self._online_url: str = str(online_url or "").strip()
         self._online_pin: str = str(online_pin or "").strip()
+        self._online_cache_root: Path | None = None
+        self._song_search_index: SongSearchIndex | None = song_search_index
         self._online_dialog: OnlineLibraryDialog | None = None
         self._prompt_online_overwrite: Callable[[str, int], str] | None = None
+        self._prompt_song_apply_mode: Callable[[str], str] | None = None
+        self._title_before_search_edit: str | None = None
+        self._autocomplete_load_gen: int = 0
         self._is_busy = False
         self._ui_queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
         self._closed = False
@@ -94,6 +104,7 @@ class ChordWordTab(ctk.CTkFrame):
         self._last_total_lines: int = 0
         self._preview_after_id: str | None = None
         self._font_name_after_id: str | None = None
+        self._badge_after_id: str | None = None
         self._last_preview_tag_key: tuple[str, int] | None = None
         self._btn_states: dict[str, str] = {}
         self._last_fit_state: tuple[str, str, str] | None = None
@@ -153,12 +164,18 @@ class ChordWordTab(ctk.CTkFrame):
 
     def destroy(self) -> None:
         self._closed = True
-        if self._poll_after_id is not None:
-            try:
-                self.after_cancel(self._poll_after_id)
-            except Exception:
-                pass
-            self._poll_after_id = None
+        if hasattr(self, "_pill_drag"):
+            self._pill_drag.destroy()
+        if hasattr(self, "_title_autocomplete"):
+            self._title_autocomplete.destroy()
+        for attr in ("_poll_after_id", "_preview_after_id", "_font_name_after_id", "_badge_after_id"):
+            after_id = getattr(self, attr, None)
+            if after_id is not None:
+                try:
+                    self.after_cancel(after_id)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
         super().destroy()
 
     def _build_song_list_bar(self) -> None:
@@ -187,6 +204,14 @@ class ChordWordTab(ctk.CTkFrame):
         self.song_pills_scroll.grid(row=0, column=0, sticky="ew", padx=(12, 8), pady=6)
         theme.install_autohide_scrollable_frame_scrollbar(self.song_pills_scroll, orientation="horizontal")
 
+        self._pill_drag = HorizontalPillDragController(
+            self.song_pills_scroll,
+            get_pills=lambda: self._song_pills,
+            on_click=self._switch_song,
+            on_swap=self._swap_songs,
+            on_refresh_visuals=self._force_refresh_song_pills,
+        )
+
         controls = ctk.CTkFrame(bar, fg_color="transparent")
         controls.grid(row=0, column=1, sticky="e", padx=(0, 12), pady=8)
 
@@ -202,7 +227,7 @@ class ChordWordTab(ctk.CTkFrame):
             corner_radius=6,
             command=self._add_song,
         )
-        self.btn_add_song.pack(side="left", padx=(0, 4))
+        self.btn_add_song.pack(side="left", padx=(0, 6))
 
         btn_cfg = {
             "font": (theme.FONT_UI, 12),
@@ -215,26 +240,15 @@ class ChordWordTab(ctk.CTkFrame):
             "corner_radius": 6,
         }
 
-        self.btn_import_docx = ctk.CTkButton(
-            controls, text="Mở .docx", width=78, command=self._import_local_docx_files, **btn_cfg
-        )
-        self.btn_import_docx.pack(side="left", padx=(0, 4))
-
         self.btn_import_online = ctk.CTkButton(
             controls, text="Kho Online", width=88, command=self._open_online_library_dialog, **btn_cfg
         )
         self.btn_import_online.pack(side="left", padx=(0, 6))
 
-        self.btn_song_up = ctk.CTkButton(controls, text="Lên", width=44, command=self._move_song_up, **btn_cfg)
-        self.btn_song_up.pack(side="left", padx=(0, 4))
-
-        self.btn_song_down = ctk.CTkButton(controls, text="Xuống", width=50, command=self._move_song_down, **btn_cfg)
-        self.btn_song_down.pack(side="left", padx=(0, 4))
-
         self.btn_delete_song = ctk.CTkButton(
             controls,
             text="Xóa bài",
-            width=64,
+            width=68,
             font=(theme.FONT_UI, 12),
             fg_color="transparent",
             hover_color=theme.DANGER_BG,
@@ -257,18 +271,22 @@ class ChordWordTab(ctk.CTkFrame):
         )
         self._cfg_bar = cfg
         cfg.grid(row=1, column=0, sticky="ew", pady=(0, theme.GAP))
-        cfg.grid_columnconfigure(1, weight=1)
+        cfg.grid_columnconfigure(0, weight=1)
+
+        row0 = ctk.CTkFrame(cfg, fg_color="transparent")
+        row0.grid(row=0, column=0, sticky="ew", padx=14, pady=10)
+        row0.grid_columnconfigure(1, weight=1)
 
         self._lbl_title = ctk.CTkLabel(
-            cfg,
+            row0,
             text="Tiêu đề bài:",
             font=(theme.FONT_UI, 12, "bold"),
             text_color=theme.TEXT_PRIMARY,
         )
-        self._lbl_title.grid(row=0, column=0, padx=(14, 8), pady=10, sticky="w")
+        self._lbl_title.grid(row=0, column=0, padx=(0, 8), sticky="w")
 
         self.entry_title = ctk.CTkEntry(
-            cfg,
+            row0,
             placeholder_text="Tên bài hát (xuất Word cỡ 24, in đậm, căn giữa)",
             placeholder_text_color=theme.TEXT_MUTED,
             font=(theme.FONT_UI, 13),
@@ -278,11 +296,19 @@ class ChordWordTab(ctk.CTkFrame):
             height=34,
             corner_radius=6,
         )
-        self.entry_title.grid(row=0, column=1, padx=(0, 14), pady=10, sticky="ew")
+        self.entry_title.grid(row=0, column=1, padx=(0, 12), sticky="ew")
         self.entry_title.bind("<KeyRelease>", lambda _e: self._on_title_typed())
+        self.entry_title._entry.bind("<FocusIn>", lambda _e: self._capture_title_before_search_edit(), add="+")
+        self._title_autocomplete = SongAutocompleteController(
+            self.entry_title,
+            kind="word",
+            search_index=self._song_search_index,
+            on_select=self._on_autocomplete_song_selected,
+            schedule_ui=self._safe_after,
+        )
 
-        right_opts = ctk.CTkFrame(cfg, fg_color="transparent")
-        right_opts.grid(row=0, column=2, padx=(0, 14), pady=10, sticky="e")
+        right_opts = ctk.CTkFrame(row0, fg_color="transparent")
+        right_opts.grid(row=0, column=2, sticky="e")
 
         self.seg_columns = ctk.CTkSegmentedButton(
             right_opts,
@@ -299,10 +325,31 @@ class ChordWordTab(ctk.CTkFrame):
             command=self._on_columns_changed,
         )
         self.seg_columns.set("1 cột")
-        self.seg_columns.pack(side="left", padx=(0, 10))
+        self.seg_columns.pack(side="left", padx=(0, 8))
+
+        self._typo_expanded = False
+        self.btn_toggle_typo = ctk.CTkButton(
+            right_opts,
+            text="Kiểu chữ ▾",
+            width=88,
+            height=30,
+            font=(theme.FONT_UI, 12),
+            fg_color=theme.BG_SUBTLE,
+            hover_color=theme.BG_HOVER,
+            text_color=theme.TEXT_PRIMARY,
+            border_width=1,
+            border_color=theme.BORDER,
+            corner_radius=6,
+            command=self._toggle_typo_row,
+        )
+        self.btn_toggle_typo.pack(side="left")
+
+        # Row 1: Collapsible typography controls (collapsed by default to keep bar 54px)
+        self._typo_row = ctk.CTkFrame(cfg, fg_color="transparent")
+        self._typo_row.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 10))
 
         self._lbl_font_size = ctk.CTkLabel(
-            right_opts,
+            self._typo_row,
             text="Cỡ chữ:",
             font=(theme.FONT_UI, 12),
             text_color=theme.TEXT_SECONDARY,
@@ -310,10 +357,10 @@ class ChordWordTab(ctk.CTkFrame):
         self._lbl_font_size.pack(side="left", padx=(0, 5))
 
         self.opt_font_size = ctk.CTkComboBox(
-            right_opts,
+            self._typo_row,
             values=["14", "16", "18", "20", "22"],
-            width=70,
-            height=30,
+            width=74,
+            height=28,
             font=(theme.FONT_UI, 12),
             fg_color=theme.BG_EDITOR,
             border_color=theme.BORDER,
@@ -326,13 +373,13 @@ class ChordWordTab(ctk.CTkFrame):
             command=self._on_font_size_changed,
         )
         self.opt_font_size.set("20")
-        self.opt_font_size.pack(side="left", padx=(0, 10))
+        self.opt_font_size.pack(side="left", padx=(0, 12))
         self.opt_font_size.bind("<KeyRelease>", lambda _e: self._on_font_size_typed())
         self.opt_font_size.bind("<Return>", lambda _e: self._commit_font_size_input())
         self.opt_font_size.bind("<FocusOut>", lambda _e: self._commit_font_size_input())
 
         self._lbl_font_name = ctk.CTkLabel(
-            right_opts,
+            self._typo_row,
             text="Font:",
             font=(theme.FONT_UI, 12),
             text_color=theme.TEXT_SECONDARY,
@@ -340,10 +387,10 @@ class ChordWordTab(ctk.CTkFrame):
         self._lbl_font_name.pack(side="left", padx=(0, 5))
 
         self.opt_font_name = ctk.CTkComboBox(
-            right_opts,
+            self._typo_row,
             values=["Times New Roman", "Arial", "Calibri", "Tahoma", "Cambria"],
-            width=146,
-            height=30,
+            width=156,
+            height=28,
             font=(theme.FONT_UI, 12),
             fg_color=theme.BG_EDITOR,
             border_color=theme.BORDER,
@@ -360,6 +407,17 @@ class ChordWordTab(ctk.CTkFrame):
         self.opt_font_name.bind("<KeyRelease>", lambda _e: self._on_font_name_typed())
         self.opt_font_name.bind("<Return>", lambda _e: self._on_font_name_changed(self.opt_font_name.get()))
         self.opt_font_name.bind("<FocusOut>", lambda _e: self._on_font_name_changed(self.opt_font_name.get()))
+
+        self._typo_row.grid_remove()
+
+    def _toggle_typo_row(self) -> None:
+        self._typo_expanded = not self._typo_expanded
+        if self._typo_expanded:
+            self._typo_row.grid()
+            self.btn_toggle_typo.configure(text="Kiểu chữ ▴")
+        else:
+            self._typo_row.grid_remove()
+            self.btn_toggle_typo.configure(text="Kiểu chữ ▾")
 
     def _build_editor_preview_split(self) -> None:
         split = ctk.CTkFrame(self, fg_color="transparent")
@@ -713,40 +771,44 @@ class ChordWordTab(ctk.CTkFrame):
         bottom.grid(row=3, column=0, sticky="ew")
         bottom.grid_columnconfigure(1, weight=1)
 
-        mode_row = ctk.CTkFrame(bottom, fg_color="transparent")
-        mode_row.grid(row=0, column=0, columnspan=3, sticky="ew", padx=16, pady=(10, 4))
-        mode_row.grid_columnconfigure(1, weight=1)
-
-        export_mode_box = ctk.CTkFrame(mode_row, fg_color="transparent")
-        export_mode_box.grid(row=0, column=0, sticky="w")
-
-        self._lbl_export_mode = ctk.CTkLabel(
-            export_mode_box,
-            text="Kiểu xuất:",
-            font=(theme.FONT_UI, 12, "bold"),
-            text_color=theme.TEXT_SECONDARY,
-        )
-        self._lbl_export_mode.pack(side="left", padx=(0, 6))
-
-        self.seg_export_mode = ctk.CTkSegmentedButton(
-            export_mode_box,
-            values=[EXPORT_MODE_INDIVIDUAL, EXPORT_MODE_MERGED],
-            font=(theme.FONT_UI, 12, "bold"),
-            fg_color=theme.BG_SUBTLE,
-            selected_color=theme.BG_SURFACE,
-            selected_hover_color=theme.BG_SURFACE,
-            unselected_color=theme.BG_SUBTLE,
-            unselected_hover_color=theme.BG_HOVER,
+        # Row 0: Filename + live Local/Online existence badge + Save target (identical across all 3 tabs)
+        self._lbl_word_name = ctk.CTkLabel(
+            bottom,
+            text="Tên file:",
+            font=(theme.FONT_UI, 13, "bold"),
             text_color=theme.TEXT_PRIMARY,
-            border_width=2,
-            height=28,
-            command=self._on_export_mode_changed,
         )
-        self.seg_export_mode.set(EXPORT_MODE_INDIVIDUAL)
-        self.seg_export_mode.pack(side="left")
+        self._lbl_word_name.grid(row=0, column=0, sticky="w", padx=(14, 10), pady=(10, 6))
 
-        save_target_box = ctk.CTkFrame(mode_row, fg_color="transparent")
-        save_target_box.grid(row=0, column=2, sticky="e")
+        self.entry_word_name = ctk.CTkEntry(
+            bottom,
+            placeholder_text="Ví dụ: Tuyen_tap_bai_hat",
+            placeholder_text_color=theme.TEXT_MUTED,
+            font=(theme.FONT_UI, 13),
+            fg_color=theme.BG_EDITOR,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT_PRIMARY,
+            height=34,
+            corner_radius=6,
+        )
+        self.entry_word_name.insert(0, "Loi_bai_hat_sach")
+        self.entry_word_name.bind("<KeyRelease>", lambda _e: self._on_word_name_typed())
+        self.entry_word_name.grid(row=0, column=1, sticky="ew", padx=(0, 8), pady=(10, 6))
+
+        self.lbl_exists_badge = ctk.CTkLabel(
+            bottom,
+            text="Chưa có",
+            font=(theme.FONT_UI, 11, "bold"),
+            text_color=theme.TEXT_MUTED,
+            fg_color=theme.BG_SUBTLE,
+            corner_radius=6,
+            height=26,
+            padx=8,
+        )
+        self.lbl_exists_badge.grid(row=0, column=2, sticky="e", padx=(0, 10), pady=(10, 6))
+
+        save_target_box = ctk.CTkFrame(bottom, fg_color="transparent")
+        save_target_box.grid(row=0, column=3, sticky="e", padx=(0, 14), pady=(10, 6))
 
         self._lbl_save_target = ctk.CTkLabel(
             save_target_box,
@@ -773,59 +835,9 @@ class ChordWordTab(ctk.CTkFrame):
         self.seg_save_target.set(SAVE_TARGET_LOCAL)
         self.seg_save_target.pack(side="left")
 
-        self._lbl_word_name = ctk.CTkLabel(
-            bottom,
-            text="Tên file Word:",
-            font=(theme.FONT_UI, 13, "bold"),
-            text_color=theme.TEXT_PRIMARY,
-        )
-        self._lbl_word_name.grid(row=1, column=0, sticky="w", padx=(16, 10), pady=(4, 6))
-
-        self.entry_word_name = ctk.CTkEntry(
-            bottom,
-            placeholder_text="Ví dụ: Tuyen_tap_bai_hat",
-            placeholder_text_color=theme.TEXT_MUTED,
-            font=(theme.FONT_UI, 13),
-            fg_color=theme.BG_EDITOR,
-            border_color=theme.BORDER,
-            text_color=theme.TEXT_PRIMARY,
-            height=34,
-            corner_radius=6,
-        )
-        self.entry_word_name.insert(0, "Loi_bai_hat_sach")
-        self.entry_word_name.bind("<KeyRelease>", lambda _e: self._on_word_name_typed())
-        self.entry_word_name.grid(row=1, column=1, sticky="ew", padx=(0, 10), pady=(4, 6))
-
-        folder_box = ctk.CTkFrame(bottom, fg_color="transparent")
-        folder_box.grid(row=1, column=2, sticky="e", padx=(0, 16), pady=(4, 6))
-
-        self.lbl_word_folder = ctk.CTkLabel(
-            folder_box,
-            text="",
-            font=(theme.FONT_UI, 12),
-            text_color=theme.TEXT_SECONDARY,
-        )
-        self.lbl_word_folder.pack(side="left", padx=(0, 8))
-        self._update_folder_label()
-
-        self._btn_word_folder = ctk.CTkButton(
-            folder_box,
-            text="Đổi thư mục",
-            font=(theme.FONT_UI, 12),
-            fg_color=theme.BG_SUBTLE,
-            hover_color=theme.BG_HOVER,
-            text_color=theme.TEXT_PRIMARY,
-            border_width=1,
-            border_color=theme.BORDER,
-            height=32,
-            width=98,
-            corner_radius=6,
-            command=self._choose_output_dir,
-        )
-        self._btn_word_folder.pack(side="left")
-
+        # Row 1: Status + action buttons (height=36 matching Tab 2 & Tab 3)
         action_row = ctk.CTkFrame(bottom, fg_color="transparent")
-        action_row.grid(row=2, column=0, columnspan=3, sticky="ew", padx=16, pady=(2, 10))
+        action_row.grid(row=1, column=0, columnspan=4, sticky="ew", padx=14, pady=(2, 10))
         action_row.grid_columnconfigure(0, weight=1)
 
         self.lbl_word_status = ctk.CTkLabel(
@@ -835,7 +847,7 @@ class ChordWordTab(ctk.CTkFrame):
             text_color=theme.TEXT_SECONDARY,
             anchor="w",
         )
-        self.lbl_word_status.grid(row=0, column=0, sticky="w", padx=(0, 12))
+        self.lbl_word_status.grid(row=0, column=0, sticky="ew", padx=(0, 10))
 
         btns = ctk.CTkFrame(action_row, fg_color="transparent")
         btns.grid(row=0, column=1, sticky="e")
@@ -850,7 +862,7 @@ class ChordWordTab(ctk.CTkFrame):
             border_width=1,
             border_color=theme.BORDER,
             height=36,
-            width=76,
+            width=72,
             corner_radius=theme.RADIUS,
             state="disabled",
             command=self._open_last_word,
@@ -867,26 +879,43 @@ class ChordWordTab(ctk.CTkFrame):
             border_width=1,
             border_color=theme.BORDER,
             height=36,
-            width=92,
+            width=88,
             corner_radius=theme.RADIUS,
             state="disabled",
             command=self._open_last_folder,
         )
-        self.btn_open_word_dir.pack(side="left", padx=(0, 10))
+        self.btn_open_word_dir.pack(side="left", padx=(0, 8))
+
+        self.btn_export_individual = ctk.CTkButton(
+            btns,
+            text="Lưu từng bài",
+            font=(theme.FONT_UI, 12, "bold"),
+            fg_color=theme.BG_SUBTLE,
+            hover_color=theme.BG_HOVER,
+            text_color=theme.TEXT_PRIMARY,
+            border_width=1,
+            border_color=theme.BORDER,
+            height=36,
+            width=106,
+            corner_radius=theme.RADIUS,
+            command=lambda: self._export_word(export_mode=EXPORT_MODE_INDIVIDUAL),
+        )
 
         self.btn_export_word = ctk.CTkButton(
             btns,
-            text="Xuất file Word (.docx)",
+            text="Xuất Word (.docx)",
             font=(theme.FONT_UI, 13, "bold"),
             fg_color=theme.ACCENT,
             hover_color=theme.ACCENT_HOVER,
             text_color=theme.ACCENT_TEXT,
-            height=38,
-            width=176,
+            height=36,
+            width=156,
             corner_radius=theme.RADIUS,
             command=self._export_word,
         )
         self.btn_export_word.pack(side="left")
+
+        self._sync_export_buttons()
 
     def _save_current_song_fields(self) -> None:
         if self._loading_song or not self.songs:
@@ -901,9 +930,8 @@ class ChordWordTab(ctk.CTkFrame):
         )
         if (
             not self._updating_word_name
-            and hasattr(self, "seg_export_mode")
             and hasattr(self, "entry_word_name")
-            and self.seg_export_mode.get() == EXPORT_MODE_INDIVIDUAL
+            and self._is_single_song_mode()
             and self._last_export_mode == EXPORT_MODE_INDIVIDUAL
         ):
             cleaned = self.entry_word_name.get().strip()
@@ -921,13 +949,17 @@ class ChordWordTab(ctk.CTkFrame):
                 pass
             self._preview_after_id = None
         self._loading_song = True
+        if hasattr(self, "_title_autocomplete"):
+            self._title_autocomplete.dismiss()
         try:
             self.active_index = index
             draft = self.songs[index]
+            self._title_before_search_edit = draft.title
 
-            self.entry_title.delete(0, "end")
-            if draft.title:
-                self.entry_title.insert(0, draft.title)
+            with self._title_autocomplete.suppress():
+                self.entry_title.delete(0, "end")
+                if draft.title:
+                    self.entry_title.insert(0, draft.title)
 
             self.txt_input.delete("1.0", "end")
             if draft.raw_text:
@@ -975,11 +1007,11 @@ class ChordWordTab(ctk.CTkFrame):
                 pill.grid(row=0, column=idx, padx=(0, 6), sticky="w")
 
         total = len(self.songs)
-        self._set_btn_state("song_up", self.btn_song_up, "normal" if self.active_index > 0 else "disabled")
-        self._set_btn_state(
-            "song_down", self.btn_song_down, "normal" if self.active_index < total - 1 else "disabled"
-        )
         self._set_btn_state("song_del", self.btn_delete_song, "normal" if total > 1 else "disabled")
+
+    def _force_refresh_song_pills(self) -> None:
+        self._song_pill_states = [None] * len(self._song_pills)
+        self._refresh_song_pills()
 
     def _set_btn_state(self, key: str, btn: ctk.CTkButton, state: str) -> None:
         if self._btn_states.get(key) != state:
@@ -1000,15 +1032,20 @@ class ChordWordTab(ctk.CTkFrame):
             height=30,
             corner_radius=6,
         )
-        pill.configure(command=lambda item=pill: self._switch_song_pill(item))
+        self._pill_drag.bind_pill(pill)
         return pill
 
-    def _switch_song_pill(self, pill: ctk.CTkButton) -> None:
-        try:
-            index = self._song_pills.index(pill)
-        except ValueError:
+    def _swap_songs(self, src: int, dst: int) -> None:
+        if src == dst or not (0 <= src < len(self.songs) and 0 <= dst < len(self.songs)):
             return
-        self._switch_song(index)
+        self._save_current_song_fields()
+        self.songs[src], self.songs[dst] = self.songs[dst], self.songs[src]
+        if self.active_index == src:
+            self.active_index = dst
+        elif self.active_index == dst:
+            self.active_index = src
+        self._song_pill_states = [None] * len(self._song_pills)
+        self._refresh_song_pills()
 
     def _switch_song(self, index: int) -> None:
         if index == self.active_index:
@@ -1041,6 +1078,7 @@ class ChordWordTab(ctk.CTkFrame):
     def _delete_current_song(self) -> None:
         if len(self.songs) <= 1:
             return
+        self._pill_drag.cancel()
         removed_pill = self._song_pills.pop(self.active_index)
         removed_pill.destroy()
         self._song_pill_states.pop(self.active_index)
@@ -1064,7 +1102,7 @@ class ChordWordTab(ctk.CTkFrame):
     def _on_title_typed(self) -> None:
         self._save_current_song_fields()
         self._refresh_song_pills()
-        if hasattr(self, "seg_export_mode") and self.seg_export_mode.get() == EXPORT_MODE_INDIVIDUAL:
+        if self._is_single_song_mode():
             self._sync_word_name_entry()
         self._schedule_preview_update()
 
@@ -1363,33 +1401,58 @@ class ChordWordTab(ctk.CTkFrame):
 
     def set_default_output_dir(self, folder: Path | None) -> None:
         self.output_dir = self._resolve_word_default_dir(folder)
-        self._update_folder_label()
+        self.refresh_existence_badge()
 
     def set_default_song_output_dir(self, folder: Path | None) -> None:
         self.song_output_dir = folder
-        self._update_folder_label()
+        self.refresh_existence_badge()
+
+    def _is_single_song_mode(self) -> bool:
+        return len(self.songs) <= 1
 
     def _active_local_output_dir(self) -> Path:
-        if hasattr(self, "seg_export_mode") and self.seg_export_mode.get() == EXPORT_MODE_INDIVIDUAL:
+        if self._is_single_song_mode():
             return self.song_output_dir or self.output_dir
         return self.output_dir
+
+    def _sync_export_buttons(self) -> None:
+        if not hasattr(self, "btn_export_word") or not hasattr(self, "btn_export_individual"):
+            return
+        if self._is_single_song_mode():
+            self.btn_export_individual.pack_forget()
+            self.btn_export_word.configure(text="Xuất Word (.docx)", width=156)
+            if hasattr(self, "_lbl_word_name"):
+                self._lbl_word_name.configure(text="Tên file:")
+        else:
+            if not self.btn_export_individual.winfo_manager():
+                self.btn_export_individual.pack(side="left", padx=(0, 6), before=self.btn_export_word)
+            self.btn_export_word.configure(text="Ghép 1 file", width=116)
+            if hasattr(self, "_lbl_word_name"):
+                self._lbl_word_name.configure(text="Tên file ghép:")
 
     def set_online_config(self, url: str, pin: str) -> None:
         """Update Google Apps Script Web App URL and PIN for Online Drive operations."""
         self._online_url = str(url or "").strip()
         self._online_pin = str(pin or "").strip()
+        self.refresh_existence_badge()
 
     def _suggested_song_filename(self, draft: SongDraft, index: int) -> str:
         return format_song_filename(draft.title, fallback=f"Bai_{index + 1}")
 
     def _sync_word_name_entry(self) -> None:
-        if not hasattr(self, "entry_word_name") or not hasattr(self, "seg_export_mode"):
+        if not hasattr(self, "entry_word_name"):
             return
+        new_mode = EXPORT_MODE_INDIVIDUAL if self._is_single_song_mode() else EXPORT_MODE_MERGED
+        if self._last_export_mode != new_mode:
+            if self._last_export_mode == EXPORT_MODE_MERGED:
+                self._saved_merged_word_name = self.entry_word_name.get()
+            self._last_export_mode = new_mode
+
         self._updating_word_name = True
         try:
             self.entry_word_name.configure(state="normal")
             self.entry_word_name.delete(0, "end")
-            if self.seg_export_mode.get() == EXPORT_MODE_INDIVIDUAL and self.songs:
+            if self._is_single_song_mode() and self.songs:
                 draft = self.songs[self.active_index]
                 display_name = draft.custom_filename.strip() or self._suggested_song_filename(
                     draft, self.active_index
@@ -1399,40 +1462,48 @@ class ChordWordTab(ctk.CTkFrame):
                 self.entry_word_name.insert(0, self._saved_merged_word_name)
         finally:
             self._updating_word_name = False
+        self._sync_export_buttons()
+        self.refresh_existence_badge()
 
     def _on_word_name_typed(self) -> None:
         if self._updating_word_name or self._loading_song:
             return
-        if not hasattr(self, "seg_export_mode"):
-            return
         current_text = self.entry_word_name.get()
-        if self.seg_export_mode.get() == EXPORT_MODE_INDIVIDUAL and self.songs:
+        if self._is_single_song_mode() and self.songs:
             draft = self.songs[self.active_index]
             cleaned = current_text.strip()
             suggested = self._suggested_song_filename(draft, self.active_index)
             draft.custom_filename = "" if (not cleaned or cleaned == suggested) else cleaned
         else:
             self._saved_merged_word_name = current_text
+        self._schedule_existence_badge_refresh()
 
-    def _on_export_mode_changed(self, value: str) -> None:
-        prev_mode = self._last_export_mode
-        if prev_mode != value and hasattr(self, "entry_word_name"):
-            current_text = self.entry_word_name.get()
-            if prev_mode == EXPORT_MODE_MERGED:
-                self._saved_merged_word_name = current_text
-            elif prev_mode == EXPORT_MODE_INDIVIDUAL and self.songs:
-                draft = self.songs[self.active_index]
-                cleaned = current_text.strip()
-                suggested = self._suggested_song_filename(draft, self.active_index)
-                draft.custom_filename = "" if (not cleaned or cleaned == suggested) else cleaned
-        self._last_export_mode = value
-        self._sync_word_name_entry()
-        self._update_folder_label()
+    def _schedule_existence_badge_refresh(self, delay_ms: int = 100) -> None:
+        if self._badge_after_id is not None:
+            try:
+                self.after_cancel(self._badge_after_id)
+            except Exception:
+                pass
+        self._badge_after_id = self.after(delay_ms, self.refresh_existence_badge)
+
+    def refresh_existence_badge(self) -> None:
+        self._badge_after_id = None
+        if not hasattr(self, "lbl_exists_badge") or not self.winfo_exists():
+            return
+        name = self.entry_word_name.get().strip() if hasattr(self, "entry_word_name") else ""
+        bucket = "songs" if self._is_single_song_mode() else "list"
+        local_dir = self._active_local_output_dir()
+        if self._song_search_index is not None and name:
+            exists_local, exists_online = self._song_search_index.check_file_existence(
+                "word", bucket, name, local_dir=local_dir
+            )
+        else:
+            exists_local, exists_online = False, False
+        text, txt_col, bg_col = format_existence_badge(exists_local, exists_online)
+        self.lbl_exists_badge.configure(text=text, text_color=txt_col, fg_color=bg_col)
 
     def _on_save_target_changed(self, value: str) -> None:
-        is_online_only = value == SAVE_TARGET_ONLINE
-        self._btn_word_folder.configure(state="disabled" if is_online_only else "normal")
-        self._update_folder_label()
+        self.refresh_existence_badge()
 
     def _load_docx_paths(self, paths: list[Path]) -> int:
         """Load one or more .docx files into self.songs, replacing a single untouched empty draft."""
@@ -1495,7 +1566,9 @@ class ChordWordTab(ctk.CTkFrame):
             )
 
     def _open_online_library_dialog(self) -> None:
-        client = build_drive_client(self._online_url, self._online_pin)
+        client = build_drive_client(
+            self._online_url, self._online_pin, cache_root=self._online_cache_root
+        )
         if client is None:
             self._set_word_status("Chưa cấu hình Link Kho Online trong Cài đặt.", "warning")
             messagebox.showwarning(
@@ -1529,49 +1602,11 @@ class ChordWordTab(ctk.CTkFrame):
                 parent=self,
             )
 
-    def _choose_output_dir(self) -> None:
-        is_individual = (
-            hasattr(self, "seg_export_mode")
-            and self.seg_export_mode.get() == EXPORT_MODE_INDIVIDUAL
-        )
-        title = "Chọn thư mục lưu file Word bài lẻ" if is_individual else "Chọn thư mục lưu file Word"
-        active_dir = self._active_local_output_dir()
-        initial_dir = (
-            active_dir
-            if active_dir.is_dir()
-            else (active_dir.parent if active_dir.parent.is_dir() else Path.home())
-        )
-        chosen = filedialog.askdirectory(
-            parent=self,
-            title=title,
-            initialdir=str(initial_dir),
-        )
-        if chosen:
-            if is_individual:
-                self.song_output_dir = Path(chosen)
-            else:
-                self.output_dir = Path(chosen)
-            self._update_folder_label()
-
     def _set_word_status(self, text: str, kind: str = "neutral") -> None:
         self._word_status_kind = kind
         self.lbl_word_status.configure(text=text, text_color=theme.status_color(kind))
 
-    def _update_folder_label(self) -> None:
-        if hasattr(self, "seg_save_target") and self.seg_save_target.get() == SAVE_TARGET_ONLINE:
-            is_individual = (
-                hasattr(self, "seg_export_mode")
-                and self.seg_export_mode.get() == EXPORT_MODE_INDIVIDUAL
-            )
-            bucket_label = "Songs" if is_individual else "List"
-            self.lbl_word_folder.configure(text=f"Lưu tại: Kho Online ({bucket_label})")
-            return
-        text = str(self._active_local_output_dir())
-        if len(text) > 34:
-            text = "..." + text[-31:]
-        self.lbl_word_folder.configure(text=f"Lưu tại: {text}")
-
-    def _export_word(self) -> None:
+    def _export_word(self, *, export_mode: str | None = None) -> None:
         if self._is_busy:
             return
         self._save_current_song_fields()
@@ -1580,50 +1615,19 @@ class ChordWordTab(ctk.CTkFrame):
             messagebox.showwarning("Chưa có nội dung", "Vui lòng nhập ít nhất 1 bài hát trước khi xuất Word.", parent=self)
             return
 
-        export_mode = self.seg_export_mode.get()
+        if export_mode is None:
+            export_mode = EXPORT_MODE_INDIVIDUAL if self._is_single_song_mode() else EXPORT_MODE_MERGED
         override_single_name = ""
-        if export_mode == EXPORT_MODE_MERGED and len(non_empty) == 1:
-            choice = messagebox.askyesnocancel(
-                "Chỉ có 1 bài hát",
-                "Hiện chỉ có 1 bài hát. Bạn muốn chuyển sang lưu vào thư mục Songs (bài lẻ) "
-                "thay vì List (ghép nhiều bài) không?\n\n"
-                "• Yes: Lưu vào Songs (bài lẻ)\n"
-                "• No: Vẫn lưu vào List\n"
-                "• Cancel: Hủy",
-                parent=self,
-            )
-            if choice is None:
-                return
-            if choice is True:
-                typed_merged_name = self.entry_word_name.get().strip()
-                if typed_merged_name and _INVALID_FILENAME_RE.search(typed_merged_name):
-                    messagebox.showwarning(
-                        "Tên file không hợp lệ",
-                        'Tên file không được chứa các ký tự: \\ / : * ? " < > |',
-                        parent=self,
-                    )
-                    return
-                stem_check = (
-                    typed_merged_name[:-5].strip()
-                    if typed_merged_name.lower().endswith(".docx")
-                    else typed_merged_name
-                )
-                is_default_merged = (
-                    not stem_check
-                    or stem_check.casefold() == "loi_bai_hat_sach"
-                    or stem_check.casefold().startswith("loi_nhac_")
-                )
-                if not is_default_merged:
-                    override_single_name = typed_merged_name
-                export_mode = EXPORT_MODE_INDIVIDUAL
-                self.seg_export_mode.set(EXPORT_MODE_INDIVIDUAL)
-                self._on_export_mode_changed(EXPORT_MODE_INDIVIDUAL)
 
         save_target = self.seg_save_target.get()
         save_local = save_target in (SAVE_TARGET_LOCAL, SAVE_TARGET_BOTH)
         save_online = save_target in (SAVE_TARGET_ONLINE, SAVE_TARGET_BOTH)
 
-        drive_client = build_drive_client(self._online_url, self._online_pin) if save_online else None
+        drive_client = (
+            build_drive_client(self._online_url, self._online_pin, cache_root=self._online_cache_root)
+            if save_online
+            else None
+        )
         if save_online and drive_client is None:
             self._set_word_status("Chưa cấu hình Link Kho Online trong Cài đặt.", "danger")
             messagebox.showerror(
@@ -1759,6 +1763,7 @@ class ChordWordTab(ctk.CTkFrame):
                 )
                 self._is_busy = True
                 self.btn_export_word.configure(state="disabled")
+                self.btn_export_individual.configure(state="disabled")
                 self._set_word_status("Đang tải lên Kho Online...", "neutral")
                 worker_temp_dir = temp_dir_obj
                 total_exported = len(exported_paths)
@@ -1807,6 +1812,7 @@ class ChordWordTab(ctk.CTkFrame):
                     f"Đã xuất {len(song_inputs)} bài (mỗi bài 1 trang): {exported_paths[0].name}",
                     "success",
                 )
+            self.refresh_existence_badge()
         finally:
             if temp_dir_obj is not None and not async_upload_started:
                 temp_dir_obj.cleanup()
@@ -1821,9 +1827,13 @@ class ChordWordTab(ctk.CTkFrame):
         save_local: bool,
     ) -> None:
         self._is_busy = False
+        if uploaded > 0 and self._song_search_index is not None:
+            self._song_search_index.invalidate_online("word")
         if not self.winfo_exists():
             return
         self.btn_export_word.configure(state="normal")
+        self.btn_export_individual.configure(state="normal")
+        self.refresh_existence_badge()
         status_text, status_kind = format_online_upload_status(
             uploaded,
             skipped,
@@ -1856,16 +1866,14 @@ class ChordWordTab(ctk.CTkFrame):
                 text_color=theme.ACCENT_TEXT,
             )
         for btn in (
-            self.btn_import_docx,
             self.btn_import_online,
-            self.btn_song_up,
-            self.btn_song_down,
+            self.btn_toggle_typo,
+            self.btn_export_individual,
             self._btn_trim_edges,
             self._btn_load_txt,
             self.btn_split_prev,
             self.btn_split_auto,
             self.btn_split_next,
-            self._btn_word_folder,
             self.btn_open_word,
             self.btn_open_word_dir,
         ):
@@ -1888,12 +1896,11 @@ class ChordWordTab(ctk.CTkFrame):
         for lbl in (
             self._lbl_font_size,
             self._lbl_font_name,
-            self.lbl_word_folder,
-            self._lbl_export_mode,
             self._lbl_save_target,
         ):
             lbl.configure(text_color=theme.TEXT_SECONDARY)
         self.lbl_word_status.configure(text_color=theme.status_color(self._word_status_kind))
+        self.refresh_existence_badge()
 
         for entry in (self.entry_title, self.entry_word_name):
             entry.configure(
@@ -1923,7 +1930,7 @@ class ChordWordTab(ctk.CTkFrame):
                 button_hover_color=theme.TEXT_MUTED,
             )
 
-        for seg in (self.seg_columns, self.seg_export_mode, self.seg_save_target):
+        for seg in (self.seg_columns, self.seg_save_target):
             theme.sync_segmented_button_theme(seg)
         for combo in (self.opt_font_size, self.opt_font_name):
             combo.configure(
@@ -1954,11 +1961,148 @@ class ChordWordTab(ctk.CTkFrame):
             widget.configure(bg=theme.BG_PREVIEW, fg=theme.TEXT_PRIMARY)
 
         # Force re-apply song pills, preview tags, and fit badge colors
+        if hasattr(self, "_title_autocomplete"):
+            self._title_autocomplete.apply_theme_colors()
         self._song_pill_states = [None] * len(self._song_pills)
         self._refresh_song_pills()
         self._last_preview_tag_key = None
         self._last_fit_state = None
         self._update_preview()
+
+    def set_song_search_index(self, index: SongSearchIndex | None) -> None:
+        self._song_search_index = index
+        if hasattr(self, "_title_autocomplete"):
+            self._title_autocomplete.set_search_index(index)
+
+    def dismiss_autocomplete(self) -> None:
+        if hasattr(self, "_title_autocomplete"):
+            self._title_autocomplete.dismiss()
+
+    def _capture_title_before_search_edit(self) -> None:
+        if self._loading_song or not self.songs:
+            return
+        self._title_before_search_edit = self.songs[self.active_index].title
+
+    def _restore_active_title(self, original_title: str) -> None:
+        if not self.songs:
+            return
+        draft = self.songs[self.active_index]
+        draft.title = original_title
+        with self._title_autocomplete.suppress():
+            self.entry_title.delete(0, "end")
+            if original_title:
+                self.entry_title.insert(0, original_title)
+        self._refresh_song_pills()
+        self._sync_word_name_entry()
+        self._update_preview()
+
+    def _ask_song_apply_mode(self, song_title: str) -> str:
+        if self._prompt_song_apply_mode is not None:
+            return str(self._prompt_song_apply_mode(song_title) or "cancel")
+        dlg = SongApplyModeDialog(self, song_title)
+        self.wait_window(dlg)
+        return dlg.result
+
+    def _on_autocomplete_song_selected(self, item: SongSearchItem) -> None:
+        if not self.songs or self._song_search_index is None:
+            return
+        if self._is_busy:
+            self._set_word_status("Đang xử lý tác vụ khác, vui lòng đợi xong rồi chọn bài.", "neutral")
+            return
+        self._save_current_song_fields()
+        active_draft = self.songs[self.active_index]
+        original_title = (
+            self._title_before_search_edit
+            if self._title_before_search_edit is not None
+            else active_draft.title
+        )
+        self._title_before_search_edit = None
+
+        has_content = bool(active_draft.raw_text.strip())
+        mode = "replace"
+        if has_content:
+            mode = self._ask_song_apply_mode(item.display_name)
+            if not self.winfo_exists():
+                return
+            if mode == "cancel":
+                self._restore_active_title(original_title)
+                return
+            if mode == "append":
+                self._restore_active_title(original_title)
+
+        self._autocomplete_load_gen += 1
+        req_gen = self._autocomplete_load_gen
+
+        if item.local_path is not None and item.local_path.is_file():
+            self._apply_autocomplete_file(item.local_path, item.display_name, mode, active_draft, req_gen)
+            return
+
+        self._set_word_status(f"Đang tải bài '{item.display_name}' từ Kho Online...", "neutral")
+        search_index = self._song_search_index
+
+        def _download_worker() -> None:
+            try:
+                path = search_index.resolve_song_file(item)
+            except Exception as exc:
+                err = str(exc) or "Không thể tải bài từ Kho Online."
+                self._safe_after(
+                    lambda: (
+                        self._set_word_status(f"Lỗi tải bài '{item.display_name}': {err}", "danger")
+                        if req_gen == self._autocomplete_load_gen
+                        else None
+                    )
+                )
+                return
+            self._safe_after(
+                lambda: self._apply_autocomplete_file(path, item.display_name, mode, active_draft, req_gen)
+            )
+
+        threading.Thread(target=_download_worker, daemon=True).start()
+
+    def _apply_autocomplete_file(
+        self,
+        path: Path,
+        fallback_title: str,
+        mode: str,
+        target_draft: SongDraft,
+        req_gen: int,
+    ) -> None:
+        if not self.winfo_exists() or req_gen != self._autocomplete_load_gen:
+            return
+        try:
+            imported = import_songs_from_docx(path)
+        except Exception as exc:
+            self._set_word_status(f"Không thể đọc file '{path.name}': {exc}", "danger")
+            return
+        if not imported:
+            self._set_word_status(f"File '{path.name}' không có nội dung bài hát.", "danger")
+            return
+
+        first = imported[0]
+        raw_title = (first.title or "").strip()
+        new_title = fallback_title if (not raw_title or raw_title == path.stem) else raw_title
+        new_raw = first.raw_text or ""
+        new_cols = 2 if first.columns >= 2 else 1
+
+        self._save_current_song_fields()
+        if mode == "append":
+            self.songs.append(SongDraft(title=new_title, raw_text=new_raw, columns=new_cols))
+            self._load_song_into_fields(len(self.songs) - 1)
+        else:
+            try:
+                idx = self.songs.index(target_draft)
+            except ValueError:
+                self.songs.append(SongDraft(title=new_title, raw_text=new_raw, columns=new_cols))
+                idx = len(self.songs) - 1
+            else:
+                target_draft.title = new_title
+                target_draft.raw_text = new_raw
+                target_draft.columns = new_cols
+                target_draft.column_split_line = None
+                target_draft.custom_filename = ""
+            self._load_song_into_fields(idx)
+
+        self._set_word_status("", "neutral")
 
     def get_songs_snapshot(self) -> list[tuple[str, str]]:
         """Save active editor changes and return all (title, raw_text) drafts for Tab 2."""
